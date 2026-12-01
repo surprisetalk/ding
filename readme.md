@@ -400,12 +400,17 @@ psql -d postgres -c "create database ding"
 psql -d ding -x < db.sql
 deno serve --watch -A --env server.tsx
 jj ci -m "..."   # commit; the jj alias runs .githooks/pre-commit first
-jj push          # move main to @- and push
+jj push          # the jj alias runs .githooks/pre-push, moves main to @-, and pushes
 ```
 
 The repo is colocated with jj. jj runs no git hooks, so `jj ci` and `jj push` are aliases that run
-`.githooks/pre-commit`. They live in `~/.config/jj/config.toml`, not in this repo. Without them, run
-`.githooks/pre-commit` before `jj commit`.
+`.githooks/pre-commit`, and `jj push` also runs `.githooks/pre-push`. They live in `~/.config/jj/config.toml`, not in
+this repo. Without them, run `.githooks/pre-commit` before `jj commit` and `.githooks/pre-push` before a push.
+
+- `.githooks/pre-commit` runs gitleaks, shellcheck, `deno fmt --check`, `deno lint`, a typecheck of every entry point,
+  and `deno test`. It makes no network call: deno runs with `--cached-only`. After a dependency change, run
+  `deno install` once.
+- `.githooks/pre-push` runs `deno audit`, which needs the network.
 
 ## tests
 
@@ -419,3 +424,5 @@ deno test -A
 - Schema and seed run once at module load into a `snapshot` blob. Add fixtures to `setup`/`seedSql`.
 - PGlite has no `pgcrypto`. `setup` mocks `gen_salt`/`crypt` and strips `create extension pgcrypto`. Seeded passwords
   are `hashed:<password>`.
+- `server.test.ts` rejects a fetch of any host but loopback. `fakeResolveDns` answers a public address, so without the
+  guard `fetchPublic` lets a link post such as `https://nba.com` reach the real site.

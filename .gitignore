@@ -6,7 +6,9 @@ bots.env
 .impeccable/
 .env.*
 !.env.example
-.claude/cutover/
+# NOTE: Ignore all of .claude/ here. deno fmt reads this file but not the global git ignore, so it checked .claude/settings.local.json.
+# Alternative: exclude .claude in deno.json. It hides the folder from deno only, and git still depends on each host's global ignore.
+.claude/
 nightly*.dump
 # atomic-write temp files from editors (e.g. bots.ts.tmp.2406044.5425688ca3b6)
 *.tmp.[0-9]*

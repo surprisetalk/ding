@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# NOTE: deno audit runs before each push, because it needs the network. A push to main deploys, so a new advisory still stops a vulnerable
+# dependency before it ships. Alternative: a status condition. It reports the advisory only after the dependency ships.
+echo "→ deno audit"
+timeout 30 deno audit || {
+  code=$?
+  [ "$code" -ne 124 ] || echo "pre-push: expected deno audit to answer within 30 s, received a timeout. Source: the npm and JSR advisory services. Fix: check the network, then push again." >&2
+  exit "$code"
+}

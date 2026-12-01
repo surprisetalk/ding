@@ -241,6 +241,20 @@ const fakeResolveDns =
         recordType === "MX" ? [{ preference: 10, exchange: "mx.test" }] : ["1.2.3.4"],
       )) as typeof Deno.resolveDns;
 
+// fakeResolveDns lets fetchPublic pass a public host, and fetch then resolves it again and connects. Link posts such as
+// https://nba.com reached the real site. A test that stubs fetch saves this guard and restores it.
+const loopbackFetch = globalThis.fetch;
+globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  return /^https?:$/.test(url.protocol) && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+    ? Promise.reject(
+      new TypeError(
+        `test fetch: expected a loopback URL, received ${url.href}. Source: server.test.ts. Fix: stub globalThis.fetch in the test.`,
+      ),
+    )
+    : loopbackFetch(input, init);
+}) as typeof fetch;
+
 // PGlite has no pgcrypto, so gen_salt/crypt are mocked; the schema's own
 // `create extension pgcrypto` is stripped for the same reason.
 const setup = [
@@ -3801,6 +3815,47 @@ Deno.test(
       assertEquals(await drainHas(await authAs(member.kp, member.pub)), true); // a member sees it
       const outsider = await mkKey();
       assertEquals(await drainHas(await authAs(outsider.kp, outsider.pub)), false); // a non-member does not
+    });
+
+    await t.step("the ding CLI mints a key and signs each kind, and the node ingests every row", async () => {
+      const home = await Deno.makeTempDir();
+      const server = Deno.serve({ port: 0, onListen() {} }, async (req) => {
+        dbIngestRate.ip.clear();
+        // host() reads the Host header first, so pass only the CLI's content type.
+        const headers = { "content-type": req.headers.get("content-type") ?? "" };
+        return app.request("http://db.ding.bar/", { method: req.method, headers, body: await req.text() });
+      });
+      try {
+        const ding = async (...args: string[]) => {
+          const out = await new Deno.Command(Deno.execPath(), {
+            args: ["run", "-A", "ding.ts", ...args],
+            env: { HOME: home, DING_DB: `http://127.0.0.1:${server.addr.port}/` },
+            stdout: "piped",
+            stderr: "piped",
+          }).output();
+          assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+          return new TextDecoder().decode(out.stdout);
+        };
+        const { pubkey } = JSON.parse(await ding("id"));
+        await ding("msg", "signed by the cli", "#cli");
+        const [{ k }] = await sql`select k from dht where pubkey = ${pubkey} and kind = 'msg'`;
+        await ding("usr", "--name=cli_user", "--links=cli.example");
+        await ding("org", "--name=cli_org", `--members=${ALICE.id}`);
+        await ding("mark", ALICE.id);
+        await ding("flag", k);
+        assertEquals((await sql`select kind from dht where pubkey = ${pubkey} order by seq`).map((r) => r.kind), [
+          "msg",
+          "usr",
+          "org",
+          "mark",
+          "flag",
+        ]);
+        const [com] = await sql`select body, tags from com where hash = ${k}`;
+        assertEquals([com.body, com.tags], ["signed by the cli", ["cli"]]);
+      } finally {
+        await server.shutdown();
+        await Deno.remove(home, { recursive: true });
+      }
     });
   }),
 );

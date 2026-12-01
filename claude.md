@@ -13,7 +13,7 @@ deno task bot hn                   # one bot; needs DATABASE_URL + BOT_<NAME>_EM
 deno task ding msg "hi" "#tag"     # sign a post with ~/.ding/key.json
 deno task status                   # grade production
 jj ci -m "..."                      # commit; runs .githooks/pre-commit first
-jj push                            # move main to @- and push; a push to main deploys
+jj push                            # runs .githooks/pre-push, moves main to @-, and pushes; a push to main deploys
 ```
 
 ## Architecture
@@ -87,7 +87,10 @@ jj push                            # move main to @- and push; a push to main de
   limiters, and stubs `Deno.resolveDns`.
 - Schema and seed run once into a snapshot. Add fixtures to `setup`/`seedSql`.
 - PGlite has no `pgcrypto`. `setup` mocks `gen_salt`/`crypt`. Seeded passwords are `hashed:<password>`.
-- Tests serve fixtures on 127.0.0.1 and add it to `fetchGuard.allow`.
+- Tests serve fixtures on 127.0.0.1 and add it to `fetchGuard.allow`. `server.test.ts` rejects a fetch of any other
+  host. A test that needs a remote answer stubs `globalThis.fetch`.
+- `.githooks/pre-commit` makes no network call. It runs deno with `--cached-only`, so after a dependency change run
+  `deno install` once. `.githooks/pre-push` runs `deno audit`, which needs the network.
 - Suite floor: about 19 s wall on pc (`deno test -A`). Bottleneck: each top-level `pgtest` restores its own PGlite
   snapshot (about 0.25 s), and the test work runs single-threaded in wasm. `--parallel` helps only across files, and two
   concurrent halves of `server.test.ts` each took 9 s, so a split buys about 40%. Do not chase it further.
