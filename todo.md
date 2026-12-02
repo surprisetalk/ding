@@ -53,6 +53,30 @@
      Without it an emptied room keeps its boost forever, which is the whole failure mode of this feature.
   8. Add `800.ding.bar` to the cloudflared ingress in `/etc/nixos` on pc, next to `i`/`db`/`api`/`rss`.
 
+- [ ] You replace your ding identity key, and your posts, DMs, org memberships and ✓ stay yours. Today an id is
+      `sha256(pubkey)`, so a new key is a new person. NOTE: the id stays the hash of your first key, and a signed row
+      links each later key to it. Alternative: a new id for each key. It needs no lookup, but it breaks each mark,
+      `members` list and DM that names the old id.
+  1. `dht.ts`: add the kind `key` with the payload `{next, next_sig}`. The old key signs the row. `next_sig` is the new
+     key's signature over the old pubkey, so nobody can claim another person's key.
+  2. `db.sql` and `migrate.sql`: allow `key` in `dht.kind`, and store `next` in `target`. Add two unique indexes
+     `where kind = 'key'`, on `pubkey` and on `target`, so each key has at most one successor and one predecessor.
+  3. `ingestMsg`: store the signer's id in the `key` row's `id`, and set `usr.pubkey` to `next` in the same transaction.
+     Refuse a `next` that already signed a row.
+  4. Replace `idOf(pubkey)` in `server.tsx` and `bots/checkmark.ts` with one lookup: the `id` of the `key` row whose
+     `target` is the pubkey, else `idOf(pubkey)`.
+  5. `ingestMsg`: refuse a new row from a key that has a successor. NOTE: judge by arrival order. Alternative: the
+     signed `ts`. It keeps old posts that arrive late from a peer, but a thief can backdate a forgery.
+  6. Custodial users get a "replace key" button beside "download key" on `/u`. Self-custody users get
+     `deno task ding key`, which saves the new key before it publishes the row.
+  7. Tests: after a replacement, a new post has the same `author_id`, a DM to the id drains with the new key, the ✓
+     stays, a post from the old key is refused, and a bad `next_sig` is refused.
+  8. The trust root needs no code. Set a new `DING_ORG_PK` and `DING_ORG_SK` in `/var/lib/ding/env` and restart ding.
+     The hourly checkmark cron signs every mark again, because it looks only for marks by the current key. Each other
+     node sets the new `DING_ORG_PK`.
+  9. Keep Ed25519. When Deno's `crypto.subtle` signs ML-DSA, `next` can be an ML-DSA key: widen the hex-length checks in
+     `verifyRow`, `drainAuthId` and `db.sql`.
+
 ## Blocked on you
 
 - [ ] `reddit` posts every hour again. Reddit answers 429 to pc's IP for most subreddits since the move. Blocker: you
