@@ -88,16 +88,18 @@
   3. Put `reddit` and `hmmm` back in the bot-run status condition.
   4. Asked 2026-11-20.
 
-- [ ] @lectures.bsky.social posts one talk a day from a catalog Taylor curates. Blocker: you set fave, create the
-      account, and deploy.
+- [ ] The hn bot posts Hacker News stories again. Blocker: you allow hnrss.org in the UniFi DNS filter.
+  1. The gateway intercepts all port-53 DNS from pc, public resolvers included, and answers hnrss.org with
+     203.0.113.250. It serves a block page under "UniFi SSL Certificate Authority", so Deno says "fetch failed".
+  2. In the UniFi console, find the filter that blocks hnrss.org (Ad Blocking or Content Filtering) and allow it.
+  3. On pc, `getent hosts hnrss.org` must print 159.89.243.242, and the bot-run status condition must score 1.
+  4. Failing since 2026-11-28.
+
+- [ ] @lectures.bsky.social posts one talk a day from a catalog Taylor curates. Blocker: you set fave.
   1. Open `bots/data/lectures.tsv`. Set `fave` to 1 on favorites and fill `tags`. Add rows from HN "favorite talks"
      threads until it holds 100.
-  2. Create the `bot_lectures` account like `bot_album`. Put `BOT_LECTURES_EMAIL` and `BOT_LECTURES_PASSWORD` in
-     `bots.env` and in `/var/lib/ding/env` on pc (mode 0600).
-  3. Push to main (pc deploys within a minute), then run `deno task status`. "bots/data/lectures.tsv holds 14 talks" and
-     "Every bot finished a run" must score at least 1.
-  4. Do step 7 of the move-to-pc entry in ~/Developer/repasta/todo.md: repasta copies `bot_lectures` posts to @lectures.
-  5. Asked 2026-11-20.
+  2. Do step 7 of the move-to-pc entry in ~/Developer/repasta/todo.md: repasta copies `bot_lectures` posts to @lectures.
+  3. Asked 2026-11-20.
 
 - [ ] You are a moderator with a Slack export and you move your community to ding in an afternoon. Blocker: you said to
       hold off. Decision: one-shot import only. A live two-way bridge means tokens, rate limits, and dedup loops
