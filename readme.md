@@ -443,6 +443,9 @@ this repo. Without them, run `.githooks/pre-commit` before `jj commit` and `.git
   and `deno test`. It makes no network call: deno runs with `--cached-only`. After a dependency change, run
   `deno install` once.
 - `.githooks/pre-push` runs `deno audit`, which needs the network.
+- NOTE: `package.json` holds one npm override, htmlparser2 12, because linkedom asks for version 10 and that brings a
+  vulnerable domutils. Alternative: skip the advisories in `deno audit`. It also hides the next one. Delete the file
+  when linkedom takes htmlparser2 11 or later. `nodeModulesDir: none` stops `package.json` from making a `node_modules`.
 
 ## tests
 
