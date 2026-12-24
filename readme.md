@@ -367,6 +367,9 @@ http  ding.bar/key                           # download your custodial key (POST
 - HTML caching: the middleware marks an anonymous 200 of `/`, `/c`, `/c/:cid`, `/u/:name`, or `/embed` as
   `public, max-age=0, s-maxage=60`. Every other page is `private, no-cache`. A new, edited, or deleted post can take 60
   seconds to show for logged-out readers. Logged-in readers always reach the origin.
+- Image proxy caching: a second Cache Rule on the `ding.bar` zone caches the path `/img` on the host `ding.bar`, with
+  the same settings as the HTML rule below. The path has no file extension and an `<img>` sends no `html` in `Accept`,
+  so without the rule each view fetches each image through pc again.
 - Cloudflare caches no HTML by default. One Cache Rule on the `ding.bar` zone turns it on. Settings: eligible for cache;
   edge TTL "use cache-control header if present, bypass cache if not"; browser TTL "respect origin". The rule skips
   logins, because Cloudflare ignores `Vary` by default. It skips JSON and RSS clients, because they share URLs with the
