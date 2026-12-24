@@ -1758,6 +1758,9 @@ let assetV = Deno.env.get("DENO_DEPLOYMENT_ID") ?? "";
 export const setAssetV = (v: string) => (assetV = v); // tests only, like setSql
 const assetUrl = (p: string) => (assetV ? `${p}?v=${assetV}` : p);
 
+// The pages a shared cache may hold. Every other page is private by default: /password and /verify carry tokens.
+const publicPageRe = /^\/(c(\/\d+)?|u\/[^/]+|embed)?$/;
+
 app.use("*", async (c, next) => {
   const url = new URL(c.req.url),
     ua = c.req.header("User-Agent") || "";
@@ -1851,6 +1854,14 @@ app.use("*", async (c, next) => {
     `)
   );
   await next();
+  if (!c.res.headers.get("content-type")?.startsWith("text/html")) return;
+  // NOTE: Anonymous public pages stay 60 s at Cloudflare and 0 s in the browser. Alternative: a browser max-age. It
+  // saves a request, but a reader who logs in or out still sees the old page.
+  // Any `name` cookie counts as a login here, a forged one too: the Cache Rule on Cloudflare cannot check a signature.
+  const anon = !/(^|;\s*)name=/.test(c.req.header("cookie") ?? "") && !c.req.header("authorization");
+  const shared = anon && c.req.method === "GET" && c.res.status === 200 && publicPageRe.test(path);
+  c.res.headers.set("cache-control", shared ? "public, max-age=0, s-maxage=60" : "private, no-cache");
+  c.res.headers.append("vary", "Cookie, Authorization, Accept");
 });
 
 // Built from an array and joined, because this file was a single string with "\\n" in it —
@@ -4453,6 +4464,21 @@ const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
       "Deno.resolveDns fails on this host, so fetchPublic refuses every page and image: see `journalctl -u ding` on pc for resolver errors",
     // fetchPublic resolves every host before it fetches, and refuses when the lookup throws.
     grade: async () => (await Deno.resolveDns("ding.bar", "A")).length,
+  },
+  {
+    cond: "Cloudflare caches the anonymous frontpage.",
+    fix: "the Cache Rule on the ding.bar zone is missing or off: create it from the hosting section of readme.md",
+    // DYNAMIC and BYPASS mean that no rule made the page cacheable. MISS and EXPIRED mean that this request filled it.
+    grade: async () => {
+      const res = await fetch("https://ding.bar/", {
+        headers: { accept: "text/html" },
+        signal: AbortSignal.timeout(4_000),
+      });
+      await res.body?.cancel();
+      if (!res.ok) throw new Error(`expected HTTP 200 from https://ding.bar/, received ${res.status}`);
+      const s = res.headers.get("cf-cache-status");
+      return ["HIT", "MISS", "EXPIRED", "STALE", "UPDATING", "REVALIDATED"].includes(s ?? "") ? 1 : 0;
+    },
   },
   {
     cond: "ding.bar runs GitHub's main within 10 minutes of a push.",

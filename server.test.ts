@@ -982,6 +982,31 @@ Deno.test(
       }
     });
 
+    await t.step("only anonymous public pages are shared-cacheable", async () => {
+      const cc = async (p: string, headers: Record<string, string> = {}) =>
+        (await app.request(p, { headers })).headers.get("cache-control");
+      const [shared, own] = ["public, max-age=0, s-maxage=60", "private, no-cache"];
+      const { cid } = (await (await app.request("/c", { headers: { accept: "application/json" } })).json())[0];
+      for (const p of ["/", "/?sort=new", "/c", `/c/${cid}`, "/u/john_doe", "/embed?url=https://x.example/a"])
+        assertEquals(await cc(p), shared, p);
+      for (const p of ["/u", "/signup", "/forgot", "/password?token=x", "/n", "/c/99999999", "/embed"])
+        assertEquals(await cc(p), own, p);
+      const cookie = await loginCookie("john@example.com");
+      for (const p of ["/", "/c", "/u/john_doe"]) {
+        assertEquals(await cc(p, { cookie }), own, p);
+        assertEquals(await cc(p, { cookie: "a=b; name=forged" }), own, p);
+        assertEquals(await cc(p, { authorization: "Basic eDp5" }), own, p);
+      }
+      assertEquals(await cc("/c", { accept: "application/json" }), null); // same URL as the HTML page
+    });
+
+    // The edge answers a hit before the crawler checks run, so the rule must send every crawler to the origin.
+    await t.step("the readme's Cache Rule skips every AI crawler", async () => {
+      const rule = (await Deno.readTextFile("readme.md")).match(/http\.host eq "ding\.bar"[\s\S]*?```/)![0];
+      const terms = [...rule.matchAll(/lower\(http\.user_agent\) contains "([^"]+)"/g)].map((m) => m[1]);
+      for (const ua of AI_CRAWLERS) assertEquals(terms.some((w) => ua.toLowerCase().includes(w)), true, ua);
+    });
+
     await t.step("data-unread is present only for logged-in viewers", async () => {
       assertEquals((await (await app.request("/")).text()).includes("data-unread"), false);
       const cookie = await loginCookie("john@example.com");
@@ -4949,14 +4974,17 @@ Deno.test(
         String(p).endsWith("/nightly.dump")
           ? Promise.resolve({ mtime: new Date() } as Deno.FileInfo)
           : stat(p)) as typeof Deno.stat;
-    // ding.bar runs DEPLOYED, and GitHub's main is whatever `main` holds. Only GitHub's ref listing is stubbed.
+    // ding.bar runs DEPLOYED, and GitHub's main is whatever `main` holds. Only its ref listing and ding.bar's edge are stubbed.
     const DEPLOYED = "d".repeat(40);
     let main = DEPLOYED;
+    let edge = "HIT"; // cf-cache-status of https://ding.bar/
     const origFetch = globalThis.fetch;
     globalThis.fetch =
       ((input: string | URL | Request, init?: RequestInit) =>
         String(input).startsWith("https://github.com/surprisetalk/ding.git/info/refs")
           ? Promise.resolve(new Response(`001e# service=git-upload-pack\n0000003f${main} refs/heads/main\n0000`))
+          : String(input) === "https://ding.bar/"
+          ? Promise.resolve(new Response("", { headers: { "cf-cache-status": edge } }))
           : origFetch(input, init)) as typeof fetch;
     Deno.env.set("DENO_DEPLOYMENT_ID", DEPLOYED);
     try {
@@ -4971,6 +4999,7 @@ Deno.test(
         "The nightly pg_dump is under 26 hours old.",
         "The ?submit= tagger used under 80% of its daily cap of 200 Haiku calls.",
         "DNS lookups answer, so ding can fetch link previews and /img.",
+        "Cloudflare caches the anonymous frontpage.",
         "ding.bar runs GitHub's main within 10 minutes of a push.",
       ];
       const get = async () => {
@@ -4986,6 +5015,13 @@ Deno.test(
         assertEquals(res.headers.get("cache-control"), "no-store");
         assertEquals(Object.keys(body), SENTENCES);
         for (const v of Object.values(body)) assertEquals(Object.keys(v), ["0"]);
+      });
+
+      await t.step("an uncached frontpage at the edge grades 0", async () => {
+        assertEquals((await grades())["Cloudflare caches the anonymous frontpage."], 1);
+        edge = "DYNAMIC";
+        assertEquals((await grades())["Cloudflare caches the anonymous frontpage."], 0);
+        edge = "HIT";
       });
 
       await t.step("only a response of 500 or more writes a log line", async () => {

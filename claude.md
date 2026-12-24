@@ -45,6 +45,8 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
 - `pageParam` is the single `?p=` parser. An offset past `paging.maxOffset` is a 400.
 - `assetRe` early-return stays above `botRe`. Assets link as `?v=${DENO_DEPLOYMENT_ID}` (`assetUrl`) and cache immutable
   only on a matching `?v=`. Tests use `setAssetV`, not the env var.
+- Only `publicPageRe` pages are shared-cacheable, and only without a `name` cookie or an `Authorization` header. The
+  Cloudflare Cache Rule in readme.md repeats that test and the crawler list. Change both together.
 - `botRe` (search engines): 403 only with a query string. `AI_CRAWLERS`: 403 on every path. No `AI_CRAWLERS` entry may
   overlap a search engine. `Google-Extended` and `Applebot-Extended` belong in `ROBOTS` only.
 - `ROBOTS` joins an array with real newlines. A test rejects a literal `\n`.

@@ -364,6 +364,38 @@ http  ding.bar/key                           # download your custodial key (POST
   (`assetUrl`). The middleware sets `cache-control: public, max-age=31536000, immutable` only when `?v=` matches.
   Locally the variable is unset, so nothing caches. Setting it in tests would register the bot fleet cron, so tests use
   `setAssetV`.
+- HTML caching: the middleware marks an anonymous 200 of `/`, `/c`, `/c/:cid`, `/u/:name`, or `/embed` as
+  `public, max-age=0, s-maxage=60`. Every other page is `private, no-cache`. A new, edited, or deleted post can take 60
+  seconds to show for logged-out readers. Logged-in readers always reach the origin.
+- Cloudflare caches no HTML by default. One Cache Rule on the `ding.bar` zone turns it on. Settings: eligible for cache;
+  edge TTL "use cache-control header if present, bypass cache if not"; browser TTL "respect origin". The rule skips
+  logins, because Cloudflare ignores `Vary` by default. It skips JSON and RSS clients, because they share URLs with the
+  pages. It skips crawlers, because a cache hit never reaches `aiBotRe` or `botRe`. The status check grades it.
+
+```
+http.host eq "ding.bar" and http.request.method eq "GET"
+  and not http.cookie contains "name="
+  and not any(http.request.headers.names[*] eq "authorization")
+  and any(http.request.headers["accept"][*] contains "html")
+  and not any(http.request.headers["accept"][*] contains "json")
+  and not lower(http.user_agent) contains "bot"
+  and not lower(http.user_agent) contains "crawl"
+  and not lower(http.user_agent) contains "spider"
+  and not lower(http.user_agent) contains "slurp"
+  and not lower(http.user_agent) contains "bing"
+  and not lower(http.user_agent) contains "facebook"
+  and not lower(http.user_agent) contains "google"
+  and not lower(http.user_agent) contains "yandex"
+  and not lower(http.user_agent) contains "baidu"
+  and not lower(http.user_agent) contains "duck"
+  and not lower(http.user_agent) contains "sogou"
+  and not lower(http.user_agent) contains "semrush"
+  and not lower(http.user_agent) contains "ahref"
+  and not lower(http.user_agent) contains "anthropic"
+  and not lower(http.user_agent) contains "cohere"
+  and not lower(http.user_agent) contains "externalagent"
+```
+
 - The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c`
   selects `child_comments` and needs `visibleTo` at the child and grandchild levels. `notifWhere` matches an `@user`
   label naming me, a reply to my post, or a body `@mention` of me on a post with no `@user` label. The badge is skipped
