@@ -27,6 +27,7 @@ import {
   extractArticle,
   extractImageUrl,
   fetchGuard,
+  fetchPublic,
   getPostedUrls,
   imageMentionBot,
   post,
@@ -2062,6 +2063,9 @@ Deno.test(
       const botPost = await mkPost("bot_demo", "bot post", ["zz"]);
       const humanPost = await mkPost("human_demo", "human post", ["zz"]);
       assertEquals((await score(botPost)) < (await score(humanPost)), true);
+      await mkUser("botanist"); // "bot" plus any character but _ is a human name
+      const botanist = await mkPost("botanist", "human post", ["zz"]);
+      assertEquals(Math.abs((await score(botanist)) - (await score(humanPost))) < 3_600_000, true);
     });
   }),
 );
@@ -2329,6 +2333,12 @@ Deno.test(
         select 'jane_doe', 'ping ' || i, '{hi}', '{john_doe}' from generate_series(1, 12) i`;
       const d = await (await app.request("/n/unread", { headers: jAuth })).json();
       assertEquals([d.count, d.latest.length], [12, 10]);
+      // client.js shows each title as a browser notification, so a flagged post must not put its text there.
+      const top = async () => (await (await app.request("/n/unread", { headers: jAuth })).json()).latest[0].title;
+      await _sql`update com set created_at = created_at + interval '1 second' where body = 'ping 12'`;
+      assertEquals(await top(), "@jane_doe: ping 12");
+      await _sql`update com set c_flags = 3 where body = 'ping 12'`;
+      assertEquals(await top(), "@jane_doe: [flagged]");
     });
 
     // /c is the only feed that exposes child bodies (HTML and JSON). GET / renders roots only,
@@ -3638,7 +3648,7 @@ Deno.test(
             new Response(JSON.stringify(row), { status: 200, headers: { "x-ding-cursor": "42" } }),
           );
         }) as unknown as typeof fetch;
-        const next = await replicate("http://boot.example", ["$msg #repl"], "0");
+        const next = await replicate("http://boot.example", ["$msg #repl"], "0", fetch);
         assertEquals(next, "42"); // cursor advanced from the header
         assertStringIncludes(calledUrl, "after=0"); // resumes via the seq cursor
       } finally {
@@ -3647,6 +3657,11 @@ Deno.test(
       // the pulled row was verified, stored, and projected locally
       assertEquals((await sql`select kind from dht where k = ${row.k}`)[0].kind, "msg");
       assertEquals((await sql`select body from com where hash = ${row.k}`)[0].body, "replicated post, no links");
+    });
+
+    await t.step("replicate() through fetchPublic refuses a discovered peer on a private address", async () => {
+      for (const peer of ["http://10.0.0.1", "http://[::1]:1"])
+        await assertRejects(() => replicate(peer, ["$msg"], "0", fetchPublic), Error, "not a public address");
     });
 
     await t.step("a private @user DM is auth-gated: only the recipient can drain it", async () => {
@@ -3743,6 +3758,28 @@ Deno.test(
       }
     });
 
+    await t.step("a newer peer row replaces the key's older ones, and a replay cannot bring one back", async () => {
+      const node = await mkKey(), other = await mkKey(), now = nowSec();
+      const at = (ts: number, key: typeof node) =>
+        signRow("peer", ts, { ips: [`https://n${ts}.example`], serves: ["$msg"] }, key.priv, key.pub);
+      const [bystander, old, mid, last] = await Promise.all([
+        at(now - 9000, other),
+        at(now - 7200, node),
+        at(now - 3600, node),
+        at(now, node),
+      ]);
+      const drained = async () => {
+        const text = await (await app.request("http://db.ding.bar/?q=$peer")).text();
+        return text.split("\n").filter(Boolean).map((l) => JSON.parse(l) as Row)
+          .filter((r) => [node.pub, other.pub].includes(r.pubkey)).map((r) => r.k);
+      };
+      for (const row of [bystander, old, last]) assertEquals((await (await postDb([row])).json()).ok, 1);
+      assertEquals(await drained(), [bystander.k, last.k]);
+      // Anybody can post these signed rows again. `mid` reaches this node only after `last`.
+      assertEquals((await (await postDb([old, mid])).json()).bad, 0);
+      assertEquals(await drained(), [bystander.k, last.k]);
+    });
+
     await t.step("publishPeer signs and POSTs a verifiable peer row, and throws when the node rejects it", async () => {
       const { priv, pub } = await mkKey();
       const orig = globalThis.fetch;
@@ -3817,7 +3854,12 @@ Deno.test(
           return stdout;
         };
         const { pubkey } = JSON.parse(await ding("id"));
-        assertEquals((await Deno.stat(`${home}/.ding/key.json`)).mode! & 0o777, 0o600);
+        const keyPath = `${home}/.ding/key.json`;
+        const keyMode = async () => (await Deno.stat(keyPath)).mode! & 0o777;
+        assertEquals(await keyMode(), 0o600);
+        await Deno.chmod(keyPath, 0o644); // an older CLI left keys like this
+        assertEquals(JSON.parse(await ding("id")).pubkey, pubkey);
+        assertEquals(await keyMode(), 0o600);
         const refused = await Promise.all([
           run("msg", "hello", "world", "#cli"),
           run("msg", "hello", "#cli", "~cli.example"),
@@ -3826,9 +3868,24 @@ Deno.test(
         ]);
         assertEquals(refused.map((r) => r.code), [1, 1, 1, 1]);
         for (const r of refused) assertStringIncludes(r.stderr, "usage: ding msg"); // refused here, not by the node
+        for (
+          const [received, ...args] of [
+            ["--name", "usr", "--name", "--bio=x"],
+            ["--name", "usr", "--bio=x", "--name"],
+            ["--link", "usr", "--name=me", "--link=me.com"],
+            ["links=me.com", "usr", "--name=me", "links=me.com"],
+            ["--members", "usr", "--name=me", `--members=${ALICE.id}`],
+            ["--member", "org", "--name=nba", "--member=x"],
+            [ALICE.id, "org", "--name=nba", ALICE.id],
+          ]
+        ) {
+          const r = await run(...args);
+          assertEquals(r.code, 1, args.join(" "));
+          assertStringIncludes(r.stderr, `received "${received}"`);
+        }
         await ding("msg", "signed by the cli", "#cli");
         const [{ k }] = await sql`select k from dht where pubkey = ${pubkey} and kind = 'msg'`;
-        await ding("usr", "--name=cli_user", "--links=cli.example");
+        await ding("usr", "--name", "cli_user", "--links=cli.example");
         await ding("org", "--name=cli_org", `--members=${ALICE.id}`);
         await ding("mark", ALICE.id);
         await ding("flag", k);

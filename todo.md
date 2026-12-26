@@ -25,8 +25,8 @@
       connect; they see "couldn't connect", never a silent mute.
   1. `800.ding.bar/<id>`: a new `host(c) === "800"` branch, same subdomain routing as `i`/`db`/`api`/`rss`. Page is join
      / leave / mute and a participant list. No accounts — the id is the capability.
-  2. Signaling reuses the live-tail plumbing: `pg_notify` on a `room` channel with ONE shared per-isolate `sql.listen`,
-     fanned out in memory to that room's sockets. Cross-isolate is exactly why NOTIFY is there.
+  2. Signaling reuses the live-tail plumbing: `pg_notify` on a `room` channel with ONE shared `sql.listen`, fanned out
+     in memory to that room's sockets.
   3. `create table room_peer (rid text, peer text, at timestamptz not null, primary key (rid, peer))`. Client heartbeats
      every 15s; live = `at > now() - interval '45 seconds'`.
   4. Bound the mesh at `ROOM_MAX = 8` — connections grow n². The 9th join gets a 409 that says the room is full and how
@@ -113,14 +113,14 @@
       from an `@dither` mention and take up to 5 minutes. This makes them a button. Blocker: the voice-memo entry comes
       first, and you parked it.
   1. Re-export the transform functions that already ship: `toBraille` (`bots/dither.ts`), `pixelsort`, `lowpoly`, and
-     `glitchSvg`/`dupeLayers`/`noiseRects` (`bots.ts`). `bots/mod.ts` is statically imported by the server, so sharp is
-     already bundled on Deploy — this adds no dependency and no new image code.
+     `glitchSvg`/`dupeLayers`/`noiseRects` (`bots.ts`). The server already imports sharp through `bots/mod.ts`, so this
+     adds no dependency and no new image code.
   2. `POST /r` takes `{url, tool}`, dispatches through a flat `REMIX` record of `{name → fn}`, uploads the result to R2
      with a fresh 8-char id on the existing `POST /i` path, and returns the new URL for the compose box.
-  3. Call `directImageUrl(url)` FIRST. `i.ding.bar` is the same Deploy project, so an in-isolate fetch of a ding-hosted
-     image must be rewritten. The test for this entry is a remix of an `i.ding.bar` URL, not an external one.
-  4. Audio and video remixes run in the browser, not on the server: Deno Deploy has no ffmpeg. `WebAudio` for speed /
-     pitch / reverse, a canvas filter for video, `MediaRecorder` to re-encode — the voice-memo plumbing.
+  3. Call `directImageUrl(url)` FIRST. It skips the round trip out through cloudflared to ding itself. The test for this
+     entry is a remix of an `i.ding.bar` URL, not an external one.
+  4. Audio and video remixes run in the browser, not on the server: the server transcodes no video. `WebAudio` for speed
+     / pitch / reverse, a canvas filter for video, `MediaRecorder` to re-encode — the voice-memo plumbing.
   5. UI: a `remix` button in `ComposeTools` and on every post that holds media, opening a strip of tool chips. The
      result posts as a reply, so `parent_cid` already records what was remixed from what. Do not add a `remix_of` column
      — the thread IS the lineage.
@@ -139,7 +139,7 @@
      and goes through the existing `upload(ta, [file])` path.
   4. `IMG_EXT_RE` and `MIME_BY_EXT` gain `m4a` (`audio/mp4`) and `weba` (`audio/webm`). `formatBody` renders those as
      `<audio controls>`, and `.mp4`/`.webm` video gains `controls`, so a recorded clip (muted autoplay loop) can be
-     unmuted.
+     unmuted. `extOf` and `EXT_BY_MIME` in `public/client.js` gain `m4a` and `weba` too.
   5. Tests: `POST /i` stores a `.m4a` and a `.weba` with their types; `formatBody` renders `<audio controls>`. Check the
      buttons in a browser, because `client.js` has no test harness.
 

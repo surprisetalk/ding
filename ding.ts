@@ -32,6 +32,7 @@ const die = (msg: string): never => {
 
 const loadKey = async (): Promise<{ priv: CryptoKey; pub: string }> => {
   try {
+    await Deno.chmod(KEY_PATH, 0o600); // the mode below applies only to a new file, and older CLIs set none
     const { jwk, pubkey } = JSON.parse(await Deno.readTextFile(KEY_PATH));
     return { priv: await importPriv(jwk), pub: pubkey };
   } catch (e) {
@@ -84,7 +85,7 @@ const parseArgs = (argv: string[]) => {
       const eq = a.indexOf("=");
       if (eq >= 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
       else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
-      else flags[a.slice(2)] = "true";
+      else die(`expected a value after ${a}, received "${a}" alone. Fix: write ${a}=<value>.`);
     } else { positional.push(a); }
   }
   return { flags, positional };
@@ -92,6 +93,19 @@ const parseArgs = (argv: string[]) => {
 
 const [cmd, ...rest] = Deno.args;
 const { flags, positional } = parseArgs(rest);
+
+// A register replaces the one before it, so an argument that is dropped in silence deletes what it meant to set.
+const onlyFlags = (known: string[], usage: string) => {
+  const extra = [...Object.keys(flags).filter((f) => !known.includes(f)).map((f) => `--${f}`), ...positional][0];
+  if (extra !== undefined) {
+    die(
+      `expected only ${
+        known.map((f) => `--${f}`).join(", ")
+      }, received "${extra}". Fix: correct or remove it.\n${usage}`,
+    );
+  }
+  if (!flags.name) die(usage);
+};
 
 switch (cmd) {
   case "msg": {
@@ -122,7 +136,10 @@ switch (cmd) {
   case "usr": {
     // declare an identity register: a self-asserted name/bio + links the checkmark
     // cron will verify (DNS TXT, GitHub bio) into dns:/github: marks
-    if (!flags.name) die(`usage: ding usr --name=taylor_town [--bio=hello] [--links=taylor.town,github.com/you]`);
+    onlyFlags(
+      ["name", "bio", "links"],
+      `usage: ding usr --name=taylor_town [--bio=hello] [--links=taylor.town,github.com/you]`,
+    );
     const links = csv(flags.links);
     const key = await loadKey();
     const payload = { name: flags.name, bio: flags.bio ?? "", links };
@@ -139,7 +156,10 @@ switch (cmd) {
   }
   case "org": {
     // an org register: the org IS this key. members are 64-hex ids who may read *org content.
-    if (!flags.name) die(`usage: ding org --name=nba [--bio=...] [--links=nba.com] [--members=id1,id2]`);
+    onlyFlags(
+      ["name", "bio", "links", "members"],
+      `usage: ding org --name=nba [--bio=...] [--links=nba.com] [--members=id1,id2]`,
+    );
     const links = csv(flags.links);
     const members = csv(flags.members);
     const key = await loadKey();

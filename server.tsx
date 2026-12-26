@@ -551,7 +551,12 @@ const ingestMsg = async (
       const [c] = kind === "msg" ? await tx`select cid from com where hash = ${k}` : [];
       return { cid: c?.cid ?? null, isNew: false, scoreTarget: null as number | null };
     }
-    await tx`select pg_notify('dht', ${k})`; // wake any live WS subscriber (fires on commit)
+    if (kind === "peer") {
+      // max(ts), not this row's ts: anybody can replay an old signed row, and its k is gone, so it inserts again.
+      await tx`delete from dht where kind = 'peer' and pubkey = ${pubkey}
+        and ts < (select max(ts) from dht where kind = 'peer' and pubkey = ${pubkey})`;
+    }
+    await tx`select pg_notify('dht', ${k})`; // wake any live WS subscriber (fires on commit; it skips a deleted row)
     if (kind === "flag" && target) {
       // count DISTINCT flagger pubkeys (replay-/sybil-resistant), mirror onto the
       // projected com row's c_flags, and mark the target row at the threshold.
@@ -776,9 +781,14 @@ const readPeerBody = async (res: Response, max: number, src: string) => {
 // The first 512 bytes of a peer's error body, for the message. An error page must not dodge the body cap either.
 const peerErrBody = async (res: Response) =>
   res.body ? new TextDecoder().decode((await readCapped(res.body, 512)).bytes) : "";
-export const replicate = async (bootstrap: string, queries: string[], cursor: string): Promise<string> => {
+export const replicate = async (
+  bootstrap: string,
+  queries: string[],
+  cursor: string,
+  get: typeof fetchPublic,
+): Promise<string> => {
   const qp = queries.map((q) => `q=${encodeURIComponent(q)}`).join("&");
-  const res = await fetch(`${bootstrap}/?after=${cursor}&${qp}`, { signal: AbortSignal.timeout(30_000) });
+  const res = await get(`${bootstrap}/?after=${cursor}&${qp}`, { headers: {}, signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`replicate: GET ${bootstrap} → ${res.status} ${await peerErrBody(res)}`);
   const text = await readPeerBody(res, REPLICATE_MAX_BYTES, `replicate: GET ${bootstrap}`);
   for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
@@ -1622,7 +1632,7 @@ const rateBump = (m: Map<string, number[]>, k: string, max: number): boolean =>
   rateHit(m, k, max, dbIngestRate.windowMs);
 
 // db.ding.bar node endpoint: POST ingests signed rows (per-row verify + rate-limit, drop bad);
-// GET drains the dht log oldest->newest by local seen_at, filtered by q=.
+// GET drains the dht log oldest->newest by local seq, filtered by q=.
 app.use("*", async (c, next) => {
   if (host(c) !== "db") return next();
   if (c.req.method === "POST") {
@@ -3113,8 +3123,8 @@ app.get("/n/unread", authed, async (c) => {
   const name = c.get("name");
   const [usr] = await sql`select orgs_r, last_seen_at from usr where name = ${name}`;
   const rT = usr?.orgs_r || [];
-  const rows = await sql<(Pick<Com, "cid" | "body" | "created_by" | "parent_cid"> & { total: number })[]>`
-    select cid, body, created_by, parent_cid, count(*) over()::int as total
+  const rows = await sql<(Pick<Com, "cid" | "body" | "c_flags" | "created_by" | "parent_cid"> & { total: number })[]>`
+    select cid, body, c_flags, created_by, parent_cid, count(*) over()::int as total
     from com c
     where ${notifWhere(name, sql`${rT}::text[]`)} and c.created_at > ${usr.last_seen_at}
     order by created_at desc limit 10
@@ -3122,7 +3132,7 @@ app.get("/n/unread", authed, async (c) => {
   return c.json({
     count: rows[0]?.total ?? 0,
     latest: rows.map((r) => ({
-      title: `@${r.created_by ?? "anon"}: ${(r.body || "").trim().slice(0, 80)}`,
+      title: `@${r.created_by ?? "anon"}: ${shownBody(r).trim().slice(0, 80)}`,
       url: `/c/${r.parent_cid || r.cid}#${r.cid}`,
     })),
   });

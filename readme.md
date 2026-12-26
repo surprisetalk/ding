@@ -85,8 +85,7 @@ A pref is a label plus a vote. Table `pref(uid, kind, val, vote)`, PK `(uid, kin
 - Post reactions differ. ▲ and ▼ toggle independently. `com_reaction_once` (partial unique index on
   `(parent_cid, created_by, body)` where `char_length(body) = 1`) counts each once. `createPost` uses
   `on conflict do nothing`.
-- `pref` is invisible to `refresh_score` and to `stat_tag`/`stat_usr`/`stat_domain`. Personalization is a separate
-  ranking stage.
+- `pref` is invisible to `refresh_score` and to `stat_tag`/`stat_domain`. Personalization is a separate ranking stage.
 - Only a `usr` pref that inserts is validated. `pref.val` has no FK. A deleted account leaves its row, and removal must
   still work.
 - Personalization applies to `GET /` on the default `hot` sort only. A logged-in `hot` feed runs a `mine`/`cand`/`pick`
@@ -122,7 +121,7 @@ Both surfaces render as `.tag-preset` chips.
 
 ### stats views
 
-- `stat_tag` and `stat_domain` are materialized. `stat_usr` is a plain view.
+- `stat_tag` and `stat_domain` are materialized.
 - `refreshStats()` refreshes both `CONCURRENTLY` on the `ding-refresh-stats` cron (every 10 min). Their unique indexes
   (`stat_tag_tag_idx`, `stat_domain_domain_idx`) allow it.
 - `refresh_score` ranks against a snapshot up to 10 minutes old. A new tag or domain earns no reputation until the next
@@ -229,8 +228,10 @@ and no forms. The empty state links `/?www=<domain>`. A bad `?url=` returns 400 
   - `refresh_score` maintains only `score`.
   - `hash`/`author_id`/`sig`/`parent_hash`/`t` carry the signed DHT identity. `created_by` is null for foreign authors
     (rendered by short hash).
-- `dht`: the signed, content-addressed, append-only log. It is the source of truth. `com`/`usr`/`org` are a rebuildable
-  projection. `seen_at` (local arrival) is the replication cursor, never the signed `ts`.
+- `dht`: the signed, content-addressed log. It is append-only, except that a key's newer `peer` row deletes its older
+  ones. It is the source of truth. `com`/`usr`/`org` are a rebuildable projection. `seq` (local arrival order) is the
+  replication cursor and the drain order. `seen_at` (local arrival time) only serves the `?t=` filter. Neither is the
+  signed `ts`.
 
 ## dht (decentralization)
 
@@ -260,7 +261,7 @@ http  ding.bar/key                           # download your custodial key (POST
   unsigned `com` path. Validation drops and rows that break a `db.sql` constraint use `DhtReject` (per row, returns
   `{ok,bad,errors}`). Infrastructure errors propagate as 5xx so peers retry.
 - `db.ding.bar` node endpoint (routed by `host()`): `POST` ingests NDJSON (per-row `verifyRow`, content-hash and ts-skew
-  checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seen_at`.
+  checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`.
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
   (the `[flagged]` suppression), and sets `dht.flagged` at the threshold. `ding flag <hash>` and the web flag button on
@@ -282,11 +283,13 @@ http  ding.bar/key                           # download your custodial key (POST
   `bots/checkmark.test.ts` mocks DNS and fetch.
 - Replication (pull): `dht.seq bigserial` is the local arrival order. `GET /db?after=<seq>` is keyset pagination, and
   returns the next `seq` in the `X-Ding-Cursor` header. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
-  `replicate(bootstrap, queries, cursor)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject` rows
-  per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and mirrors
-  a bootstrap in a 30s non-overlapping `replicate` loop.
+  `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
+  rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
+  mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
 - Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them. `publishPeer`
-  announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts hourly.
+  announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts hourly. Each node
+  keeps only the newest `peer` row of a key. `node.tsx` fetches a discovered peer through `fetchPublic`, so only
+  `BOOTSTRAP` may be on a private address.
 - WebSocket live-tail: `ws://…/db?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll `replicate`

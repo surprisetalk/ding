@@ -105,9 +105,11 @@ create index com_feed_idx on com (score desc) where parent_cid is null and orgs 
 create index com_root_score_idx on com (score desc) where parent_cid is null;
 create index com_domains_idx on com using gin (domains);
 
--- The DHT: signed, content-addressed, append-only log. Source of truth; com/usr/org
--- are a projection rebuilt from it. seen_at (LOCAL arrival) is the replication cursor,
--- never the attacker-controlled signed ts.
+-- The DHT: signed, content-addressed log. Source of truth; com/usr/org are a projection
+-- rebuilt from it. seq (LOCAL arrival order) is the replication cursor and the drain order.
+-- seen_at (LOCAL arrival time) only serves the ?t= filter. Neither is the attacker-controlled signed ts.
+-- NOTE: Append-only except peer rows: a key's newer peer row deletes its older ones. Alternative: filter them in the
+-- drain. It keeps every row but adds a subquery per row.
 create table dht (
   k        text primary key,                       -- content hash = sha256(canonical signed bytes)
   seq      bigserial,                               -- strictly-increasing LOCAL arrival order = the replication cursor
@@ -127,7 +129,6 @@ create table dht (
 );
 create unique index dht_seq_idx on dht (seq);
 create index dht_seen_idx on dht (seen_at);
-create index dht_id_idx on dht (id);
 create index dht_kind_ts_idx on dht (kind, pubkey, ts desc);
 create index dht_tags_idx on dht using gin (tags);
 create index dht_target_idx on dht (target);
@@ -139,28 +140,7 @@ create table used_nonce (
 );
 create index used_nonce_exp_idx on used_nonce (exp);
 
-create view stat_usr as
-with posts as (
-  select created_by as uid, count(*)::int as n
-  from com where parent_cid is null and char_length(body) > 1
-  group by created_by
-),
-rx as (
-  select p.created_by as uid,
-    count(*) filter (where r.body = '▲')::int as ups,
-    count(*) filter (where r.body = '▼')::int as downs
-  from com p join com r on r.parent_cid = p.cid and char_length(r.body) = 1
-  group by p.created_by
-)
-select u.name as uid,
-  coalesce(p.n, 0) as posts_count,
-  coalesce(r.ups, 0) as ups_received,
-  coalesce(r.downs, 0) as downs_received
-from usr u
-left join posts p on p.uid = u.name
-left join rx r on r.uid = u.name;
-
--- MATERIALIZED, unlike its stat_usr/stat_domain siblings: as a plain view this aggregates
+-- MATERIALIZED: as a plain view this aggregates
 -- every public root post and every reaction on EVERY read, and it is read once per
 -- logged-in frontpage load (the `disco` chip sample) plus once per refresh_score call.
 -- The numbers are slow-moving reputation, so a periodic snapshot is the right shape.
@@ -196,6 +176,8 @@ group by d.domain;
 
 create unique index stat_domain_domain_idx on stat_domain (domain);
 
+-- NOTE: usr_agg counts one author per target. Alternative: a stat_usr view grouped by author. Postgres does not push the
+-- join into its group by, so each call would aggregate every user's posts and reactions.
 create or replace function refresh_score(cids int[]) returns void language sql as $$
   with
   targets as (select cid, tags, domains, links, created_by, created_at from com where cid = any(cids)),
@@ -219,11 +201,18 @@ create or replace function refresh_score(cids int[]) returns void language sql a
     group by t.cid
   ),
   usr_agg as (
-    select t.cid,
-      coalesce(su.posts_count, 0) as posts_count,
-      coalesce(su.ups_received, 0) as ups_received,
-      coalesce(su.downs_received, 0) as downs_received
-    from targets t left join stat_usr su on su.uid = t.created_by
+    select t.cid, n.posts_count, r.ups_received, r.downs_received
+    from targets t
+    cross join lateral (
+      select count(*)::int as posts_count
+      from com where created_by = t.created_by and parent_cid is null and char_length(body) > 1
+    ) n
+    cross join lateral (
+      select count(*) filter (where x.body = '▲')::int as ups_received,
+        count(*) filter (where x.body = '▼')::int as downs_received
+      from com p join com x on x.parent_cid = p.cid and char_length(x.body) = 1
+      where p.created_by = t.created_by
+    ) r
   ),
   burst_agg as (
     select t.cid, count(c2.cid)::int as burst
@@ -242,7 +231,7 @@ create or replace function refresh_score(cids int[]) returns void language sql a
       - interval '6 hours'   * ln(coalesce((c.c_reactions->'▼')::int, 0) + 1)
       + interval '1 hour'    * ln(ua.ups_received::float / ln(ua.posts_count + 2) + 1)
       - interval '3 hours'   * ln(ua.downs_received::float / ln(ua.posts_count + 2) + 1)
-      - interval '48 hours'  * (case when c.created_by like 'bot_%' then 1 else 0 end)
+      - interval '48 hours'  * (case when c.created_by ~ '^bot_' then 1 else 0 end)
       + interval '1 hour'    * ln(ta.tag_ups_idf + 1)
       - interval '3 hours'   * ln(ta.tag_downs_idf + 1)
       + interval '1 hour'    * ln(c.c_comments + 1)

@@ -9,6 +9,7 @@
 //   NODE_KEY      this node's {pubkey,jwk} for signing its peer row (else ephemeral)
 
 import app, { discoverPeers, publishPeer, replicate } from "./server.tsx";
+import { fetchPublic } from "./bots.ts";
 import { genKey, importPriv, pubHexOf } from "./dht.ts";
 
 const BOOTSTRAP = Deno.env.get("BOOTSTRAP") ?? "https://db.ding.bar";
@@ -38,7 +39,9 @@ let peerUrls: string[] = []; // the bootstrap is always included as a trust anch
 const mirrorAll = async () => {
   for (const url of [BOOTSTRAP, ...peerUrls]) {
     try {
-      cursors[url] = await replicate(url, QUERIES, cursors[url] ?? "0");
+      // NOTE: A discovered peer on a private or tailnet address is refused; only BOOTSTRAP may be private. Alternative:
+      // plain fetch for every peer. Then anybody with a key makes each replica GET any host on its LAN.
+      cursors[url] = await replicate(url, QUERIES, cursors[url] ?? "0", url === BOOTSTRAP ? fetch : fetchPublic);
     } catch (e) {
       console.error(`node: replicate ${url} failed (will retry): ${e instanceof Error ? e.message : e}`);
     }
