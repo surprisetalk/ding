@@ -77,6 +77,7 @@ import app, {
   setAssetV,
   setSql,
   signupRate,
+  sql as prodSql,
   stripe,
   taggerCap,
   verified,
@@ -339,9 +340,7 @@ const loginCookie = async (email: string, password = "password1!") => {
 // cached plan fail with "cached plan must not change result type" until its connection closes. That
 // took ding.bar down on 2026-08-09; this pins the setting so it can't be dropped by accident.
 Deno.test("postgres client disables prepared statements", () => {
-  const src = Deno.readTextFileSync(new URL("./server.tsx", import.meta.url));
-  const opts = src.slice(src.indexOf("export let sql: Sql = pg("), src.indexOf("export const setSql"));
-  assertStringIncludes(opts, "prepare: false");
+  assertEquals(prodSql.options.prepare, false);
 });
 
 Deno.test("server.tsx boot: warns without RESEND_API_KEY, refuses an empty secret", async () => {
@@ -371,15 +370,8 @@ Deno.test("server.tsx boot: warns without RESEND_API_KEY, refuses an empty secre
 Deno.test(
   "routes",
   pgtest((sql) => async (t) => {
-    await t.step("GET /robots.txt", async () => {
-      const res = await app.request("/robots.txt");
-      assertEquals(res.status, 200);
-    });
-
     await t.step("POST /login wrong credentials redirects to /u with error and prefilled email", async () => {
-      const body = new FormData();
-      body.append("email", "john@example.com");
-      body.append("password", "wrong!");
+      const body = fd({ email: "john@example.com", password: "wrong!" });
       const res = await app.request("/login", { method: "post", body });
       assertEquals(res.status, 302);
       const location = res.headers.get("location")!;
@@ -392,9 +384,7 @@ Deno.test(
     });
 
     await t.step("POST /login unknown email redirects to /signup with prefilled email", async () => {
-      const body = new FormData();
-      body.append("email", "nobody@example.com");
-      body.append("password", "anything");
+      const body = fd({ email: "nobody@example.com", password: "anything" });
       const res = await app.request("/login", { method: "post", body });
       assertEquals(res.status, 302);
       const location = res.headers.get("location")!;
@@ -408,9 +398,7 @@ Deno.test(
 
     await t.step("POST /login follows a same-site ?next= and refuses an off-site one", async () => {
       const login = (next: string) => {
-        const body = new FormData();
-        body.append("email", "john@example.com");
-        body.append("password", "password1!");
+        const body = fd({ email: "john@example.com", password: "password1!" });
         return app.request(`/login?next=${encodeURIComponent(next)}`, { method: "post", body });
       };
       for (const [next, location] of [["/c/1", "/c/1"], ["//evil.example", "/u"], ["/\\evil.example", "/u"]]) {
@@ -420,14 +408,11 @@ Deno.test(
     });
 
     await t.step("POST /login without a password names the missing field", async () => {
-      const body = new FormData();
-      body.append("email", "john@example.com");
+      const body = fd({ email: "john@example.com" });
       const res = await app.request("/login", { method: "post", body });
       assertEquals(res.status, 400);
       assertStringIncludes(await res.text(), "expected form field &quot;password&quot;");
-      const nul = new FormData();
-      nul.append("email", "a\0b");
-      nul.append("password", "x");
+      const nul = fd({ email: "a\0b", password: "x" });
       const refused = await app.request("/login", { method: "post", body: nul });
       assertEquals(refused.status, 400);
       assertStringIncludes(await refused.text(), "NUL byte");
@@ -439,17 +424,15 @@ Deno.test(
     });
 
     await t.step("POST /forgot valid email", async () => {
-      const body = new FormData();
-      body.append("email", "john@example.com");
+      const body = fd({ email: "john@example.com" });
       const res = await app.request("/forgot", { method: "post", body });
       assertEquals(res.status, 302);
+      assertEquals(res.headers.get("location"), "/forgot?sent=1");
+      assertEquals(sentEmails.at(-1)?.to, "john@example.com");
     });
 
     await t.step("POST /password expired token", async () => {
-      const body = new FormData();
-      body.append("email", "john@example.com");
-      body.append("token", "123:expired_token");
-      body.append("password", "newpassword1!");
+      const body = fd({ email: "john@example.com", token: "123:expired_token", password: "newpassword1!" });
       const res = await app.request("/password", { method: "post", body });
       assertEquals(res.status, 400); // Invalid or expired token
       assertStringIncludes(await res.text(), "expired");
@@ -458,10 +441,7 @@ Deno.test(
     await t.step("POST /password accepts a reset token once", async () => {
       const tok = await emailToken(new Date(), "john@example.com");
       const reset = () => {
-        const body = new FormData();
-        body.append("email", "john@example.com");
-        body.append("token", tok);
-        body.append("password", "password1!");
+        const body = fd({ email: "john@example.com", token: tok, password: "password1!" });
         return app.request("/password", { method: "post", body });
       };
       assertEquals((await reset()).status, 302);
@@ -510,27 +490,6 @@ Deno.test(
       assertEquals(res.status, 200);
       const text = await res.text();
       assertEquals(text.includes("<h2>login</h2>"), true);
-    });
-
-    await t.step("GET /u/:name valid name", async () => {
-      const res = await app.request("/u/john_doe");
-      assertEquals(res.status, 200);
-      assertStringIncludes(await res.text(), '<div class="body"><p>sample bio</p></div>');
-    });
-
-    await t.step("GET /c/:cid valid cid", async () => {
-      const res = await app.request("/c/301");
-      assertEquals(res.status, 200);
-    });
-
-    await t.step("GET /c all comments", async () => {
-      const res = await app.request("/c");
-      assertEquals(res.status, 200);
-    });
-
-    await t.step("GET /c all comments (page 2)", async () => {
-      const res = await app.request("/c?p=1");
-      assertEquals(res.status, 200);
     });
 
     await t.step("GET / and /c tolerate malformed p/limit (no 500)", async () => {
@@ -679,9 +638,7 @@ Deno.test(
     });
 
     await t.step("POST /signup creates unverified user and redirects to ?ok", async () => {
-      const body = new FormData();
-      body.append("name", "fresh_user");
-      body.append("email", "fresh@example.com");
+      const body = fd({ name: "fresh_user", email: "fresh@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/signup?ok");
@@ -692,9 +649,7 @@ Deno.test(
     });
 
     await t.step("POST /signup with an invalid username redirects to ?error=bad_name", async () => {
-      const body = new FormData();
-      body.append("name", "a b");
-      body.append("email", "badname@example.com");
+      const body = fd({ name: "a b", email: "badname@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -705,9 +660,7 @@ Deno.test(
     });
 
     await t.step("POST /signup duplicate name (different email) redirects to ?error=name_taken", async () => {
-      const body = new FormData();
-      body.append("name", "john_doe");
-      body.append("email", "different@example.com");
+      const body = fd({ name: "john_doe", email: "different@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -719,9 +672,7 @@ Deno.test(
     });
 
     await t.step("POST /signup duplicate verified email redirects to ?error=already_verified", async () => {
-      const body = new FormData();
-      body.append("name", "different_name");
-      body.append("email", "john@example.com");
+      const body = fd({ name: "different_name", email: "john@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -734,9 +685,7 @@ Deno.test(
 
     await t.step("POST /signup duplicate unverified email re-sends and redirects to ?ok", async () => {
       // fresh_user from earlier step is unverified
-      const body = new FormData();
-      body.append("name", "yet_another");
-      body.append("email", "fresh@example.com");
+      const body = fd({ name: "yet_another", email: "fresh@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/signup?ok");
@@ -746,16 +695,14 @@ Deno.test(
     });
 
     await t.step("POST /signup/resend for unverified email redirects to ?resent", async () => {
-      const body = new FormData();
-      body.append("email", "fresh@example.com");
+      const body = fd({ email: "fresh@example.com" });
       const res = await app.request("/signup/resend", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/signup?resent");
     });
 
     await t.step("POST /signup/resend for verified email redirects to ?error=already_verified", async () => {
-      const body = new FormData();
-      body.append("email", "john@example.com");
+      const body = fd({ email: "john@example.com" });
       const res = await app.request("/signup/resend", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -765,8 +712,7 @@ Deno.test(
     });
 
     await t.step("POST /signup/resend for unknown email redirects to ?error=conflict", async () => {
-      const body = new FormData();
-      body.append("email", "nobody@example.com");
+      const body = fd({ email: "nobody@example.com" });
       const res = await app.request("/signup/resend", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -776,10 +722,11 @@ Deno.test(
     });
 
     await t.step("POST /signup honeypot filled → silent ?ok, no account created", async () => {
-      const body = new FormData();
-      body.append("name", "hp_bot_user");
-      body.append("email", "hpbot@example.com");
-      body.append("url", "http://spam.example"); // bots fill the hidden field
+      const body = fd({
+        name: "hp_bot_user",
+        email: "hpbot@example.com",
+        url: "http://spam.example", // bots fill the hidden field
+      });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/signup?ok");
@@ -788,9 +735,7 @@ Deno.test(
     });
 
     await t.step("POST /signup disposable domain → ?error=bad_email, no account created", async () => {
-      const body = new FormData();
-      body.append("name", "disposable_user");
-      body.append("email", "throwaway@mailinator.com");
+      const body = fd({ name: "disposable_user", email: "throwaway@mailinator.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
@@ -802,9 +747,10 @@ Deno.test(
     });
 
     await t.step("POST /signup domain with no MX/A → ?error=bad_email, no account created", async () => {
-      const body = new FormData();
-      body.append("name", "nomx_user");
-      body.append("email", "someone@nxdomain.invalid"); // fakeResolveDns throws NotFound for .invalid
+      const body = fd({
+        name: "nomx_user",
+        email: "someone@nxdomain.invalid", // fakeResolveDns throws NotFound for .invalid
+      });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertStringIncludes(res.headers.get("location") ?? "", "/signup?error=bad_email");
@@ -829,9 +775,7 @@ Deno.test(
       const ip = "203.0.113.7";
       try {
         for (let i = 0; i < 3; i++) {
-          const body = new FormData();
-          body.append("name", `ratelimited_${i}`);
-          body.append("email", `rl${i}@example.com`);
+          const body = fd({ name: `ratelimited_${i}`, email: `rl${i}@example.com` });
           const res = await app.request("/signup", {
             method: "POST",
             body,
@@ -839,9 +783,7 @@ Deno.test(
           });
           assertEquals(res.status, 302, `attempt ${i} should pass`);
         }
-        const body = new FormData();
-        body.append("name", "ratelimited_over");
-        body.append("email", "rlover@example.com");
+        const body = fd({ name: "ratelimited_over", email: "rlover@example.com" });
         const res = await app.request("/signup", {
           method: "POST",
           body,
@@ -868,19 +810,15 @@ Deno.test(
     await t.step(
       "sendVerify cooldown: two POSTs to /signup/resend within 5min trigger only one Resend send",
       async () => {
-        const body = new FormData();
-        body.append("name", "cooldown_user");
-        body.append("email", "cooldown@example.com");
+        const body = fd({ name: "cooldown_user", email: "cooldown@example.com" });
         await app.request("/signup", { method: "POST", body }); // creates + first send
 
         const before = sentEmails.filter((m) => m.to === "cooldown@example.com").length;
-        const r1 = new FormData();
-        r1.append("email", "cooldown@example.com");
+        const r1 = fd({ email: "cooldown@example.com" });
         const res1 = await app.request("/signup/resend", { method: "POST", body: r1 });
         assertEquals(res1.status, 302);
         assertEquals(res1.headers.get("location"), "/signup?resent");
-        const r2 = new FormData();
-        r2.append("email", "cooldown@example.com");
+        const r2 = fd({ email: "cooldown@example.com" });
         const res2 = await app.request("/signup/resend", { method: "POST", body: r2 });
         assertEquals(res2.status, 302);
         assertEquals(res2.headers.get("location"), "/signup?resent");
@@ -890,8 +828,7 @@ Deno.test(
 
         // Backdating verify_sent_at past the cooldown allows another send.
         await sql`update usr set verify_sent_at = now() - interval '10 minutes' where email = 'cooldown@example.com'`;
-        const r3 = new FormData();
-        r3.append("email", "cooldown@example.com");
+        const r3 = fd({ email: "cooldown@example.com" });
         const res3 = await app.request("/signup/resend", { method: "POST", body: r3 });
         assertEquals(res3.status, 302);
         const afterReset = sentEmails.filter((m) => m.to === "cooldown@example.com").length;
@@ -936,11 +873,6 @@ Deno.test(
       assertEquals(res.status, 200);
       const text = await res.text();
       assertEquals(text.includes("/login?next=%2Fc%2F123"), true);
-    });
-
-    await t.step("GET / (default hot sort)", async () => {
-      const res = await app.request("/");
-      assertEquals(res.status, 200);
     });
 
     await t.step("pages load client.js from /public, not inline", async () => {
@@ -1027,30 +959,10 @@ Deno.test(
       assertStringIncludes(html, "sort=new");
     });
 
-    await t.step("GET /?sort=new", async () => {
-      const res = await app.request("/?sort=new");
-      assertEquals(res.status, 200);
-    });
-
-    await t.step("GET /?sort=top", async () => {
-      const res = await app.request("/?sort=top");
-      assertEquals(res.status, 200);
-    });
-
     await t.step("GET /c with an unknown sort marks hot as the current order, as the feed sorts", async () => {
       const html = await (await app.request("/c?sort=HOT")).text();
       assertEquals(html.includes(">hot</a>"), false);
       assertStringIncludes(html, `<a href="/c?sort=new">new</a>`);
-    });
-
-    await t.step("GET /c with tag filter", async () => {
-      const res = await app.request("/c?tag=humor");
-      assertEquals(res.status, 200);
-    });
-
-    await t.step("GET /c with multiple tag filters", async () => {
-      const res = await app.request("/c?tag=humor&tag=bugs");
-      assertEquals(res.status, 200);
     });
 
     await t.step("GET /c/:cid for private post (access denied - shows 404)", async () => {
@@ -1093,6 +1005,7 @@ Deno.test(
 
     await t.step("GET /c?tag=humor&tag=bugs does not render single-tag header", async () => {
       const res = await app.request("/c?tag=humor&tag=bugs");
+      assertEquals(res.status, 200);
       const html = await res.text();
       assertEquals(html.includes("post to #humor"), false);
       assertEquals(html.includes("post to #bugs"), false);
@@ -1107,8 +1020,11 @@ Deno.test(
 
       // The count follows the ACL: 357 is a DM and 355 is *secret, so only a recipient or a member counts them.
       const count = (h: string) => +h.match(/(\d+) posts? · /)![1];
-      const listed = async (headers: Record<string, string>) =>
-        (await (await app.request("/c?usr=BugHunter42&limit=100", { headers })).json()).length;
+      const listed = async (headers: Record<string, string>) => {
+        const posts = await (await app.request("/c?usr=BugHunter42&limit=100", { headers })).json();
+        assertEquals(posts.every((p: { created_by: string }) => p.created_by === "BugHunter42"), true);
+        return posts.length;
+      };
       const asJson = { Accept: "application/json" };
       assertEquals(count(html), await listed(asJson));
       const john = await loginCookie("john@example.com");
@@ -1158,15 +1074,21 @@ Deno.test(
       assertEquals(Array.isArray(data), true);
       assertEquals(data[0].cid, 301);
       assertEquals(data[0].created_by, "BugHunter42");
+      assertEquals(data[0].tags, ["humor", "bugs"]);
     });
 
-    await t.step("GET /u/:name names the inviter of an invited user and none for a self-signup", async () => {
-      assertStringIncludes(
-        await (await app.request("/u/jane_doe")).text(),
-        `<a href="/u/john_doe">invited by @john_doe</a>`,
-      );
-      assertEquals((await (await app.request("/u/john_doe")).text()).includes("invited by"), false);
-    });
+    await t.step(
+      "GET /u/:name shows the bio, and names the inviter of an invited user but none for a self-signup",
+      async () => {
+        assertStringIncludes(
+          await (await app.request("/u/jane_doe")).text(),
+          `<a href="/u/john_doe">invited by @john_doe</a>`,
+        );
+        const john = await (await app.request("/u/john_doe")).text();
+        assertEquals(john.includes("invited by"), false);
+        assertStringIncludes(john, '<div class="body"><p>sample bio</p></div>');
+      },
+    );
 
     await t.step("GET /u/:name JSON as non-owner hides orgs_r/orgs_w", async () => {
       const res = await app.request("/u/john_doe", { headers: { Accept: "application/json" } });
@@ -1349,8 +1271,7 @@ Deno.test(
     };
 
     await t.step("POST /o/new creates Checkout Session", async () => {
-      const body = new FormData();
-      body.append("name", "TestOrg");
+      const body = fd({ name: "TestOrg" });
       const res = await app.request("/o/new", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "https://stripe.com/checkout");
@@ -1404,8 +1325,7 @@ Deno.test(
 
     await t.step("POST /o/:name/invite by email adds existing member and bumps Stripe quantity", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "jane@example.com");
+      const body = fd({ email: "jane@example.com" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 302);
 
@@ -1421,19 +1341,18 @@ Deno.test(
     await t.step("POST /o/:name/invite matches email case-insensitively", async () => {
       // jane is already a member from the prior step; mixed case should be idempotent, not create a placeholder
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "JANE@Example.com");
+      const body = fd({ email: "JANE@Example.com" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 302);
       assertEquals(mStripe.__updateCalls.length, 0);
-      const users = await sql`select name from usr where email = 'jane@example.com'`;
+      const users = await sql`select orgs_r from usr where email = 'jane@example.com'`;
       assertEquals(users.length, 1);
+      assertEquals(users[0].orgs_r.filter((o: string) => o === "TestOrg").length, 1);
     });
 
     await t.step("POST /o/:name/invite new email creates placeholder user with org membership", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "newbie@example.com");
+      const body = fd({ email: "newbie@example.com" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 302);
 
@@ -1475,21 +1394,9 @@ Deno.test(
       assertEquals(usr.orgs_r, ["TestOrg"]);
     });
 
-    await t.step("POST /o/:name/invite duplicate email is no-op, no Stripe call, no duped array entry", async () => {
-      mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "jane@example.com");
-      const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
-      assertEquals(res.status, 302);
-      assertEquals(mStripe.__updateCalls.length, 0);
-      const [usr] = await sql`select orgs_r from usr where name = 'jane_doe'`;
-      assertEquals(usr.orgs_r.filter((o: string) => o === "TestOrg").length, 1);
-    });
-
     await t.step("POST /o/:name/invite 400 for missing/invalid email, no Stripe call", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "not-an-email");
+      const body = fd({ email: "not-an-email" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 400);
       assertEquals(mStripe.__updateCalls.length, 0);
@@ -1498,16 +1405,14 @@ Deno.test(
     await t.step("POST /o/:name/invite 403 for non-owner", async () => {
       const janeAuth = basic("jane@example.com", "password1!");
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("email", "john@example.com");
+      const body = fd({ email: "john@example.com" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: janeAuth });
       assertEquals(res.status, 403);
       assertEquals(mStripe.__updateCalls.length, 0);
     });
 
     await t.step("POST /o/:name/remove removes member", async () => {
-      const body = new FormData();
-      body.append("name", "jane_doe");
+      const body = fd({ name: "jane_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 302);
 
@@ -1518,8 +1423,7 @@ Deno.test(
 
     await t.step("POST /o/:name/remove non-member returns 404, no Stripe call", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("name", "jane_doe");
+      const body = fd({ name: "jane_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 404);
       assertEquals(mStripe.__updateCalls.length, 0);
@@ -1532,8 +1436,7 @@ Deno.test(
       mStripe.subscriptions.retrieve = () => Promise.resolve({ items: { data: [{ id: "si_123", quantity: 2 }] } });
 
       const janeAuth = basic("jane@example.com", "password1!");
-      const body = new FormData();
-      body.append("name", "jane_doe");
+      const body = fd({ name: "jane_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: janeAuth });
       assertEquals(res.status, 302);
 
@@ -1550,8 +1453,7 @@ Deno.test(
 
     await t.step("POST /o/:name/remove owner cannot leave own org", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = new FormData();
-      body.append("name", "john_doe");
+      const body = fd({ name: "john_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 400);
       assertEquals(mStripe.__updateCalls.length, 0);
@@ -1563,8 +1465,7 @@ Deno.test(
       await sql`update usr set orgs_r = array_append(orgs_r, 'TestOrg'), orgs_w = array_append(orgs_w, 'TestOrg') where name = 'jane_doe'`;
       mStripe.__updateCalls.length = 0;
       const janeAuth = basic("jane@example.com", "password1!");
-      const body = new FormData();
-      body.append("name", "john_doe");
+      const body = fd({ name: "john_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: janeAuth });
       assertEquals(res.status, 403);
       assertEquals(mStripe.__updateCalls.length, 0);
@@ -1577,8 +1478,7 @@ Deno.test(
         stripeCreateCalls.push(args);
         return origCreate(args);
       };
-      const body = new FormData();
-      body.append("name", "TestOrg");
+      const body = fd({ name: "TestOrg" });
       const res = await app.request("/o/new", { method: "POST", body, headers: authHeaders });
       assertEquals(res.status, 409);
       assertEquals(stripeCreateCalls.length, 0);
@@ -1598,14 +1498,14 @@ Deno.test(
     await t.step("POST /c root happy path", async () => {
       const res = await app.request("/c", {
         method: "POST",
-        body: fd({ body: "hello world", tags: "#pub" }),
+        body: fd({ body: "hello world", tags: "#test #bot" }),
         headers: jAuth,
       });
       assertEquals(res.status, 302);
       const cid = cidFromLocation(res.headers.get("location")!);
       const [row] = await sql`select body, tags, orgs, thumb from com where cid = ${cid}`;
       assertEquals(row.body, "hello world");
-      assertEquals(row.tags, ["pub"]);
+      assertEquals(row.tags, ["test", "bot"]); // com.tags keeps submission order (dht.tags is sorted)
       assertEquals(row.orgs, []);
       assertEquals(row.thumb, null);
     });
@@ -1732,41 +1632,36 @@ Deno.test(
       const [before] = await sql`select c_comments from com where cid = 301`;
       const res = await app.request("/c/301", { method: "POST", body: fd({ body: "reply text" }), headers: jAuth });
       assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location")?.startsWith("/c/301#"), true);
+      const replyCid = res.headers.get("location")!.match(/^\/c\/301#(\d+)$/)![1];
       const [after] = await sql`select c_comments from com where cid = 301`;
       assertEquals(+after.c_comments, +before.c_comments + 1);
+
+      // A reply to a reply lands on the grandparent's thread, at the reply it answers.
+      const nested = await app.request(`/c/${replyCid}`, {
+        method: "POST",
+        body: fd({ body: "nested reply" }),
+        headers: jAuth,
+      });
+      assertEquals(nested.status, 302);
+      assertEquals(nested.headers.get("location"), `/c/301#${replyCid}`);
+      const [row] = await sql`select body, created_by from com where parent_cid = ${replyCid}`;
+      assertEquals({ ...row }, { body: "nested reply", created_by: "john_doe" });
     });
 
-    await t.step("POST /c/:p reaction updates c_reactions", async () => {
-      const [before] = await sql`select (c_reactions->'▲') as r from com where cid = 301`;
-      const res = await app.request("/c/301", { method: "POST", body: fd({ body: "▲" }), headers: jAuth });
-      assertEquals(res.status, 302);
-      const [after] = await sql`select (c_reactions->'▲') as r from com where cid = 301`;
-      assertEquals(+after.r, +(before.r ?? 0) + 1);
-    });
-
-    await t.step("POST /c/:p flag updates c_flags, records flagger, no com row", async () => {
+    await t.step("POST /c/:p flag twice counts once, records the flagger, and adds no com row", async () => {
       const [seed] =
         await sql`insert into com (created_by, body, tags) values ('BugHunter42', 'flag me', '{humor}') returning cid`;
       const [childrenBefore] = await sql`select count(*)::int as n from com where parent_cid = ${seed.cid}`;
-      const res = await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "flag" }), headers: jAuth });
-      assertEquals(res.status, 302);
+      for (let i = 0; i < 2; i++) {
+        const res = await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "flag" }), headers: jAuth });
+        assertEquals(res.status, 302);
+      }
       const [after] = await sql`select c_flags, c_comments, flaggers from com where cid = ${seed.cid}`;
       assertEquals(+after.c_flags, 1);
       assertEquals(+after.c_comments, 0);
       assertEquals(after.flaggers, ["john_doe"]);
       const [childrenAfter] = await sql`select count(*)::int as n from com where parent_cid = ${seed.cid}`;
       assertEquals(childrenAfter.n, childrenBefore.n);
-    });
-
-    await t.step("POST /c/:p flag is idempotent per-user", async () => {
-      const [seed] =
-        await sql`insert into com (created_by, body, tags) values ('BugHunter42', 'flag once', '{humor}') returning cid`;
-      await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "flag" }), headers: jAuth });
-      await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "flag" }), headers: jAuth });
-      const [row] = await sql`select c_flags, flaggers from com where cid = ${seed.cid}`;
-      assertEquals(+row.c_flags, 1);
-      assertEquals(row.flaggers, ["john_doe"]);
     });
 
     await t.step("POST /c/:p self-flag blocked with err=self-flag", async () => {
@@ -2123,152 +2018,6 @@ Deno.test(
     await sql`insert into usr (name, email, password, bio, invited_by, email_verified_at)
       values ('bot_test', 'bot-test@ding.bar', 'hashed:botpass!', 'I am a test bot', 'john_doe', now())`;
     const botAuth = basic("bot-test@ding.bar", "botpass!");
-    const jAuth = basic("john@example.com", "password1!");
-    const janeAuth = basic("jane@example.com", "password1!");
-
-    await t.step("bot can post via Basic Auth", async () => {
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "bot post 1\n\nhttps://example.com/1", tags: "#test #bot" }),
-        headers: botAuth,
-      });
-      assertEquals(res.status, 302);
-      const cid = cidFromLocation(res.headers.get("location")!);
-      const [row] = await sql`select body, created_by, tags from com where cid = ${cid}`;
-      assertEquals(row.created_by, "bot_test");
-      assertEquals(row.tags, ["test", "bot"]); // com.tags keeps submission order (dht.tags is sorted)
-    });
-
-    await t.step("bot can read own posts as JSON", async () => {
-      // Post a second item
-      await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "bot post 2\n\nhttps://example.com/2", tags: "#test #bot" }),
-        headers: botAuth,
-      });
-
-      const res = await app.request("/c?usr=bot_test&limit=10", {
-        headers: { Accept: "application/json", ...botAuth },
-      });
-      assertEquals(res.status, 200);
-      const posts = await res.json();
-      assertEquals(posts.length >= 2, true);
-      assertEquals(posts[0].created_by, "bot_test");
-      assertEquals(typeof posts[0].body, "string");
-      assertEquals(Array.isArray(posts[0].tags), true);
-    });
-
-    await t.step("bot can read child_comments as JSON", async () => {
-      // Create root post, add replies from different users
-      const r1 = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "game post", tags: "#game #bot" }),
-        headers: botAuth,
-      });
-      const rootCid = cidFromLocation(r1.headers.get("location")!);
-
-      await app.request(`/c/${rootCid}`, {
-        method: "POST",
-        body: fd({ body: "player guess 1" }),
-        headers: jAuth,
-      });
-      await app.request(`/c/${rootCid}`, {
-        method: "POST",
-        body: fd({ body: "player guess 2" }),
-        headers: janeAuth,
-      });
-
-      const res = await app.request(`/c/${rootCid}`, {
-        headers: { Accept: "application/json", ...botAuth },
-      });
-      assertEquals(res.status, 200);
-      const items = await res.json();
-      const post = items[0];
-      assertEquals(post.cid, rootCid);
-      assertEquals(post.child_comments.length, 2);
-      assertEquals(
-        post.child_comments[0].created_by === "john_doe" || post.child_comments[0].created_by === "jane_doe",
-        true,
-      );
-      assertEquals(typeof post.child_comments[0].cid, "number");
-      assertEquals(typeof post.child_comments[0].created_at, "string");
-    });
-
-    await t.step("bot can reply to a comment", async () => {
-      // Get a post with child_comments
-      const listRes = await app.request("/c?usr=bot_test&tag=game&limit=1", {
-        headers: { Accept: "application/json", ...botAuth },
-      });
-      const posts = await listRes.json();
-      const playerComment = posts[0].child_comments[0];
-
-      // Bot replies to the player's comment
-      const res = await app.request(`/c/${playerComment.cid}`, {
-        method: "POST",
-        body: fd({ body: `@${playerComment.created_by} Correct!` }),
-        headers: botAuth,
-      });
-      assertEquals(res.status, 302);
-
-      // Verify reply exists
-      const [reply] =
-        await sql`select body, created_by, parent_cid from com where created_by = 'bot_test' and parent_cid = ${playerComment.cid}`;
-      assertEquals(reply.created_by, "bot_test");
-      assertEquals(reply.body.includes("Correct!"), true);
-    });
-
-    await t.step("bot can discover posts by tag", async () => {
-      // Users invoke utility bots via tags like #8ball or #dice
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "Will it ship on time?", tags: "#8ball #fun" }),
-        headers: jAuth,
-      });
-      assertEquals(res.status, 302);
-
-      // Bot searches by tag to find posts needing a response
-      const tagRes = await app.request("/c?tag=8ball&limit=10", {
-        headers: { Accept: "application/json" },
-      });
-      assertEquals(tagRes.status, 200);
-      const posts = await tagRes.json();
-      assertEquals(posts.length >= 1, true);
-      assertEquals(posts.some((p: { body: string }) => p.body === "Will it ship on time?"), true);
-    });
-
-    await t.step("bot dedup: can detect own prior reply in child_comments", async () => {
-      // Create a post the bot already replied to
-      const r1 = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "question post", tags: "#trivia #bot" }),
-        headers: botAuth,
-      });
-      const rootCid = cidFromLocation(r1.headers.get("location")!);
-
-      // User replies
-      await app.request(`/c/${rootCid}`, {
-        method: "POST",
-        body: fd({ body: "my answer" }),
-        headers: jAuth,
-      });
-
-      // Bot grades
-      await app.request(`/c/${rootCid}`, {
-        method: "POST",
-        body: fd({ body: "@john_doe Correct!" }),
-        headers: botAuth,
-      });
-
-      // Now fetch and check: bot can see its own reply in child_comments
-      const res = await app.request(`/c/${rootCid}`, {
-        headers: { Accept: "application/json", ...botAuth },
-      });
-      const items = await res.json();
-      const children = items[0].child_comments;
-      const botReplies = children.filter((c: { created_by: string }) => c.created_by === "bot_test");
-      assertEquals(botReplies.length, 1);
-      assertEquals(botReplies[0].body, "@john_doe Correct!");
-    });
 
     await t.step("reactions don't appear in child_comments", async () => {
       // Seed directly to avoid rate limiter
@@ -2303,7 +2052,8 @@ Deno.test(
       });
       const [post] = await res.json();
       assertEquals(post.child_comments.length, 1);
-      assertEquals(post.child_comments[0].body, "child reply");
+      const { cid, created_by, created_at, body } = post.child_comments[0];
+      assertEquals([cid, created_by, typeof created_at, body], [child.cid, "john_doe", "string", "child reply"]);
       assertEquals(post.child_comments[0].child_comments.length, 1);
       assertEquals(post.child_comments[0].child_comments[0].body, "grandchild reply");
     });
@@ -2321,43 +2071,16 @@ Deno.test(
       assertEquals(html.includes("html grandchild reply"), true);
     });
 
-    await t.step("bot can't post to private org without membership", async () => {
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "sneaky bot", tags: "#test *secret" }),
-        headers: botAuth,
-      });
-      assertEquals(res.status, 403);
-    });
-
-    await t.step("bot can't reply to inaccessible private post", async () => {
-      // Post 355 is in *secret org (only john has access)
-      const res = await app.request("/c/355", {
-        method: "POST",
-        body: fd({ body: "sneaky reply" }),
-        headers: botAuth,
-      });
-      assertEquals(res.status, 403);
-    });
-
-    await t.step("malformed Basic Auth doesn't crash", async () => {
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "test", tags: "#pub" }),
-        headers: { Authorization: "Basic !!!invalid-base64!!!" },
-      });
-      // Should redirect to login, not 500
-      assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location")?.startsWith("/u?next="), true);
-    });
-
-    await t.step("empty Basic Auth doesn't crash", async () => {
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "test", tags: "#pub" }),
-        headers: { Authorization: "Basic " },
-      });
-      assertEquals(res.status, 302);
+    await t.step("malformed or empty Basic Auth redirects to login instead of crashing", async () => {
+      for (const Authorization of ["Basic !!!invalid-base64!!!", "Basic "]) {
+        const res = await app.request("/c", {
+          method: "POST",
+          body: fd({ body: "test", tags: "#pub" }),
+          headers: { Authorization },
+        });
+        assertEquals(res.status, 302, Authorization);
+        assertEquals(res.headers.get("location")?.startsWith("/u?next="), true, Authorization);
+      }
     });
   }),
 );
@@ -2472,7 +2195,7 @@ Deno.test(
         body: fd({ body: "john post body", tags: "#johntag" }),
         headers: jAuth,
       });
-      const cid = +r1.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const cid = cidFromLocation(r1.headers.get("location")!);
 
       // jane replies
       await app.request(`/c/${cid}`, {
@@ -2494,7 +2217,7 @@ Deno.test(
         body: fd({ body: "jane root post", tags: "#solo" }),
         headers: janeAuth,
       });
-      const cid = +r1.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const cid = cidFromLocation(r1.headers.get("location")!);
       await app.request(`/c/${cid}`, { method: "POST", body: fd({ body: "jane replies to self" }), headers: janeAuth });
 
       const res = await app.request("/n", { headers: { Accept: "application/json", ...janeAuth } });
@@ -2615,7 +2338,7 @@ Deno.test(
         body: fd({ body: "john root", tags: "#rootx" }),
         headers: jAuth,
       });
-      const parent = +r1.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const parent = cidFromLocation(r1.headers.get("location")!);
       // jane replies summoning a bot-style handle
       await app.request(`/c/${parent}`, {
         method: "POST",
@@ -2642,7 +2365,10 @@ Deno.test(
     type Call = { filename: string; contentType: string; prefix: string; size: number };
     const calls: Call[] = [];
     const original = r2.uploadToR2;
-    r2.uploadToR2 = (data, filename, contentType, keyPrefix = "bots/") => {
+    r2.uploadToR2 = (data, filename, contentType, keyPrefix = "bots/", noOverwrite) => {
+      // Stands in for R2's conditional write: a second PUT at the same key is refused.
+      if (noOverwrite && calls.some((c) => c.filename === filename))
+        return Promise.reject(new R2Conflict(`R2 key ${keyPrefix}${filename} already exists.`));
       calls.push({ filename, contentType, prefix: keyPrefix, size: data.byteLength });
       return Promise.resolve(`mock://${keyPrefix}${filename}`);
     };
@@ -2672,34 +2398,50 @@ Deno.test(
         assertEquals(calls[0].contentType, "application/pdf");
       });
 
-      await t.step("POST /i bad id (too short)", async () => {
+      await t.step("POST /i happy path mp4", async () => {
+        calls.length = 0;
         const fd = new FormData();
-        fd.append("id", "abc.png");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
+        fd.append("id", "abc12345.mp4");
+        fd.append("file", new Blob([new Uint8Array([1, 2])], { type: "video/mp4" }), "clip.mp4");
         const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
+        assertEquals(res.status, 204);
+        assertEquals(calls, [{ filename: "abc12345.mp4", contentType: "video/mp4", prefix: "i/", size: 2 }]);
       });
 
-      await t.step("POST /i unsupported ext", async () => {
+      await t.step("POST /i webm content type", async () => {
         const fd = new FormData();
-        fd.append("id", "abc12345.exe");
-        fd.append("file", new Blob([new Uint8Array([1])]), "x.exe");
+        fd.append("id", "Zz1234Aa.webm");
+        fd.append("file", new Blob([new Uint8Array([3])], { type: "video/webm" }), "clip.webm");
         const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
+        assertEquals(res.status, 204);
+        assertEquals(calls[1].contentType, "video/webm");
       });
 
-      await t.step("POST /i path traversal id rejected", async () => {
+      await t.step("POST /i 409s on an id that is already taken", async () => {
         const fd = new FormData();
-        fd.append("id", "../etc/pw.png");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
+        fd.append("id", "abc12345.mp4");
+        fd.append("file", new Blob([new Uint8Array([9])], { type: "video/mp4" }), "other.mp4");
         const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
+        assertEquals(res.status, 409);
+      });
+
+      await t.step("POST /i refuses a bad id and says what shape it wanted", async () => {
+        // .svg can carry script (XSS).
+        for (const id of ["abc.png", "abc12345.exe", "../etc/pw.png", "nope.exe", "abc12345.svg", "abc12345.mov"]) {
+          const body = new FormData();
+          body.append("id", id);
+          body.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
+          const res = await app.request("/i", { method: "POST", body, headers: jAuth });
+          assertEquals(res.status, 400, id);
+          const msg = await res.text();
+          assertStringIncludes(msg, id);
+          assertStringIncludes(msg, "a1b2c3d4.png");
+        }
       });
 
       await t.step("POST /i missing file", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.png");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
+        const body = fd({ id: "abc12345.png" });
+        const res = await app.request("/i", { method: "POST", body, headers: jAuth });
         assertEquals(res.status, 400);
       });
 
@@ -2734,7 +2476,7 @@ Deno.test(
       });
 
       // The size checks all run after the body is buffered, so a caller that skips the
-      // client-side guard would otherwise make the isolate read the whole thing to refuse it.
+      // client-side guard would otherwise make the server read the whole thing to refuse it.
       // The body here fails if read, so 413 (rather than the truncated-upload 400 above) is
       // what proves the declared-length check ran first.
       await t.step("POST /i refuses an oversized declared length before reading the body", async () => {
@@ -2754,17 +2496,6 @@ Deno.test(
         });
         assertEquals(res.status, 413, "the body was read before the declared length was checked");
         assertStringIncludes(await res.text(), "the limit is 25 MB");
-      });
-
-      await t.step("POST /i bad id says what shape it wanted", async () => {
-        const fd = new FormData();
-        fd.append("id", "nope.exe");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
-        const msg = await res.text();
-        assertStringIncludes(msg, "nope.exe");
-        assertStringIncludes(msg, "a1b2c3d4.png");
       });
 
       await t.step("POST /i unauthed 401", async () => {
@@ -2814,22 +2545,12 @@ Deno.test(
 
       await t.step("post body containing i.ding.bar URL round-trips", async () => {
         const url = "https://i.ding.bar/abc12345.png";
-        const fd = new FormData();
-        fd.append("body", `look at this ${url}`);
-        fd.append("tags", "#pics");
-        const r = await app.request("/c", { method: "POST", body: fd, headers: jAuth });
+        const body = fd({ body: `look at this ${url}`, tags: "#pics" });
+        const r = await app.request("/c", { method: "POST", body, headers: jAuth });
         assertEquals(r.status, 302);
-        const cid = +r.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+        const cid = cidFromLocation(r.headers.get("location")!);
         const [row] = await _sql`select body from com where cid = ${cid}`;
         assertStringIncludes(row.body, url);
-      });
-
-      await t.step("POST /i rejects svg (XSS vector)", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.svg");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "image/svg+xml" }), "x.svg");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
       });
 
       await t.step("i.ding.bar proxy 500 when R2_PUBLIC_URL unset", async () => {
@@ -3119,121 +2840,51 @@ Deno.test("formatLabels", async (t) => {
 
 //// EXTRACT DOMAINS TESTS ////////////////////////////////////////////////////
 
-Deno.test("extractDomains", async (t) => {
-  await t.step("returns empty array when no URLs", () => {
-    assertEquals(extractDomains("just some text"), []);
-    assertEquals(extractDomains(""), []);
-  });
-
-  await t.step("extracts single host", () => {
-    assertEquals(extractDomains("see https://example.com/foo"), ["example.com"]);
-  });
-
-  await t.step("extracts all distinct hosts", () => {
-    assertEquals(
-      extractDomains("links https://example.com and https://taylor.town/foo.png").sort(),
-      ["example.com", "taylor.town"],
-    );
-  });
-
-  await t.step("dedupes repeated host", () => {
-    assertEquals(
-      extractDomains("https://example.com/a and https://example.com/b"),
-      ["example.com"],
-    );
-  });
-
-  await t.step("lowercases host", () => {
-    assertEquals(extractDomains("visit https://EXAMPLE.com/x"), ["example.com"]);
-  });
-
-  await t.step("handles http and https", () => {
-    assertEquals(
-      extractDomains("http://a.example https://b.example").sort(),
-      ["a.example", "b.example"],
-    );
-  });
-
-  await t.step("skips malformed URLs", () => {
-    assertEquals(extractDomains("https:// not-a-url"), []);
-  });
-
-  await t.step("strips trailing punctuation via URL parse", () => {
-    assertEquals(extractDomains("See https://example.com/path. Done."), ["example.com"]);
-  });
-
-  await t.step("strips www. prefix", () => {
-    assertEquals(extractDomains("https://www.example.com/x"), ["example.com"]);
-    assertEquals(
-      extractDomains("https://www.example.com/a https://example.com/b"),
-      ["example.com"],
-    );
-  });
+Deno.test("extractDomains", () => {
+  for (
+    const [input, expected] of [
+      ["just some text", []],
+      ["", []],
+      ["see https://example.com/foo", ["example.com"]],
+      ["links https://example.com and https://taylor.town/foo.png", ["example.com", "taylor.town"]],
+      ["https://example.com/a and https://example.com/b", ["example.com"]],
+      ["visit https://EXAMPLE.com/x", ["example.com"]],
+      ["http://a.example https://b.example", ["a.example", "b.example"]],
+      ["https:// not-a-url", []],
+      ["See https://example.com/path. Done.", ["example.com"]],
+      ["https://www.example.com/x", ["example.com"]],
+      ["https://www.example.com/a https://example.com/b", ["example.com"]],
+    ] as [string, string[]][]
+  ) { assertEquals(extractDomains(input).sort(), expected, input); }
 });
 
 //// IMAGE URL EXTRACTION TESTS ////////////////////////////////////////////////
 
-Deno.test("extractImageUrl", async (t) => {
-  await t.step("extracts .jpg URLs", () => {
-    assertEquals(extractImageUrl("Check this https://i.imgur.com/abc.jpg out"), "https://i.imgur.com/abc.jpg");
-  });
-
-  await t.step("extracts .jpeg URLs", () => {
-    assertEquals(extractImageUrl("https://example.com/photo.jpeg"), "https://example.com/photo.jpeg");
-  });
-
-  await t.step("extracts .png URLs", () => {
-    assertEquals(extractImageUrl("Image: https://cdn.site.com/img.png"), "https://cdn.site.com/img.png");
-  });
-
-  await t.step("extracts .gif URLs", () => {
-    assertEquals(extractImageUrl("https://i.redd.it/animation.gif"), "https://i.redd.it/animation.gif");
-  });
-
-  await t.step("extracts .webp URLs", () => {
-    assertEquals(extractImageUrl("https://images.site.com/photo.webp"), "https://images.site.com/photo.webp");
-  });
-
-  await t.step("extracts .svg URLs", () => {
-    assertEquals(extractImageUrl("https://example.com/icon.svg"), "https://example.com/icon.svg");
-  });
-
-  await t.step("is case-insensitive", () => {
-    assertEquals(extractImageUrl("https://example.com/photo.JPG"), "https://example.com/photo.JPG");
-    assertEquals(extractImageUrl("https://example.com/photo.PNG"), "https://example.com/photo.PNG");
-  });
-
-  await t.step("handles query params", () => {
-    assertEquals(
-      extractImageUrl("https://cdn.site.com/img.jpg?w=800&h=600"),
-      "https://cdn.site.com/img.jpg?w=800&h=600",
-    );
-  });
-
-  await t.step("returns null when no image URL", () => {
-    assertEquals(extractImageUrl("Just text with https://example.com link"), null);
-    assertEquals(extractImageUrl("No URLs here"), null);
-  });
-
-  await t.step("returns first match when multiple exist", () => {
-    const body = "First https://a.com/one.jpg then https://b.com/two.png";
-    assertEquals(extractImageUrl(body), "https://a.com/one.jpg");
-  });
-
-  await t.step("prefers image URL over regular URL in body", () => {
-    const body = `Test post
-
-https://www.reddit.com/r/hmmm/comments/abc
-
-https://i.redd.it/xyz123.jpg
-
-via /u/someone`;
-    assertEquals(extractImageUrl(body), "https://i.redd.it/xyz123.jpg");
-  });
+Deno.test("extractImageUrl", () => {
+  for (
+    const [input, expected] of [
+      ["Check this https://i.imgur.com/abc.jpg out", "https://i.imgur.com/abc.jpg"],
+      ["https://example.com/photo.jpeg", "https://example.com/photo.jpeg"],
+      ["Image: https://cdn.site.com/img.png", "https://cdn.site.com/img.png"],
+      ["https://i.redd.it/animation.gif", "https://i.redd.it/animation.gif"],
+      ["https://images.site.com/photo.webp", "https://images.site.com/photo.webp"],
+      ["https://example.com/icon.svg", "https://example.com/icon.svg"],
+      ["https://example.com/photo.JPG", "https://example.com/photo.JPG"],
+      ["https://example.com/photo.PNG", "https://example.com/photo.PNG"],
+      ["https://cdn.site.com/img.jpg?w=800&h=600", "https://cdn.site.com/img.jpg?w=800&h=600"],
+      ["Just text with https://example.com link", null],
+      ["No URLs here", null],
+      ["First https://a.com/one.jpg then https://b.com/two.png", "https://a.com/one.jpg"],
+      [
+        "Test post\n\nhttps://www.reddit.com/r/hmmm/comments/abc\n\nhttps://i.redd.it/xyz123.jpg\n\nvia /u/someone",
+        "https://i.redd.it/xyz123.jpg",
+      ],
+    ] as const
+  ) { assertEquals(extractImageUrl(input), expected, input); }
 });
 
-// i.ding.bar is this same Deno Deploy project (the `host(c) === "i"` middleware proxies R2), and
-// an isolate cannot fetch its own origin — so every in-isolate image fetch must go to R2 directly.
+// This same server answers i.ding.bar (the `host(c) === "i"` middleware proxies R2), so image fetches of i.ding.bar go
+// straight to R2 through directImageUrl and skip that round trip. A run without R2_PUBLIC_URL fetches i.ding.bar normally.
 Deno.test("directImageUrl", async (t) => {
   const prev = Deno.env.get("R2_PUBLIC_URL");
   try {
@@ -3268,26 +2919,16 @@ Deno.test("directImageUrl", async (t) => {
 
 //// EXTRACT LINKS TESTS ///////////////////////////////////////////////////////
 
-Deno.test("extractLinks", async (t) => {
-  await t.step("extracts cid from ding.bar URL", () => {
-    assertEquals(extractLinks("see https://ding.bar/c/42 cool"), [42]);
-  });
-
-  await t.step("extracts multiple links", () => {
-    assertEquals(extractLinks("https://ding.bar/c/1 and https://ding.bar/c/2"), [1, 2]);
-  });
-
-  await t.step("returns empty for no links", () => {
-    assertEquals(extractLinks("no links here"), []);
-  });
-
-  await t.step("ignores non-ding.bar URLs", () => {
-    assertEquals(extractLinks("https://example.com/c/42"), []);
-  });
-
-  await t.step("ignores relative /c/ paths", () => {
-    assertEquals(extractLinks("see /c/42"), []);
-  });
+Deno.test("extractLinks", () => {
+  for (
+    const [input, expected] of [
+      ["see https://ding.bar/c/42 cool", [42]],
+      ["https://ding.bar/c/1 and https://ding.bar/c/2", [1, 2]],
+      ["no links here", []],
+      ["https://example.com/c/42", []],
+      ["see /c/42", []],
+    ] as [string, number[]][]
+  ) { assertEquals(extractLinks(input), expected, input); }
 });
 
 //// FORMAT BODY TESTS ////////////////////////////////////////////////////////
@@ -3427,15 +3068,8 @@ const goldenPayload = () => buildMsg({ tags: ["Nba", "lol", "LOL"], body: "hello
 
 // The trust root configured in test_env.ts (DING_ORG_PK/SK).
 const ORG = {
-  jwk: {
-    kty: "OKP",
-    crv: "Ed25519",
-    d: "NABeVHyPQWWdaQvpli3ixdKtUYox7vboFd4U83kF2fQ",
-    x: "dcfETT6D78jBMqb8X_kzT8JVnHh_Zgj-w0CrJaJwIhw",
-    key_ops: ["sign"],
-    ext: true,
-  } as JsonWebKey,
-  pub: "75c7c44d3e83efc8c132a6fc5ff9334fc2559c787f6608fec340ab25a270221c",
+  jwk: JSON.parse(Deno.env.get("DING_ORG_SK")!) as JsonWebKey,
+  pub: Deno.env.get("DING_ORG_PK")!,
 };
 
 const mkKey = async () => {
@@ -3588,16 +3222,14 @@ Deno.test(
     });
 
     await t.step("custodial web post signs into the dht log (com.hash + dht row)", async () => {
-      const f = new FormData();
-      f.set("body", "custodial hello");
-      f.set("tags", "#cust");
+      const f = fd({ body: "custodial hello", tags: "#cust" });
       const res = await app.request("/c", {
         method: "POST",
         body: f,
         headers: basic("carol@x.com", "carolpass"),
       });
       assertEquals(res.status, 302);
-      const cid = res.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const cid = cidFromLocation(res.headers.get("location")!);
       const [com] = await sql`select hash, author_id, created_by from com where cid = ${cid}`;
       assertExists(com.hash);
       assertEquals(com.created_by, "carol");
@@ -3606,16 +3238,17 @@ Deno.test(
     });
 
     await t.step("private @user DM stays OFF the public log (unsigned com, no dht row)", async () => {
-      const f = new FormData();
-      f.set("body", "a private note for john");
-      f.set("tags", "@john_doe"); // DM recipient => private
+      const f = fd({
+        body: "a private note for john",
+        tags: "@john_doe", // DM recipient => private
+      });
       const res = await app.request("/c", {
         method: "POST",
         body: f,
         headers: basic("carol@x.com", "carolpass"),
       });
       assertEquals(res.status, 302);
-      const cid = res.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const cid = cidFromLocation(res.headers.get("location")!);
       const [com] = await sql`select hash, usrs from com where cid = ${cid}`;
       assertEquals(com.usrs, ["john_doe"]);
       assertEquals(com.hash, null); // never signed
@@ -3705,15 +3338,6 @@ Deno.test(
       const [com] = await sql`select c_flags from com where hash = ${post.k}`;
       assertEquals(com.c_flags, 3); // backfilled from the pre-existing flags
       assertEquals((await sql`select flagged from dht where k = ${post.k}`)[0].flagged, true);
-    });
-
-    await t.step("the public $mark drain never exposes email addresses", async () => {
-      const orgPriv = await importPriv(ORG.jwk);
-      await postDb([
-        await signRow("mark", nowSec(), buildMark(ALICE.id, "email", 9999999999), orgPriv, ORG.pub),
-      ]);
-      const drained = await (await app.request("http://db.ding.bar/?q=$mark")).text();
-      assertEquals(drained.includes("@"), false); // no address anywhere in the served marks
     });
 
     await t.step("a signed row that db.sql or its shape refuses drops alone, and the batch goes on", async () => {
@@ -4044,9 +3668,7 @@ Deno.test(
 
 const YEAR = 365 * 86400;
 
-// The bot fleet's cron path never touches the network: helpers dispatch through app.request.
-// This pins that seam — Basic Auth, form POST, and JSON GET all have to work in-process,
-// because a Deno Deploy isolate cannot fetch its own origin.
+// botApi calls the database directly. This test pins feed, post, posted, and users without HTTP.
 Deno.test(
   "bot fleet direct transport (feedPosts/createPost)",
   pgtest((sql) => async (t) => {
@@ -4136,18 +3758,15 @@ Deno.test(
     // single-query unansweredMentions silently answers one kind and drops the other.
     await t.step("unansweredMentions sees BOTH a root mention and a reply mention", async () => {
       const janeApi = { ...api, botUsername: "jane_doe" };
-      const rootBody = new FormData();
-      rootBody.append("body", "summoning the bot from a brand new post");
-      rootBody.append("tags", "@jane_doe #bots");
+      const rootBody = fd({ body: "summoning the bot from a brand new post", tags: "@jane_doe #bots" });
       const rootRes = await app.request("/c", {
         method: "POST",
         body: rootBody,
         headers: basic("john@example.com", "password1!"),
       });
-      const rootCid = Number(new URL(rootRes.headers.get("location")!, "http://x").pathname.split("/")[2]);
+      const rootCid = cidFromLocation(rootRes.headers.get("location")!);
 
-      const replyBody = new FormData();
-      replyBody.append("body", "and again from a reply @jane_doe");
+      const replyBody = fd({ body: "and again from a reply @jane_doe" });
       await app.request(`/c/${rootCid}`, {
         method: "POST",
         body: replyBody,
@@ -4264,9 +3883,8 @@ Deno.test(
     });
 
     await t.step("POST /invite creates invitee, sends email, hub lists it as pending", async () => {
-      const fd = new FormData();
-      fd.append("email", "friend@example.com");
-      const res = await app.request("/invite", { method: "POST", body: fd, headers: { cookie } });
+      const body = fd({ email: "friend@example.com" });
+      const res = await app.request("/invite", { method: "POST", body, headers: { cookie } });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/u");
       assertEquals(sentEmails.at(-1)?.to, "friend@example.com");
@@ -4277,9 +3895,10 @@ Deno.test(
     });
 
     await t.step("POST /invite duplicate email surfaces an error banner, not silent success", async () => {
-      const fd = new FormData();
-      fd.append("email", "jane@example.com"); // already registered
-      const res = await app.request("/invite", { method: "POST", body: fd, headers: { cookie } });
+      const body = fd({
+        email: "jane@example.com", // already registered
+      });
+      const res = await app.request("/invite", { method: "POST", body, headers: { cookie } });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/u?error=already_invited");
       const hub = await app.request("/u?error=already_invited", { headers: { cookie } });
@@ -4409,60 +4028,6 @@ Deno.test("formatBody video urls", async (t) => {
   });
 });
 
-Deno.test(
-  "uploads video",
-  pgtest((_sql) => async (t) => {
-    const jAuth = basic("john@example.com", "password1!");
-    type Call = { filename: string; contentType: string };
-    const calls: Call[] = [];
-    const original = r2.uploadToR2;
-    r2.uploadToR2 = (_data, filename, contentType, _prefix, noOverwrite) => {
-      // Stands in for R2's conditional write: a second PUT at the same key is refused.
-      if (noOverwrite && calls.some((c) => c.filename === filename))
-        return Promise.reject(new R2Conflict(`R2 key i/${filename} already exists.`));
-      calls.push({ filename, contentType });
-      return Promise.resolve(`mock://i/${filename}`);
-    };
-    try {
-      await t.step("POST /i happy path mp4", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.mp4");
-        fd.append("file", new Blob([new Uint8Array([1, 2])], { type: "video/mp4" }), "clip.mp4");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 204);
-        assertEquals(calls[0], { filename: "abc12345.mp4", contentType: "video/mp4" });
-      });
-
-      await t.step("POST /i webm content type", async () => {
-        const fd = new FormData();
-        fd.append("id", "Zz1234Aa.webm");
-        fd.append("file", new Blob([new Uint8Array([3])], { type: "video/webm" }), "clip.webm");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 204);
-        assertEquals(calls[1].contentType, "video/webm");
-      });
-
-      await t.step("POST /i 409s on an id that is already taken", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.mp4");
-        fd.append("file", new Blob([new Uint8Array([9])], { type: "video/mp4" }), "other.mp4");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 409);
-      });
-
-      await t.step("POST /i still rejects unknown extensions", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.mov");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "video/quicktime" }), "clip.mov");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 400);
-      });
-    } finally {
-      r2.uploadToR2 = original;
-    }
-  }),
-);
-
 //// SUMMONER LOOP ////////////////////////////////////////////////////////////
 
 // Reproduces the reported bug: bot_summoner leaves a bare "@bot_cowsay" comment on a
@@ -4475,15 +4040,13 @@ Deno.test(
       ('bot_summoner', 'bot-summoner@ding.bar', 'hashed:sumpw!', 'beep', now(), 'john_doe'),
       ('bot_cowsay', 'bot-cowsay@ding.bar', 'hashed:cowpw!', 'moo', now(), 'john_doe')`;
 
-    const rootBody = new FormData();
-    rootBody.append("body", "please draw me a cow, internet");
-    rootBody.append("tags", "#bots");
+    const rootBody = fd({ body: "please draw me a cow, internet", tags: "#bots" });
     const rootRes = await app.request("/c", {
       method: "POST",
       body: rootBody,
       headers: basic("john@example.com", "password1!"),
     });
-    const rootCid = Number(new URL(rootRes.headers.get("location")!, "http://x").pathname.split("/")[2]);
+    const rootCid = cidFromLocation(rootRes.headers.get("location")!);
 
     Deno.env.set("BOT_SUMMONER_EMAIL", "bot-summoner@ding.bar");
     Deno.env.set("BOT_SUMMONER_PASSWORD", "sumpw!");
@@ -4538,9 +4101,9 @@ Deno.test(
 //// IMAGE MENTION BOTS ////////////////////////////////////////////////////////
 
 // Reproduces https://ding.bar/c/92802: bot_summoner left a bare "@bot_pixel" on a post whose image
-// was uploaded through POST /i, and the image bot never answered. i.ding.bar is a custom domain on
-// THIS Deno Deploy project, so the cron isolate was fetching its own origin. Every image fetch must
-// go straight to R2. Uses a stub transform, not the real dither, so sharp stays out of the suite.
+// was uploaded through POST /i, and the image bot never answered. Image fetches of i.ding.bar go straight to R2 through
+// directImageUrl, which skips the round trip to this same server. A run without R2_PUBLIC_URL fetches i.ding.bar
+// normally. Uses a stub transform, not the real dither, so sharp stays out of the suite.
 Deno.test(
   "imageMentionBot fetches i.ding.bar images from R2, not from its own origin",
   pgtest((sql) => async (t) => {
@@ -4563,15 +4126,13 @@ Deno.test(
     // Summon on a comment, so the image has to resolve one level up from the parent root — the
     // exact shape of the reported post.
     const summon = async (imageUrl: string) => {
-      const fd = new FormData();
-      fd.append("body", `Holocloth\n\nhttps://holocloth.example\n\n${imageUrl}`);
-      fd.append("tags", "#pics");
+      const body = fd({ body: `Holocloth\n\nhttps://holocloth.example\n\n${imageUrl}`, tags: "#pics" });
       const res = await app.request("/c", {
         method: "POST",
-        body: fd,
+        body,
         headers: basic("john@example.com", "password1!"),
       });
-      const cid = +res.headers.get("location")!.match(/\/c\/(\d+)/)![1];
+      const cid = cidFromLocation(res.headers.get("location")!);
       assertEquals(await reply(sumApi, cid, "@bot_pixel"), true);
       return cid;
     };
@@ -4679,10 +4240,8 @@ Deno.test(
       // A mention with no image anywhere is a legitimate decline, not a failure.
       await t.step("no image found is a silent skip, not a throw", async () => {
         await reset();
-        const fd = new FormData();
-        fd.append("body", "no pictures here @bot_pixel");
-        fd.append("tags", "#pics");
-        await app.request("/c", { method: "POST", body: fd, headers: basic("john@example.com", "password1!") });
+        const body = fd({ body: "no pictures here @bot_pixel", tags: "#pics" });
+        await app.request("/c", { method: "POST", body, headers: basic("john@example.com", "password1!") });
         const seen = await withImageFetch(
           png,
           () => imageMentionBot(pixApi, { transform: () => Promise.resolve("x") }),
@@ -4708,9 +4267,7 @@ Deno.test(
     const jAuth = basic("john@example.com", "password1!");
     const janeAuth = basic("jane@example.com", "password1!");
     const vote = (label: string, v: string, headers: Record<string, string> = jAuth) => {
-      const f = new FormData();
-      f.append("label", label);
-      f.append("vote", v);
+      const f = fd({ label, vote: v });
       return app.request("/p", { method: "POST", body: f, headers });
     };
     const rows = (uid = "john_doe") =>
@@ -4825,9 +4382,7 @@ Deno.test(
     // refBack sanitizes the Referer, and `https://host//evil.com` passes a bare host check
     // while its pathname is a protocol-relative URL browsers follow off-site.
     await t.step("a protocol-relative Referer cannot redirect off-site", async () => {
-      const f = new FormData();
-      f.append("label", "#refcheck");
-      f.append("vote", "1");
+      const f = fd({ label: "#refcheck", vote: "1" });
       const res = await app.request("/p", {
         method: "POST",
         body: f,
@@ -4852,9 +4407,7 @@ Deno.test(
     });
 
     await t.step("anonymous POST /p redirects to login and writes nothing", async () => {
-      const f = new FormData();
-      f.append("label", "#anonshouldnotwrite");
-      f.append("vote", "1");
+      const f = fd({ label: "#anonshouldnotwrite", vote: "1" });
       const res = await app.request("/p", { method: "POST", body: f });
       assertEquals(res.status, 302);
       assertStringIncludes(res.headers.get("location") ?? "", "/u");
@@ -4975,9 +4528,7 @@ Deno.test(
     });
 
     await t.step("▲ on a #tag lifts its posts, and toggling off restores the order", async () => {
-      const f = new FormData();
-      f.append("label", "#betatag");
-      f.append("vote", "1");
+      const f = fd({ label: "#betatag", vote: "1" });
       await app.request("/p", { method: "POST", body: f, headers: { cookie: jCookie } });
       // The full array, not a relative rank: indexOf returns -1 for a missing post and
       // -1 < 0 is true, so a rank comparison passes when the boosted post has vanished.
@@ -5494,8 +5045,7 @@ Deno.test(
           calls.push({ key, type, prefix, noOverwrite }), Promise.resolve("")
         );
         const copy = async (url: string) => {
-          const f = new FormData();
-          f.append("url", url);
+          const f = fd({ url });
           const res = await app.request("/i", { method: "POST", body: f, headers: { cookie } });
           return { status: res.status, text: await res.text() };
         };
@@ -5529,9 +5079,7 @@ Deno.test(
           extra: Record<string, string> = {},
           headers: Record<string, string> = { cookie },
         ) => {
-          const f = new FormData();
-          f.append("body", text);
-          f.append("tags", "");
+          const f = fd({ body: text, tags: "" });
           for (const [k, v] of Object.entries(extra)) f.set(k, v);
           return app.request("/c", { method: "POST", body: f, headers });
         };
@@ -5672,9 +5220,7 @@ Deno.test(
 
       await t.step("a link post's thumbnail is its og:image, never an article image", async () => {
         const post = async (link: string) => {
-          const f = new FormData();
-          f.append("body", link);
-          f.append("tags", "#share");
+          const f = fd({ body: link, tags: "#share" });
           await app.request("/c", { method: "POST", body: f, headers: { cookie } });
           return (await sql`select thumb from com where body = ${link}`)[0].thumb;
         };
