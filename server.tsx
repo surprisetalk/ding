@@ -168,7 +168,9 @@ export const extractDomains = (b: string): string[] => {
 // timeout as `com` grows, say) must not report the post as failed. Stale ranking is the
 // right degradation; the next write on the same cid refreshes it.
 // The array locks the rows by ascending cid before the function updates them in plan order. Each write that holds two
-// com rows locks them in that order too (a parent's cid is below its reply's), so no two writes deadlock.
+// com rows locks them in that order too (a parent's cid is below its reply's), so two writes do not deadlock.
+// NOTE: The locks last while the score is computed, so writes on one hot post wait in line. Alternative: skip locked. It
+// is about 2.5 times faster under a flood of reactions, but it leaves scores wrong until the next write on that post.
 const refreshScores = (pid: string | number) =>
   sql`select refresh_score(array(
     select cid from com where cid = ${pid} or links @> array[${pid}::int] order by cid for no key update
@@ -477,6 +479,14 @@ const ingestMsg = async (
   }
   opts.gate?.(row.pubkey); // post-verify policy hook (rate-limit); throws DhtReject to drop the row
   const { k, kind, pubkey, ts, sig, ...payload } = row;
+  // JSON.stringify below overflows the stack on a payload that is deep enough. That is no DhtReject, so one signed row
+  // would answer 500 on every retry and stop each replica at it.
+  let level: unknown[] = [payload];
+  for (let depth = 0; level.length; depth++) {
+    if (depth > 100)
+      throw new DhtReject(`row ${k.slice(0, 8)}…: expected values nested at most 100 deep, received deeper ones.`);
+    level = level.flatMap((v) => v && typeof v === "object" ? Object.values(v) : []);
+  }
   // Decode every field the queries below read. A shape or a string Postgres refuses is this row's fault, so it drops the row.
   JSON.stringify(payload, (key, v) => {
     if ([key, v].some((s) => typeof s === "string" && (s.includes("\0") || !s.isWellFormed()))) {
@@ -930,6 +940,8 @@ const sendVerify = async (email: string) => {
       throw new Error(`resend send failed (it aborts after 10 s): ${error.message}`);
     }
   } catch (err) {
+    // NOTE: A send that timed out frees its claim too, although the mail may have gone out. Alternative: keep that claim.
+    // The next try would then say that it sent a mail when it sent none. signupThrottle still bounds each IP.
     // Release only this request's claim, so a retry sends and a newer claim keeps its cooldown. The comparison is on
     // text, because postgres.js cuts a timestamptz parameter to milliseconds.
     await sql`update usr set verify_sent_at = null where email = ${email} and verify_sent_at::text = ${claim.at}`;
@@ -961,7 +973,7 @@ const hasMailExchange = async (domain: string): Promise<boolean> => {
 // Signup email gate: reject a length db.sql refuses, known disposable domains, and domains that can't receive mail.
 // Returns a user-facing reason when the email should be rejected, else null.
 export const badSignupEmail = async (email: string): Promise<string | null> => {
-  const domain = email.match(/^[^\s@]+@([^\s@]+)$/)?.[1].toLowerCase();
+  const domain = email.match(/^[^\s@]+@([^\s@]*[^\s@.])$/)?.[1].toLowerCase();
   if (!domain) return "that email address looks malformed.";
   const len = [...email].length; // code points, as usr_email_check counts them
   if (len < 4 || len > 64) return `expected an email of 4 to 64 characters, received ${len}.`;
@@ -2231,9 +2243,23 @@ const shareUrl = (input: string) => {
 // of the global order, and the two meet exactly on a page boundary.
 const PREF_WINDOW = 300;
 
-// The frontpage. POST /c renders it too, with `draft`, when a browser posts with no #tag or @user: the text comes back in
+// The stored spelling of each name that an account holds, by its lowercase form. com.usrs keeps that spelling, and the
+// feed ACL and the inbox compare it by exact case.
+const heldNames = async (names: string[]) =>
+  new Map(
+    names.length
+      ? (await sql<{ name: string }[]>`select name::text as name from usr where name = any(${names}::citext[])`)
+        .map((u) => [u.name.toLowerCase(), u.name])
+      : [],
+  );
+
+// The frontpage. POST /c renders it too, with `draft`, when a browser posts with no #tag or @user, or with an @user that
+// nobody holds (`unknown`): the text comes back in
 // compose without passing through a URL, so it never lands in browser history or the request log.
-const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body: string; labels: string }) => {
+const home = async (
+  c: Context<{ Variables: { name: string } }>,
+  draft?: { body: string; labels: string; unknown: string[] },
+) => {
   const q = c.req.query(),
     p = pageParam(q.p, 25),
     // Normalized once, because orderBy treats any unknown sort as "hot" — reading q.sort
@@ -2344,7 +2370,9 @@ const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body:
     wT = viewer?.orgs_w || [];
   const tags = c.req.queries("tag") || [],
     orgs = (c.req.queries("org") || []).map((o) => storedOrg(rT, o) ?? o),
-    usrs = c.req.queries("usr") || [];
+    asked = c.req.queries("usr") || [],
+    held = await heldNames(asked),
+    usrs = asked.map((u) => held.get(u.toLowerCase()) ?? u);
 
   const me = name || "";
   // One definition of "what this feed selects", shared by the global and personalized
@@ -2488,7 +2516,11 @@ const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body:
             </textarea>
             {draft && (
               <p class="note-sm">
-                a post needs at least one #tag or @user (an *org post needs a #tag too). check the labels, then publish.
+                {draft.unknown.length
+                  ? `no account is named ${
+                    draft.unknown.map((u) => `@${u}`).join(" or ")
+                  }. correct the labels, then publish.`
+                  : "a post needs at least one #tag or @user (an *org post needs a #tag too). check the labels, then publish."}
               </p>
             )}
             {share?.failed && !draft && (
@@ -3569,17 +3601,19 @@ app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
 });
 
 app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
-  // One statement: the row lock makes a second delete of the same row read the blank body, so it subtracts nothing.
-  // The row stays, because it can have replies. It locks the parent, then the row, in the order refreshScores does.
-  const [cm] = await sql`
-    with held as (
-      select cid, parent_cid, body from com
-      where cid = any(array(
-        select unnest(array[cid, parent_cid]) from com
-        where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!}
-      )) order by cid for no key update
-    ), old as (
-      select * from held where cid = ${c.req.param("cid")}
+  const cid = c.req.param("cid"), me = c.get("name")!;
+  // The locks come first, the parent's before the row's, as refreshScores takes them. A second delete of the same row
+  // then reads the blank body, so it subtracts nothing. The writes are a second statement: in one statement they start
+  // from the row versions of its snapshot, and a waiting un-react deadlocked with them. The row stays, because it can
+  // have replies.
+  const cm = await sql.begin(async (tx) => {
+    await tx`
+      select 1 from com where cid = any(array(
+        select unnest(array[cid, parent_cid]) from com where cid = ${cid} and created_by = ${me}
+      )) order by cid for no key update`;
+    const [cm] = await tx<{ parent_cid: number | null }[]>`
+    with old as (
+      select cid, parent_cid, body from com where cid = ${cid} and created_by = ${me}
     ), blank as (
       update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
       from old where com.cid = old.cid
@@ -3592,6 +3626,8 @@ app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
       from old where p.cid = old.parent_cid and old.body <> ''
     )
     select parent_cid from old`;
+    return cm as { parent_cid: number | null } | undefined;
+  });
   if (!cm) return notFound();
   if (cm.parent_cid) await refreshScores(cm.parent_cid);
   return c.redirect(cm.parent_cid ? `/c/${cm.parent_cid}` : "/");
@@ -3761,12 +3797,9 @@ const createPost = async (
       if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
       return org;
     });
-    // The feed ACL and the inbox compare com.usrs with usr.name by exact case, so store each name as usr holds it.
-    const found = await sql<{ name: string }[]>`
-      select name::text as name from usr where name = any(${l.usr}::citext[])`;
-    usrs = found.map((u) => u.name);
-    const known = new Set(usrs.map((u) => u.toLowerCase()));
-    const unknown = l.usr.filter((u) => !known.has(u.toLowerCase()));
+    const held = await heldNames(l.usr);
+    usrs = [...held.values()];
+    const unknown = l.usr.filter((u) => !held.has(u.toLowerCase()));
     if (unknown.length) {
       throw new HTTPException(400, {
         message: `This post names a user who does not exist. expected: the @name of an account. received: ${
@@ -3847,16 +3880,19 @@ app.post("/c/:p?", async (c) => {
 
   const f = await form(c);
   const text = f.body ?? "", labels = f.tags ?? "";
-  // A browser root post with no #tag or @user comes back as compose, with its text and suggested tags. createPost keeps
+  // A browser root post with no #tag or @user, or an unknown @user, comes back as compose with its text. createPost keeps
   // its 400 for bots, api callers, and any script that sends Basic Auth, so a script never gets an HTML page instead.
   if (
-    !pid && host(c) !== "api" && !c.req.header("authorization") && text.trim() && [...text].length <= 4096 &&
-    !labelled(parseLabels(labels))
+    !pid && host(c) !== "api" && !c.req.header("authorization") && text.trim() && [...text].length <= 4096
   ) {
-    // A draft can fetch a page and spend a tagger call, so it counts as a post attempt.
-    if (!rateHit(postRate, n, POST_RATE_MAX, POST_RATE_MS))
-      throw new HTTPException(429, { message: "slow down. try again in a minute." });
-    return home(c, { body: text, labels });
+    const l = parseLabels(labels), held = await heldNames(l.usr);
+    const unknown = l.usr.filter((u) => !held.has(u.toLowerCase()));
+    if (unknown.length || !labelled(l)) {
+      // A draft can fetch a page and spend a tagger call, so it counts as a post attempt.
+      if (!rateHit(postRate, n, POST_RATE_MAX, POST_RATE_MS))
+        throw new HTTPException(429, { message: "slow down. try again in a minute." });
+      return home(c, { body: text, labels, unknown });
+    }
   }
   const r = await createPost(n, text, { parentCid: pid, labels });
 
@@ -3978,7 +4014,9 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
     tags = c.req.queries("tag") || [],
     orgs = (c.req.queries("org") || []).map((o) => storedOrg(rT, o) ?? o),
     usrs = c.req.queries("usr") || [],
-    mens = c.req.queries("mention") || [],
+    named = c.req.queries("mention") || [],
+    held = await heldNames(named),
+    mens = named.map((u) => held.get(u.toLowerCase()) ?? u),
     // com.domains holds bare hosts, so ?www=www.arxiv.org matched nothing. Normalizing here
     // fixes the filter and keeps the ~domain vote button reading the same key POST /p writes.
     www = (c.req.queries("www") || []).map(normHost);

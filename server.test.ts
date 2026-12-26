@@ -795,6 +795,7 @@ Deno.test(
             " jane@example.com",
             "a b@gmail.com",
             "a@b@gmail.com",
+            "a@mailinator.com.",
           ]
         ) {
           const res = await app.request("/signup", { method: "POST", body: fd({ name: "bad_email_user", email }) });
@@ -1311,6 +1312,11 @@ Deno.test(
           const got: { body: string }[] = await (await app.request("http://api.ding.bar" + path, { headers: queen }))
             .json();
           assertEquals([path, got.some((p) => p.body === "for the queen")], [path, true]);
+        }
+        const cookie = await loginCookie("nullpointerqueen@example.com", "segfaults4ever!");
+        for (const path of ["/?usr=nullpointerqueen", "/c?mention=nullpointerqueen"]) {
+          const html = await (await app.request(path, { headers: { cookie } })).text();
+          assertEquals([path, html.includes("for the queen")], [path, true]);
         }
         const lost = await post("/c", { body: "hi", tags: `@jane_doe @no_such_user @${"z".repeat(50)}` }, auth);
         assertEquals(lost.status, 400);
@@ -3704,6 +3710,11 @@ Deno.test(
         [buildMsg({ tags: ["bad"], body: "nul \0 byte" }), 'lone surrogate in "body"'],
         [buildMsg({ tags: ["bad"], body: "half a pair \ud800" }), 'lone surrogate in "body"'],
         [buildMsg({ parent: "\0", body: "nul parent" }), 'lone surrogate in "parent"'],
+        // Between two depths the hash still fits the stack and the next check overflowed it: a 500 on every retry.
+        ...[101, 2900].map((n): [Record<string, unknown>, string] => [
+          { tags: ["bad"], body: "deep", x: JSON.parse("[".repeat(n) + "]".repeat(n)) },
+          "nested at most 100 deep",
+        ]),
         [{ members: "not a list" }, "expected members to be an array of strings", "org"],
         [{ tags: "bad", body: "tags is a string" }, "expected tags to be an array of strings"],
         [{ tags: ["bad"], body: 7 }, "expected body to be a string"],
@@ -5696,6 +5707,9 @@ Deno.test(
         for (const tags of ["#", "## @@"]) assertStringIncludes(await (await post("hello", { tags })).text(), note);
         assertEquals(labels(await (await post(`see (${origin}/page).`)).text()), "#coding");
         assertEquals((await post("a".repeat(4096))).status, 200);
+        const lost = await (await post("keep me", { tags: "#coding @no_such_user" })).text();
+        assertEquals([textarea(lost), labels(lost)], ["keep me", "#coding @no_such_user"]);
+        assertStringIncludes(lost, "no account is named @no_such_user");
 
         // A label, a too-long body, an api caller, or a script with Basic Auth goes to createPost.
         const labelled = await post("hello", { tags: "#coding" });
