@@ -814,6 +814,7 @@ export const replicate = async (
 // Gossip discovery: read peer rows from a node to learn other nodes' dialable origins, newest first.
 // NOTE: The drain is oldest first, and a live peer announces hourly, so its row is among the newest. node.tsx mirrors
 // the first few. Alternative: keep the drain order. It resists new keys that grab a slot, but dead peers hold every slot.
+// One page of the drain holds 10,000 rows, so past that many keys these are the newest of the oldest 10,000.
 export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[]; serves: string[] }[]> => {
   const res = await fetch(`${bootstrap}/?q=$peer`, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {
@@ -1450,9 +1451,11 @@ const form = async <K extends string = never>(
   return f as Record<K, string> & Partial<Record<string, string>>;
 };
 // True for a path that a redirect keeps on this site. Browsers read `//host` and `/\host` as protocol-relative, and they
-// strip tabs and newlines first, so `/\t/host` is one too.
+// strip tabs and newlines first, so `/\t/host` is one too. Deno 2.9 panics when a header holds a DEL, so \x7f is out as well.
 // deno-lint-ignore no-control-regex
-const isLocalPath = (p: string) => /^\/(?![\/\\])[^\x00-\x1f]*$/.test(p);
+const isLocalPath = (p: string) => /^\/(?![\/\\])[^\x00-\x1f\x7f]*$/.test(p);
+// org.name is citext, but com.orgs and usr.orgs_r hold its stored spelling. Labels and the search box are lowercase.
+const storedOrg = (stored: string[], label: string) => stored.find((o) => o.toLowerCase() === label.toLowerCase());
 const host = (c: Context) => {
   const src = c.req.header("host") ?? new URL(c.req.url).host;
   const h = src.match(/^(?:www\.)?([^\/]+)\.([^\/]+)\./)?.[1];
@@ -2314,7 +2317,7 @@ const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body:
   const rT = viewer?.orgs_r || [],
     wT = viewer?.orgs_w || [];
   const tags = c.req.queries("tag") || [],
-    orgs = c.req.queries("org") || [],
+    orgs = (c.req.queries("org") || []).map((o) => storedOrg(rT, o) ?? o),
     usrs = c.req.queries("usr") || [];
 
   const me = name || "";
@@ -3700,9 +3703,8 @@ const createPost = async (
       });
     }
     tags = l.tag;
-    // parseLabels lowercases *org, and visibleTo compares the stored spelling.
     orgs = l.org.map((t) => {
-      const org = usr.orgs_w.find((w: string) => w.toLowerCase() === t);
+      const org = storedOrg(usr.orgs_w, t);
       if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
       return org;
     });
@@ -3904,7 +3906,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   const [u] = n ? await sql`select orgs_r from usr where name = ${n}` : [{ orgs_r: [] }];
   const rT = u?.orgs_r || [],
     tags = c.req.queries("tag") || [],
-    orgs = c.req.queries("org") || [],
+    orgs = (c.req.queries("org") || []).map((o) => storedOrg(rT, o) ?? o),
     usrs = c.req.queries("usr") || [],
     mens = c.req.queries("mention") || [],
     // com.domains holds bare hosts, so ?www=www.arxiv.org matched nothing. Normalizing here

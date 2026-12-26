@@ -65,16 +65,17 @@ export default async (api: Api) => {
     return parseEntries(xml, ch);
   };
 
-  // Real shorts return 200 at /shorts/{id}; regular videos return 303 to /watch?v=...
-  const isShort = async (videoId: string): Promise<boolean> => {
+  // Real shorts return 200 at /shorts/{id}; regular videos return 303 to /watch?v=... A feed can still list a removed
+  // video. It must not end the run, because each run would meet it again for a day.
+  const isVideo = async (videoId: string): Promise<boolean> => {
     const res = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
       method: "HEAD",
       redirect: "manual",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: { "user-agent": UA },
     });
-    if (res.status !== 200 && res.status !== 303) throw new Error(`HTTP ${res.status}, expected 200 or 303`);
-    return res.status === 200;
+    if (![200, 303, 404, 410].includes(res.status)) throw new Error(`HTTP ${res.status}, expected 200 or 303`);
+    return res.status === 303;
   };
 
   const cutoff = Date.now() - FRESHNESS_MS;
@@ -92,15 +93,15 @@ export default async (api: Api) => {
   for (const it of todo) {
     if (landed >= MAX_POSTS || probes >= MAX_PROBES) break;
     probes++;
-    const short = await isShort(it.videoId).catch((e) => {
+    const video = await isVideo(it.videoId).catch((e) => {
       throw new Error(
         `youtube: expected an answer from https://www.youtube.com/shorts/${it.videoId} within ${FETCH_TIMEOUT_MS} ms, received ${e} (this run posted ${landed} and dropped the other ${
           todo.length - probes + 1
-        } videos; likely fix: check this host's network, or whether YouTube is throttling this IP or removed the video)`,
+        } videos; likely fix: check this host's network, or whether YouTube is throttling this IP)`,
       );
     });
-    if (short) {
-      console.log(`Skipping short: ${it.title.slice(0, 60)}`);
+    if (!video) {
+      console.log(`Skipping a short or removed video: ${it.title.slice(0, 60)}`);
       continue;
     }
     const thumb = `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`;

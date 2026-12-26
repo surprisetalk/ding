@@ -917,7 +917,8 @@ Deno.test("youtube: a failed or throttled shorts probe throws, and says what the
     let probes = 0;
     await withFetch(
       (url) => {
-        if (url.includes("/shorts/")) return ++probes === 1 ? new Response(null, { status: 303 }) : answer();
+        if (url.includes("/shorts/")) // the second video was removed, which must not end the run
+          return ++probes > 2 ? answer() : new Response(null, { status: probes === 1 ? 303 : 404 });
         const id = url.split("channel_id=")[1];
         return new Response(
           `<feed><entry><title>T</title><link href="https://www.youtube.com/watch?v=${id}"/><yt:videoId>${id}</yt:videoId>` +
@@ -928,10 +929,10 @@ Deno.test("youtube: a failed or throttled shorts probe throws, and says what the
         assertRejects(
           () => youtube(api),
           Error,
-          `received ${received} (this run posted 1 and dropped the other 49 videos`,
+          `received ${received} (this run posted 1 and dropped the other 48 videos`,
         ),
     );
-    assertEquals([posts.length, probes], [1, 2]);
+    assertEquals([posts.length, probes], [1, 3]);
   }
 });
 

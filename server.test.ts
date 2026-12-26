@@ -404,7 +404,7 @@ Deno.test(
         const [next, location] of [["/c/1", "/c/1"], ["//evil.example", "/u"], ["/\\evil.example", "/u"], [
           "/\t/evil.example",
           "/u",
-        ]]
+        ], ["/\x7f", "/u"]] // Deno's HTTP writer panics on a DEL in a header, and the process exits
       ) {
         const res = await login(next);
         assertEquals([next, res.status, res.headers.get("location")], [next, 302, location]);
@@ -1511,6 +1511,10 @@ Deno.test(
       const cookie = await loginCookie("john@example.com");
       for (const path of ["/o/CapsOrg", "/o/capsorg"])
         assertEquals([path, (await app.request(path, { headers: { cookie } })).status], [path, 200]);
+      for (const path of ["/?org=capsorg", "/c?org=capsorg", "/c?org=CapsOrg"]) { // the search box lowercases *org
+        const html = await (await app.request(path, { headers: { cookie } })).text();
+        assertEquals([path, html.includes("caps secret")], [path, true]);
+      }
 
       assertEquals(await buy("sub_caps", "john_doe"), 200); // Stripe's retry still answers 200 after the org has posts
       assertEquals(await hook("customer.subscription.deleted", { id: "sub_caps" }), 200);
@@ -2136,6 +2140,7 @@ Deno.test(
       assertEquals([cid, created_by, typeof created_at, body], [child.cid, "john_doe", "string", "child reply"]);
       assertEquals(post.child_comments[0].child_comments.length, 1);
       assertEquals(post.child_comments[0].child_comments[0].body, "grandchild reply");
+      assertStringIncludes(await (await app.request(`/c/${root.cid}`)).text(), "grandchild reply");
     });
 
     await t.step("malformed or empty Basic Auth redirects to login instead of crashing", async () => {
