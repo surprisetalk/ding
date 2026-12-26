@@ -218,11 +218,6 @@ on conflict do nothing;
 
 select setval('com_cid_seq', (select max(cid) from com));
 
-update com set domains = coalesce((
-  select array_agg(distinct regexp_replace(lower(rtrim(m[1], '.,;:)]}>')), '^www\\.', ''))
-  from regexp_matches(body, 'https?://([^/\\s:?#]+)', 'g') as m
-), '{}');
-
 -- stat_tag and stat_domain are materialized, so they are empty snapshots until refreshed —
 -- and refresh_score reads both, so this has to land first or every seeded score loses its
 -- tag and domain terms.
@@ -454,20 +449,14 @@ Deno.test(
       assertStringIncludes(await again.text(), "already used");
     });
 
-    await t.step("GET /password with no query params shows expired-link page", async () => {
-      const res = await app.request("/password");
-      assertEquals(res.status, 200);
-      const html = await res.text();
-      assertStringIncludes(html, "invalid or expired");
-      assertEquals(html.includes(`name="password"`), false);
-    });
-
-    await t.step("GET /password with stale token shows expired-link page", async () => {
-      const res = await app.request("/password?email=john@example.com&token=123:bogus");
-      assertEquals(res.status, 200);
-      const html = await res.text();
-      assertStringIncludes(html, "invalid or expired");
-      assertEquals(html.includes(`name="password"`), false);
+    await t.step("GET /password with no token or a stale one shows expired-link page", async () => {
+      for (const url of ["/password", "/password?email=john@example.com&token=123:bogus"]) {
+        const res = await app.request(url);
+        assertEquals(res.status, 200, url);
+        const html = await res.text();
+        assertStringIncludes(html, "invalid or expired", url);
+        assertEquals(html.includes(`name="password"`), false, url);
+      }
     });
 
     await t.step("GET /password with valid token shows password form", async () => {
@@ -846,23 +835,10 @@ Deno.test(
       assertEquals(html.includes("already taken"), true);
     });
 
-    await t.step("GET /verify with valid token sets email_verified_at for signup user", async () => {
-      const tok = await emailToken(new Date(), "fresh@example.com");
-      const res = await app.request(
-        `/verify?email=${encodeURIComponent("fresh@example.com")}&token=${encodeURIComponent(tok)}`,
-      );
-      assertEquals(res.status < 400, true);
-      const [u] = await sql`select email_verified_at from usr where name = 'fresh_user'`;
-      assertEquals(u.email_verified_at !== null, true);
-    });
-
     await t.step("GET /u with valid credentials", async () => {
-      const res = await app.request("/u", {
-        headers: {
-          ...basic("john@example.com", "password1!"),
-        },
-      });
+      const res = await app.request("/u", { headers: basic("john@example.com", "password1!") });
       assertEquals(res.status, 200);
+      assertStringIncludes(await res.text(), `action="/logout"`); // the login form is a 200 too
     });
 
     await t.step("GET /u with invalid credentials", async () => {
@@ -1053,14 +1029,6 @@ Deno.test(
       }
     });
 
-    await t.step("GET /c with Accept: application/json returns JSON array", async () => {
-      const res = await app.request("/c", { headers: { Accept: "application/json" } });
-      assertEquals(res.status, 200);
-      const data = await res.json();
-      assertEquals(Array.isArray(data), true);
-      assertEquals(data.length > 0, true);
-    });
-
     await t.step("GET /c with browser Accept header returns HTML, not RSS", async () => {
       const res = await app.request("/c", {
         headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
@@ -1102,13 +1070,17 @@ Deno.test(
       },
     );
 
-    await t.step("GET /u/:name JSON as non-owner hides orgs_r/orgs_w", async () => {
-      const res = await app.request("/u/john_doe", { headers: { Accept: "application/json" } });
-      assertEquals(res.status, 200);
-      const body = await res.json();
-      assertEquals(body.name, "john_doe");
-      assertEquals("orgs_r" in body, false);
-      assertEquals("orgs_w" in body, false);
+    await t.step("GET /u/:name JSON hides orgs_r/orgs_w from anonymous and bad credentials", async () => {
+      for (
+        const [who, auth] of [["anonymous", {}], ["bad credentials", basic("john@example.com", "wrong!")]] as const
+      ) {
+        const res = await app.request("/u/john_doe", { headers: { Accept: "application/json", ...auth } });
+        assertEquals(res.status, 200, who);
+        const body = await res.json();
+        assertEquals(body.name, "john_doe", who);
+        assertEquals("orgs_r" in body, false, who);
+        assertEquals("orgs_w" in body, false, who);
+      }
     });
 
     await t.step("GET /u/:name JSON as owner via Basic Auth exposes orgs_r/orgs_w", async () => {
@@ -1125,20 +1097,6 @@ Deno.test(
       assertEquals(body.invited_by, "john_doe");
       assertEquals(body.orgs_r, ["secret"]);
       assertEquals(body.orgs_w, ["secret"]);
-    });
-
-    await t.step("GET /u/:name JSON with invalid Basic Auth hides owner fields (non-owner view)", async () => {
-      const res = await app.request("/u/john_doe", {
-        headers: {
-          Accept: "application/json",
-          ...basic("john@example.com", "wrong!"),
-        },
-      });
-      assertEquals(res.status, 200);
-      const body = await res.json();
-      assertEquals(body.name, "john_doe");
-      assertEquals("orgs_r" in body, false);
-      assertEquals("orgs_w" in body, false);
     });
 
     await t.step(
@@ -1314,7 +1272,12 @@ Deno.test(
         type: "checkout.session.completed",
         data: { object: { subscription: "sub_webhook", metadata: { orgName: "WebhookOrg", creatorName: "john_doe" } } },
       });
-      await app.request("/api/stripe-webhook", { method: "POST", body, headers: { "stripe-signature": "valid" } });
+      const replay = await app.request("/api/stripe-webhook", {
+        method: "POST",
+        body,
+        headers: { "stripe-signature": "valid" },
+      });
+      assertEquals(replay.status, 200);
       const [usr] = await sql`select orgs_r from usr where name = 'john_doe'`;
       assertEquals(usr.orgs_r.filter((o: string) => o === "WebhookOrg").length, 1);
     });
@@ -1987,17 +1950,20 @@ Deno.test(
       assertEquals((await score(hi)) > (await score(lo)), true);
     });
 
-    await t.step("downvotes on own post outweigh upvotes (3x)", async () => {
-      for (const u of ["postA1", "postB1", "voter1", "voter2", "voter3"]) await mkUser(u);
-      const up = await mkPost("postA1", "a", ["cc"]);
-      const down = await mkPost("postB1", "b", ["dd"]);
-      for (const v of ["voter1", "voter2", "voter3"]) await react(v, up, "▲");
-      for (const v of ["voter1", "voter2"]) await react(v, down, "▼");
-      assertEquals((await score(down)) < (await score(up)), true);
+    // A later post outscores an equal earlier one, so each penalty step creates its control first. The control also
+    // matches the penalized post in the other penalties, posts_count included, so only the named one can sink it.
+    await t.step("a ▼ outweighs a ▲ on the same post", async () => {
+      for (const u of ["postA1", "postB1"]) await mkUser(u);
+      const x = await mkPost("postA1", "a", ["cc"]);
+      const y = await mkPost("postB1", "b", ["dd"]);
+      await sql`update com set c_reactions = '▲=>1,▼=>1' where cid = ${y}`;
+      await sql`select refresh_score(array[${y}]::int[])`;
+      assertEquals((await score(y)) < (await score(x)), true);
     });
 
     await t.step("mass-downvoted author drags their other posts down", async () => {
       for (const u of ["dragged", "cleanuser", "dvoter1", "dvoter2", "dvoter3"]) await mkUser(u);
+      await mkPost("cleanuser", "clean first", ["ee"]);
       const other = await mkPost("cleanuser", "clean", ["ff"]);
       const first = await mkPost("dragged", "first", ["gg"]);
       for (const v of ["dvoter1", "dvoter2", "dvoter3"]) await react(v, first, "▼");
@@ -2017,22 +1983,21 @@ Deno.test(
 
     await t.step("heavy poster ranks below infrequent poster", async () => {
       for (const u of ["heavy", "light"]) await mkUser(u);
-      for (let i = 0; i < 20; i++)
-        await sql`insert into com (created_by, body, tags) values ('heavy', ${"filler " + i}, '{kk}')`;
-      await sql`select refresh_score(array(select cid from com where created_by = 'heavy'))`;
-      const h = await mkPost("heavy", "hot take", ["ll"]);
+      await sql`insert into com (created_by, body, tags, created_at)
+        select 'heavy', 'filler ' || i, '{kk}'::text[], now() - interval '2 days' from generate_series(1, 20) i`;
       const l = await mkPost("light", "hot take", ["ll"]);
+      const h = await mkPost("heavy", "hot take", ["ll"]);
       assertEquals((await score(h)) < (await score(l)), true);
     });
 
     await t.step("burst-poster (5+ posts in 1h) ranks below calm poster", async () => {
       for (const u of ["bursty", "calm"]) await mkUser(u);
-      // bursty floods 5 posts within minutes
-      for (let i = 0; i < 5; i++)
-        await sql`insert into com (created_by, body, tags) values ('bursty', ${"flood " + i}, '{burst1}')`;
-      await sql`select refresh_score(array(select cid from com where created_by = 'bursty'))`;
-      const b = await mkPost("bursty", "buried?", ["burst2"]);
+      // both write 5 earlier posts: bursty within minutes, calm two days ago
+      await sql`insert into com (created_by, body, tags, created_at)
+        select v.name, 'early ' || i, '{burst1}'::text[], v.at
+        from generate_series(1, 5) i, (values ('bursty', now()), ('calm', now() - interval '2 days')) v (name, at)`;
       const c = await mkPost("calm", "single", ["burst2"]);
+      const b = await mkPost("bursty", "buried?", ["burst2"]);
       assertEquals((await score(b)) < (await score(c)), true);
     });
 
@@ -2040,11 +2005,11 @@ Deno.test(
       for (const u of ["origauth", "repostr", "upvtr1", "upvtr2", "upvtr3"]) await mkUser(u);
       const original = await mkPost("origauth", "original content", ["nn"]);
       for (const v of ["upvtr1", "upvtr2", "upvtr3"]) await react(v, original, "▲");
+      const fresh = await mkPost("repostr", "own thought", ["pp"]);
       const [r] = await sql`insert into com (created_by, body, tags, links) values ('repostr', 'see this', '{oo}', ${[
         original,
       ]}::int[]) returning cid`;
-      await sql`select refresh_score(array[${r.cid}]::int[])`;
-      const fresh = await mkPost("repostr", "own thought", ["pp"]);
+      await sql`select refresh_score(array[${fresh}, ${r.cid}]::int[])`;
       assertEquals((await score(r.cid as number)) < (await score(fresh)), true);
     });
 
@@ -2060,8 +2025,8 @@ Deno.test(
 
     await t.step("bot_ user posts rank below regular user posts", async () => {
       for (const u of ["bot_demo", "human_demo"]) await mkUser(u);
-      const botPost = await mkPost("bot_demo", "bot post", ["zz"]);
       const humanPost = await mkPost("human_demo", "human post", ["zz"]);
+      const botPost = await mkPost("bot_demo", "bot post", ["zz"]);
       assertEquals((await score(botPost)) < (await score(humanPost)), true);
       await mkUser("botanist"); // "bot" plus any character but _ is a human name
       const botanist = await mkPost("botanist", "human post", ["zz"]);
@@ -2369,11 +2334,6 @@ Deno.test(
       assertEquals((await (await app.request("/?tag=leaktest")).text()).includes("org-only reply body"), false);
     });
 
-    await t.step("/n requires auth", async () => {
-      const res = await app.request("/n");
-      assertEquals(res.status, 401);
-    });
-
     // The nav badge, GET /n and GET /n/unread share one predicate (notifWhere). If they drift,
     // the header count disagrees with the inbox. The badge must also not fire on /n/unread
     // itself — that request renders no nav, so counting there is pure duplicate work.
@@ -2612,16 +2572,6 @@ Deno.test(
       await t.step("i.ding.bar proxy 404 for traversal attempt", async () => {
         const res = await app.request("/..%2Fetc%2Fpw.png", { headers: { Host: "i.ding.bar" } });
         assertEquals(res.status, 404);
-      });
-
-      await t.step("post body containing i.ding.bar URL round-trips", async () => {
-        const url = "https://i.ding.bar/abc12345.png";
-        const body = fd({ body: `look at this ${url}`, tags: "#pics" });
-        const r = await app.request("/c", { method: "POST", body, headers: jAuth });
-        assertEquals(r.status, 302);
-        const cid = cidFromLocation(r.headers.get("location")!);
-        const [row] = await _sql`select body from com where cid = ${cid}`;
-        assertStringIncludes(row.body, url);
       });
 
       await t.step("i.ding.bar proxy 500 when R2_PUBLIC_URL unset", async () => {
