@@ -47,7 +47,7 @@ export default async (api: Api) => {
         m(/[?&]v=([A-Za-z0-9_-]{6,})/, link);
       const pub = m(/<published>([\s\S]*?)<\/published>/, c) ||
         m(/<updated>([\s\S]*?)<\/updated>/, c);
-      if (!title || !link || !videoId || !pub) continue;
+      if (!title || !link || !videoId || !pub || link.includes("/shorts/")) continue;
       const d = new Date(pub);
       if (isNaN(+d)) continue;
       out.push({ link, videoId, title, pubDate: d, channelTitle: ch.title });
@@ -84,7 +84,7 @@ export default async (api: Api) => {
 
   const posted = await getPostedUrls(api, newestPerChannel.map((i) => i.link));
   const todo = newestPerChannel
-    .filter((i) => !posted.has(i.link) && !i.link.includes("/shorts/"))
+    .filter((i) => !posted.has(i.link))
     .sort((a, b) => +b.pubDate - +a.pubDate);
   console.log(`${todo.length} items after dedup; posting up to ${MAX_POSTS}`);
 

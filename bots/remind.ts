@@ -29,22 +29,14 @@ function parseDuration(body: string): { ms: number; message: string; label: stri
 }
 
 export default async (api: Api) => {
-  const replies = await getJson<{ parent_cid: number; body: string }[]>(
-    api,
-    `/c?usr=${api.botUsername}&comments=1&limit=100`,
-  );
-  const byParent = new Map<number, string[]>();
-  for (const r of replies) {
-    const arr = byParent.get(r.parent_cid) || [];
-    arr.push(r.body);
-    byParent.set(r.parent_cid, arr);
-  }
-  console.log(`Tracking ${byParent.size} previously replied posts`);
-
-  const posts = await getJson<{ cid: number; created_by: string; body: string; created_at: string }[]>(
-    api,
-    `/c?tag=remind&sort=new&limit=30`,
-  );
+  type Post = {
+    cid: number;
+    created_by: string;
+    body: string;
+    created_at: string;
+    child_comments: { body: string; created_by: string }[];
+  };
+  const posts = await getJson<Post[]>(api, "/c?tag=remind&sort=new&limit=100");
 
   const now = Date.now();
   let attempted = 0, acks = 0, deliveries = 0;
@@ -54,7 +46,7 @@ export default async (api: Api) => {
     const parsed = parseDuration(post.body);
     if (!parsed) continue;
 
-    const prior = byParent.get(post.cid) || [];
+    const prior = post.child_comments.filter((c) => c.created_by === api.botUsername).map((c) => c.body);
     const hasAck = prior.some((r) => r.startsWith("Got it"));
     const hasReminder = prior.some((r) => r.includes("Reminder:"));
     const elapsed = now - new Date(post.created_at).getTime();

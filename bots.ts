@@ -1017,13 +1017,14 @@ export async function imageMentionBot(api: Api, opts: {
 }) {
   let replies = 0;
   const failures: string[] = [];
-  for (const post of (await unansweredMentions(api)).slice(0, 5)) {
+  for (const post of await unansweredMentions(api)) {
     const imageUrl = extractImageUrl(post.body) ??
       (post.parent_cid ? extractImageUrl((await fetchPost(api, post.parent_cid))?.body ?? "") : null);
     if (!imageUrl) {
       console.log(`cid=${post.cid}: no image found, skipping`);
       continue;
     }
+    if (replies + failures.length >= 5) break;
     // One bad image must not abort the remaining mentions, so every attempt is caught and
     // collected — the throw below reports them all at once.
     const src = directImageUrl(imageUrl);

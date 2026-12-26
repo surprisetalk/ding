@@ -4,6 +4,7 @@ import {
   claude,
   decodeEntities,
   extractPubDate,
+  imageMentionBot,
   isFresh,
   isLinkPost,
   MAX_AGE_MS,
@@ -589,15 +590,15 @@ const withFetch = async (handler: (url: string) => Response, f: () => Promise<un
   }
 };
 
-// Every POST is refused, as createPost does past 10 a minute. `/c?usr=` (the bot's own history) is empty unless given.
-const refusingApi = (fresh: unknown[], own: unknown[] = []) => {
+// Every POST is refused, as createPost does past 10 a minute. `/c?usr=` (the bot's own history) is empty.
+const refusingApi = (fresh: unknown[]) => {
   const posts: string[] = [];
   const api: Api = {
     botUsername: "bot_test",
     orgsR: [],
     users: () => Promise.resolve([]),
     posted: () => Promise.resolve(new Set()),
-    feed: (q) => Promise.resolve(q.usrs?.length ? own : fresh),
+    feed: (q) => Promise.resolve(q.usrs?.length ? [] : fresh),
     post: (body) => (posts.push(body), Promise.resolve(false)),
   };
   return { api, posts };
@@ -642,10 +643,40 @@ Deno.test("tldr: stops calling Claude after 9 refused replies, then throws", asy
   assertEquals([posts.length, calls], [9, 9]);
 });
 
+// An imageless mention is never marked answered, so it comes back on every run.
+Deno.test("imageMentionBot: imageless mentions don't use up the 5 attempts, and failed images do", async () => {
+  const { api } = mentionApi({
+    mentions: [
+      ...cids(5).map((cid) => mention(cid)),
+      ...cids(7).map((n) => mention(5 + n, { body: `@bot_test http://93.184.216.34/${n}.png` })),
+    ],
+  });
+  const fetched: string[] = [];
+  await withFetch(
+    (url) => (fetched.push(url), new Response("", { status: 404 })),
+    () =>
+      assertRejects(
+        () => imageMentionBot(api, { transform: () => Promise.resolve("art") }),
+        Error,
+        "@bot_test: 5 image mentions attempted, none landed",
+      ),
+  );
+  assertEquals(fetched, cids(5).map((n) => `http://93.184.216.34/${n}.png`));
+});
+
 Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
-  // cid 1 is new, so it gets an ack. cid 2 was acked and is due, so it gets its reminder.
+  // cid 1 is new, so it gets an ack: a deleted reply and another user's "Got it" are not one. cid 2 was acked and is
+  // due, so it gets its reminder. cid 3 already got both.
   const due = scanPost(2, "1h tea", { created_at: new Date(Date.now() - 2 * 3_600_000).toISOString() });
-  const r = refusingApi([scanPost(1, "2h check the deploy"), due], [{ parent_cid: 2, body: "Got it, …" }]);
+  const ack = { body: "Got it, …", created_by: "bot_test" };
+  const r = refusingApi([
+    {
+      ...scanPost(1, "2h check the deploy"),
+      child_comments: [{ body: "", created_by: "bot_test" }, { ...ack, created_by: "bob" }],
+    },
+    { ...due, child_comments: [ack] },
+    { ...due, cid: 3, child_comments: [{ body: "@alice Reminder: tea", created_by: "bot_test" }, ack] },
+  ]);
   await assertRejects(() => remind(r.api), Error, "@bot_test: 2 replies attempted, none landed");
   assertEquals(r.posts, ["Got it, I'll remind you in 2 hours.", "@alice Reminder: tea"]);
 
@@ -662,9 +693,10 @@ Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
 });
 
 Deno.test("remind: reads decimal durations and cuts a long message to fit in one post", async () => {
-  const due = scanPost(4, "1h " + "😀".repeat(4090), {
-    created_at: new Date(Date.now() - 2 * 3_600_000).toISOString(),
-  });
+  const due = {
+    ...scanPost(4, "1h " + "😀".repeat(4090), { created_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }),
+    child_comments: [{ body: "Got it, …", created_by: "bot_test" }],
+  };
   const { api, posts } = refusingApi(
     // The digits go last: a pattern that backtracks over them in cubic time never finishes.
     [
@@ -674,8 +706,7 @@ Deno.test("remind: reads decimal durations and cuts a long message to fit in one
       scanPost(6, "30 minutes tea"),
       due,
       scanPost(5, "1".repeat(4096)),
-    ],
-    [{ parent_cid: 4, body: "Got it, …" }],
+    ].map((p) => ({ child_comments: [], ...p })),
   );
   await assertRejects(() => remind(api), Error, "5 replies attempted, none landed");
   assertEquals(posts, [
@@ -934,6 +965,22 @@ Deno.test("youtube: a failed or throttled shorts probe throws, and says what the
     );
     assertEquals([posts.length, probes], [1, 3]);
   }
+});
+
+Deno.test("youtube: a newer short does not hide the channel's older video", async () => {
+  const { api, posts } = postingApi();
+  const entry = (link: string, id: string, hoursAgo: number) =>
+    `<entry><title>T</title><link href="https://www.youtube.com${link}${id}"/><yt:videoId>${id}</yt:videoId>` +
+    `<published>${new Date(Date.now() - hoursAgo * 3_600_000).toISOString()}</published></entry>`;
+  await withFetch(
+    (url) =>
+      url.includes("/shorts/")
+        ? new Response(null, { status: 303 })
+        : new Response(`<feed>${entry("/shorts/", "short1", 1)}${entry("/watch?v=", "video1", 3)}</feed>`),
+    () => youtube(api),
+  );
+  assertEquals(posts.length, 3);
+  for (const p of posts) assertStringIncludes(p, "https://www.youtube.com/watch?v=video1");
 });
 
 // createPost rejects a body over 4096 code points, and a rejected post is retried on every run.
