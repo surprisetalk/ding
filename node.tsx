@@ -49,7 +49,9 @@ const mirrorAll = async () => {
 const gossip = async () => {
   try {
     const peers = await discoverPeers(BOOTSTRAP);
-    peerUrls = [...new Set(peers.flatMap((p) => p.ips))].filter((ip) => ip && ip !== BOOTSTRAP).slice(0, N_PEERS);
+    peerUrls = [...new Set(peers.flatMap((p) => p.ips))]
+      .filter((ip) => ip && ip !== BOOTSTRAP && !MY_IPS.includes(ip))
+      .slice(0, N_PEERS);
     if (MY_IPS.length) await publishPeer(BOOTSTRAP, MY_IPS, QUERIES, nodeKey.priv, nodeKey.pub);
   } catch (e) {
     console.error(`node: gossip failed (will retry): ${e instanceof Error ? e.message : e}`);

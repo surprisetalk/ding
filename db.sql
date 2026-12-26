@@ -104,13 +104,10 @@ create index com_feed_idx on com (score desc) where parent_cid is null and orgs 
 -- every comment row to find roots.
 create index com_root_score_idx on com (score desc) where parent_cid is null;
 create index com_domains_idx on com using gin (domains);
-create index com_parent_hash_idx on com (parent_hash);
 
 -- The DHT: signed, content-addressed, append-only log. Source of truth; com/usr/org
 -- are a projection rebuilt from it. seen_at (LOCAL arrival) is the replication cursor,
 -- never the attacker-controlled signed ts.
--- NOTE: this table is duplicated verbatim in migrate.sql (the applied prod migration) —
--- schema changes must touch both.
 create table dht (
   k        text primary key,                       -- content hash = sha256(canonical signed bytes)
   seq      bigserial,                               -- strictly-increasing LOCAL arrival order = the replication cursor

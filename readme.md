@@ -10,7 +10,7 @@ http ding.bar              # home page
 http ding.bar/c            # all posts
 http ding.bar/c?p=1        # second page
 http ding.bar/c?q=hello    # search posts
-http ding.bar/c?uid=123    # posts from user 123
+http ding.bar/c?usr=jane_doe  # posts from jane_doe
 http ding.bar/c?tag=misc   # posts tagged
 
 http     ding.bar/c?q=hi   # returns html
@@ -19,9 +19,8 @@ http rss.ding.bar/c?q=hi   # returns xml
 
 http ding.bar/c/234        # post replies
 
-http ding.bar/u            # all users
-http ding.bar/u/123        # user profile
-http ding.bar/u?q=lisp     # search users
+http ding.bar/us           # verified users (JSON)
+http ding.bar/u/jane_doe   # user profile
 
 http -a you@x.org:pw -f POST api.ding.bar/c body=hi tags='#misc'
 http -a you@x.org:pw -f POST api.ding.bar/c/45 body=▲
@@ -67,7 +66,8 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 
 - `#tag`: public label (`tags` array, GIN indexed).
 - `*org`: org label (access by `orgs_r`/`orgs_w`).
-- `@user`: mention (`usrs` array).
+- `@user` label: direct message (`usrs` array); only the author and the recipients see it. An `@name` in the body is a
+  public mention (`mentions` array).
 - `~domain`: synthetic label from every URL host in the body (`domains` array, GIN indexed).
 
 Exports: `parseLabels()`, `decodeLabels()`, `formatLabels()`.
@@ -293,8 +293,8 @@ http  ding.bar/key                           # download your custodial key (POST
   stays the default. PGlite has no LISTEN/NOTIFY, so only `matchesQ` has a unit test.
 - `POST /db` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory. `ingestMsg`
   takes a post-verify `gate(pubkey)` hook.
-- Prod migration: `migrate.sql` (idempotent additive delta) and `backfill.ts` (`deno task backfill`) signs legacy public
-  posts (resumable; reactions and private posts excluded).
+- Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after
+  production has it.
 - DHT secrets live in `/var/lib/ding/env` on pc (`KEY_WRAP_SECRET`, `DING_ORG_PK`, `DING_ORG_SK`, `DING_DB`). Run
   `keygen.ts` to make them.
 - `DING_ORG_SK` is on the main server. Moving it to a separate cron project would stop a server breach from forging

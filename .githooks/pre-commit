@@ -5,7 +5,7 @@ set -euo pipefail
 if [ -e /etc/NIXOS ]; then LD_LIBRARY_PATH="$(dirname "$(gcc -print-file-name=libstdc++.so.6)")"; export LD_LIBRARY_PATH; fi
 # Deno asks for its newest release over the network once a day. The deno subprocesses in the tests inherit this variable.
 export DENO_NO_UPDATE_CHECK=1
-for tool in gitleaks shellcheck; do command -v "$tool" >/dev/null || { echo "pre-commit: expected $tool on PATH, received none. Fix: brew install $tool" >&2; exit 1; }; done
+for tool in gitleaks shellcheck; do command -v "$tool" >/dev/null || { echo "pre-commit: expected $tool on PATH, received none. Fix: on macOS, brew install $tool; on pc, add it to environment.systemPackages in /etc/nixos" >&2; exit 1; }; done
 # gitleaks scans each commit that main@origin lacks, @ included. Alternative: gitleaks dir. It ignores .gitignore, so it scans .env and node_modules.
 ids=$(jj log --no-graph -r 'trunk()..@' -T 'commit_id ++ " "')
 gitleaks git --no-banner --redact -v --log-level warn --log-opts="--no-walk ${ids% }"
@@ -14,5 +14,5 @@ echo "→ deno fmt --check"; deno fmt --check
 echo "→ deno lint";        deno lint
 # NOTE: deno test --no-run typechecks every entry point. Alternative: deno check. In Deno 2.9.8, deno check --cached-only still downloads npm packages.
 # --cached-only refuses a dependency that is not in the cache. Fix: run deno install once, with the network.
-echo "→ deno check";       deno test --cached-only --no-run server.tsx bots.ts bot.ts ./bots/*.ts dht.ts ding.ts backfill.ts node.tsx keygen.ts ./*.test.ts
+echo "→ deno check";       deno test --cached-only --no-run server.tsx bots.ts bot.ts ./bots/*.ts dht.ts ding.ts node.tsx keygen.ts ./*.test.ts
 echo "→ deno test";        deno test -A --cached-only

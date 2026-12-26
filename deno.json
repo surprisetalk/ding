@@ -38,7 +38,6 @@
     "bot": "deno run -A bot.ts",
     "node": "deno serve -A node.tsx",
     "checkmark": "deno run -A bots/checkmark.ts",
-    "backfill": "deno run -A backfill.ts",
     "status": "deno run -A ding.ts status https://ding.bar/status",
     "test": "deno test -A"
   }

@@ -45,8 +45,10 @@ const loadKey = async (): Promise<{ priv: CryptoKey; pub: string }> => {
     }
     const kp = await genKey();
     const pub = await pubHexOf(kp);
-    await Deno.mkdir(`${Deno.env.get("HOME")}/.ding`, { recursive: true });
-    await Deno.writeTextFile(KEY_PATH, JSON.stringify({ pubkey: pub, jwk: await exportJwk(kp) }, null, 2));
+    await Deno.mkdir(`${Deno.env.get("HOME")}/.ding`, { recursive: true, mode: 0o700 });
+    await Deno.writeTextFile(KEY_PATH, JSON.stringify({ pubkey: pub, jwk: await exportJwk(kp) }, null, 2), {
+      mode: 0o600,
+    });
     console.error(`ding: created a new key at ${KEY_PATH} (id ${(await idOf(pub)).slice(0, 12)}…)`);
     return { priv: kp.privateKey, pub };
   }
@@ -94,8 +96,24 @@ const { flags, positional } = parseArgs(rest);
 switch (cmd) {
   case "msg": {
     const body = positional[0];
-    if (!body) die(`usage: ding msg "hello world" "#tag *org @usr"`);
+    const usage = `usage: ding msg "hello world" "#tag *<org-id> @<user-id>"`;
+    if (!body) die(usage);
     const l = parseLabels(positional.slice(1).join(" "));
+    const extra = [l.text, ...l.www.map((w) => `~${w}`)].filter(Boolean).join(" ");
+    if (extra) {
+      die(
+        `expected only #tag, *<org-id>, and @<user-id> after the body, received "${extra}". Fix: quote the body as one argument.\n${usage}`,
+      );
+    }
+    const badId = [...l.org.map((x) => `*${x}`), ...l.usr.map((x) => `@${x}`)]
+      .find((x) => !/^[0-9a-f]{64}$/i.test(x.slice(1)));
+    if (badId) {
+      die(
+        `expected a 64-hex id after * and @, received "${badId}". Fix: use the id that \`ding id\` prints.\n${usage}`,
+      );
+    }
+    if (!l.tag.length && !l.org.length && !l.usr.length)
+      die(`expected at least one label after the body, received none. Fix: add one, such as "#misc".\n${usage}`);
     const key = await loadKey();
     const payload = buildMsg({ tags: l.tag, orgs: l.org, usrs: l.usr, body });
     await send(await signRow("msg", nowSec(), payload, key.priv, key.pub));
@@ -182,7 +200,7 @@ switch (cmd) {
           res!.status
         }, ${
           JSON.stringify(text!.slice(0, 200))
-        }\n    source: ${url}\n\nLikely fix: an HTTP 404 means the deploy with /status has not shipped; see "Blocked on you" in todo.md. Otherwise check that ${url} is the /status of ding.`,
+        }\n    source: ${url}\n\nLikely fix: check that ${url} is the /status of ding, and that ding-pull on pc deployed main.`,
       );
     }
     console.log(text!);

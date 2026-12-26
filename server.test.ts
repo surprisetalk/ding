@@ -22,7 +22,6 @@ import {
   signRow,
   verifyRow,
 } from "./dht.ts";
-import { backfill } from "./backfill.ts";
 import {
   directImageUrl,
   extractArticle,
@@ -516,6 +515,7 @@ Deno.test(
     await t.step("GET /u/:name valid name", async () => {
       const res = await app.request("/u/john_doe");
       assertEquals(res.status, 200);
+      assertStringIncludes(await res.text(), '<div class="body"><p>sample bio</p></div>');
     });
 
     await t.step("GET /c/:cid valid cid", async () => {
@@ -3796,16 +3796,19 @@ Deno.test(
       }
     });
 
-    await t.step("publishPeer signs and POSTs a verifiable peer row", async () => {
+    await t.step("publishPeer signs and POSTs a verifiable peer row, and throws when the node rejects it", async () => {
       const { priv, pub } = await mkKey();
       const orig = globalThis.fetch;
-      let posted = "";
+      let posted = "", answer = '{"ok":1,"bad":0,"errors":[]}';
       try {
         globalThis.fetch = ((_u: string, init: { body: string }) => {
           posted = init.body;
-          return Promise.resolve(new Response("{}", { status: 200 }));
+          return Promise.resolve(new Response(answer, { status: 200 }));
         }) as unknown as typeof fetch;
-        await publishPeer("http://boot.example", ["https://me.example"], ["$msg"], priv, pub);
+        const announce = () => publishPeer("http://boot.example", ["https://me.example"], ["$msg"], priv, pub);
+        await announce();
+        answer = '{"ok":0,"bad":1,"errors":["clock skew"]}';
+        await assertRejects(announce, Error, "clock skew");
       } finally {
         globalThis.fetch = orig;
       }
@@ -3851,17 +3854,31 @@ Deno.test(
         return app.request("http://db.ding.bar/", { method: req.method, headers, body: await req.text() });
       });
       try {
-        const ding = async (...args: string[]) => {
+        const run = async (...args: string[]) => {
           const out = await new Deno.Command(Deno.execPath(), {
             args: ["run", "-A", "ding.ts", ...args],
             env: { HOME: home, DING_DB: `http://127.0.0.1:${server.addr.port}/` },
             stdout: "piped",
             stderr: "piped",
           }).output();
-          assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
-          return new TextDecoder().decode(out.stdout);
+          const [stdout, stderr] = [out.stdout, out.stderr].map((b) => new TextDecoder().decode(b));
+          return { code: out.code, stdout, stderr };
+        };
+        const ding = async (...args: string[]) => {
+          const { code, stdout, stderr } = await run(...args);
+          assertEquals(code, 0, stderr);
+          return stdout;
         };
         const { pubkey } = JSON.parse(await ding("id"));
+        assertEquals((await Deno.stat(`${home}/.ding/key.json`)).mode! & 0o777, 0o600);
+        const refused = await Promise.all([
+          run("msg", "hello", "world", "#cli"),
+          run("msg", "hello", "#cli", "~cli.example"),
+          run("msg", "hello", "@bob"),
+          run("msg", "hello"),
+        ]);
+        assertEquals(refused.map((r) => r.code), [1, 1, 1, 1]);
+        for (const r of refused) assertStringIncludes(r.stderr, "usage: ding msg"); // refused here, not by the node
         await ding("msg", "signed by the cli", "#cli");
         const [{ k }] = await sql`select k from dht where pubkey = ${pubkey} and kind = 'msg'`;
         await ding("usr", "--name=cli_user", "--links=cli.example");
@@ -3886,34 +3903,6 @@ Deno.test(
 );
 
 const YEAR = 365 * 86400;
-
-Deno.test(
-  "history backfill",
-  pgtest((sql) => async (t) => {
-    await t.step("signs legacy public posts into the dht; resumable + idempotent", async () => {
-      const [{ n: pending }] =
-        await sql`select count(*)::int as n from com where hash is null and char_length(body) > 1 and orgs = '{}' and usrs = '{}'`;
-      assertEquals(pending > 0, true); // the seed has public posts to sign
-
-      const { signed } = await backfill(sql, { concurrency: 1 }); // PGlite is single-connection
-      assertEquals(signed > 0, true);
-
-      // a backfilled post now carries the signed columns + a matching dht msg row
-      const [c] =
-        await sql`select hash, author_id, t from com where hash is not null and char_length(body) > 1 limit 1`;
-      assertExists(c.hash);
-      assertExists(c.author_id);
-      assertExists(c.t);
-      const [d] = await sql`select kind, pubkey from dht where k = ${c.hash}`;
-      assertEquals(d.kind, "msg");
-      assertEquals(c.author_id, await idOf(d.pubkey)); // author_id == sha256(author pubkey)
-
-      // resumable / idempotent: re-running signs nothing new
-      const { signed: again } = await backfill(sql, { concurrency: 1 });
-      assertEquals(again, 0);
-    });
-  }),
-);
 
 // The bot fleet's cron path never touches the network: helpers dispatch through app.request.
 // This pins that seam — Basic Auth, form POST, and JSON GET all have to work in-process,

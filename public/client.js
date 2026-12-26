@@ -2,22 +2,6 @@
 // "max 25 MB" copy below — POST /i enforces the real limit.
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
-document.querySelectorAll("pre").forEach((x) => {
-  x.innerHTML = x.innerHTML.replace(/(https?:\/\/\S+)/g, (u) => {
-    // innerHTML's getter leaves quotes raw in text nodes — escape before attribute interpolation
-    const q = u.replace(/"/g, "&quot;");
-    const isImg = /\.(jpe?g|png|gif|webp|svg)(\?.*)?$/i.test(u) ||
-      /^https?:\/\/(i\.redd\.it|i\.imgur\.com|pbs\.twimg\.com)\//i.test(u);
-    const isVid = /\.(mp4|webm)(\?.*)?$/i.test(u);
-    return isVid
-      ? '<video src="' + q +
-        '" class="pre-img" muted loop autoplay playsinline preload="metadata"></video><a href="' + q + '">' + u + "</a>"
-      : isImg
-      ? '<img src="' + q + '" loading="lazy" class="pre-img"><a href="' + q + '">' + u + "</a>"
-      : '<a href="' + q + '">' + u + "</a>";
-  });
-});
-
 (() => {
   const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   const randId = () => {
@@ -88,10 +72,18 @@ document.querySelectorAll("pre").forEach((x) => {
       fd.append("id", id);
       fd.append("file", file);
       try {
-        const r = await fetch("/i", { method: "POST", credentials: "same-origin", body: fd });
+        const headers = { accept: "application/json" }; // errors come back as {error}, not as a page
+        const r = await fetch("/i", { method: "POST", credentials: "same-origin", headers, body: fd });
         if (!r.ok) {
+          const text = await r.text();
+          let msg;
+          try {
+            msg = JSON.parse(text).error;
+          } catch {
+            // A proxy's error page is not JSON.
+          }
           setValue(ta, ta.value.replace(url, "").replace(/\n{3,}/g, "\n\n"));
-          alert("upload failed (" + r.status + "): " + file.name);
+          alert("upload failed (" + r.status + "): " + file.name + " — " + (msg || text.slice(0, 200)));
         }
       } catch (e) {
         setValue(ta, ta.value.replace(url, "").replace(/\n{3,}/g, "\n\n"));
@@ -302,8 +294,10 @@ if (fr) {
     const v = fr.querySelector('input[name="search"]').value, p = new URLSearchParams();
     v.split(/\s+/).filter(Boolean).forEach((t) => {
       const k = { "#": "tag", "*": "org", "@": "usr", "~": "www" }[t[0]];
-      if (k) p.append(k, t.slice(1).toLowerCase());
-      else p.set("q", (p.get("q") ? p.get("q") + " " : "") + t);
+      if (k) {
+        // A sigil alone names nothing, as in parseLabels (dht.ts).
+        if (/[^#*@~]/.test(t.slice(1))) p.append(k, t.slice(1).toLowerCase());
+      } else { p.set("q", (p.get("q") ? p.get("q") + " " : "") + t); }
     });
     window.location.href = "/c?" + p;
   };

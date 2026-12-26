@@ -1,8 +1,3 @@
-- [ ] `deno task test` finishes in under 10 s. Fact: on 6 Nov, it took 10 s.
-  1. Find the bottleneck before you change the suite.
-  2. Fix the suite. Do not split it or park it. When the cheap cuts are spent, record the floor and its bottleneck in
-     claude.md once.
-
 - [ ] You scroll a feed of cards in masonry columns: each post fills its card with an image (og:image, a screenshot of
       the link, or an uploaded image), the title, and an article excerpt. Decision: the grid wins over the "craigslist
       density" direction, so text-only posts get a quiet default card instead of a dense row. Decision: masonry columns,
@@ -107,8 +102,8 @@
       forever.
   1. `import.ts` + `deno task import <export.zip> *org`: channels → `#tag`, `thread_ts` → `parent_cid`, users →
      unverified `usr` rows `invited_by` the importer, source timestamps → `created_at`.
-  2. Idempotent and resumable like `backfill.ts`. Add `com.src text unique` holding `slack:<team>:<ts>` and skip on
-     conflict. Do not reuse `com.hash`: it must keep meaning "dht content hash" or the dht projection invariant rots.
+  2. Idempotent and resumable. Add `com.src text unique` holding `slack:<team>:<ts>` and skip on conflict. Do not reuse
+     `com.hash`: it must keep meaning "dht content hash" or the dht projection invariant rots.
   3. Decision: every message, public or private channel, imports as `#<channel> *org`, so the whole import is private to
      the org and a private channel can never leak. Members repost to open something up.
   4. Users: `users.json` → unverified `usr` rows `invited_by` the importer, with no org membership (each member is a

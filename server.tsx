@@ -783,6 +783,20 @@ export const publishPeer = async (bootstrap: string, ips: string[], serves: stri
   });
   if (!res.ok)
     throw new Error(`publishPeer: POST ${bootstrap} expected 2xx, received ${res.status} ${await peerErrBody(res)}`);
+  // The node answers 200 with {ok,bad,errors} even when it rejects the row.
+  const src = `publishPeer: POST ${bootstrap}`;
+  const text = await readPeerBody(res, 64 * 1024, src);
+  let ok: unknown;
+  try {
+    ok = JSON.parse(text)?.ok;
+  } catch {
+    // The check below rejects a body that is not JSON.
+  }
+  if (ok !== 1) {
+    throw new Error(
+      `${src}: expected ok 1, received ${text.slice(0, 500)}. likely fix: check the node clock and the rate limit.`,
+    );
+  }
 };
 
 //// RESEND ///////////////////////////////////////////////////////////////////
@@ -936,7 +950,7 @@ const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow
           ))}
         </div>
       )}
-      <pre>{u.bio}</pre>
+      <div class="body">{formatBody(u.bio)}</div>
     </section>
   );
 };
