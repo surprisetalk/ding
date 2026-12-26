@@ -31,9 +31,16 @@ export default async (api: Api) => {
     .filter(Boolean)
     .map((l) => {
       const [id, ...rest] = l.split("\t");
-      return { id, title: rest.join("\t").trim() };
-    })
-    .filter((c) => c.id.startsWith("UC") && c.title);
+      const title = rest.join("\t").trim();
+      if (!id.startsWith("UC") || !title) {
+        throw new Error(
+          `youtube_channels.txt: expected "UC…<tab>title", received ${
+            JSON.stringify(l)
+          }; fix that line in bots/data/youtube_channels.txt`,
+        );
+      }
+      return { id, title };
+    });
 
   shuffle(all);
   const sample = all.slice(0, SAMPLE);

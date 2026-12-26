@@ -167,9 +167,11 @@ export const extractDomains = (b: string): string[] => {
 // Never throws: callers run it AFTER the write has committed, so a failure here (statement
 // timeout as `com` grows, say) must not report the post as failed. Stale ranking is the
 // right degradation; the next write on the same cid refreshes it.
+// The array locks the rows by ascending cid before the function updates them in plan order. Each write that holds two
+// com rows locks them in that order too (a parent's cid is below its reply's), so no two writes deadlock.
 const refreshScores = (pid: string | number) =>
   sql`select refresh_score(array(
-    select cid from com where cid = ${pid} or links @> array[${pid}::int]
+    select cid from com where cid = ${pid} or links @> array[${pid}::int] order by cid for no key update
   ))`.then(() => {}, (err) => console.error(`refresh_score failed for cid=${pid}:`, err));
 
 // stat_tag is materialized, so it needs a hand. CONCURRENTLY keeps readers on the old
@@ -441,10 +443,10 @@ const parentGone = (e: unknown) =>
 
 // A row that Postgres refuses for its content becomes a DhtReject: it breaks a db.sql constraint (23514 check, 23505
 // unique), holds text Postgres cannot store (22021, 22P05), a label, URL host or target too large for an index row
-// (54000), or answers a deleted parent. A retry fails the same way. Any other error is infrastructure: it passes.
+// (54000). A retry fails the same way. Any other error passes as infrastructure, a parentGone one too: a retry finds no
+// parent and stores the row.
 const asReject = (e: unknown, source: string): unknown =>
-  e instanceof pg.PostgresError &&
-    (["23514", "23505", "22021", "22P05", "54000"].includes(e.code) || parentGone(e))
+  e instanceof pg.PostgresError && ["23514", "23505", "22021", "22P05", "54000"].includes(e.code)
     ? new DhtReject(
       `${source}: expected a row that db.sql accepts, received: ${e.message}. fix: correct the value that the database names. For an index row size, shorten the longest label or URL host.`,
       { cause: e },
@@ -455,8 +457,8 @@ const asReject = (e: unknown, source: string): unknown =>
 // distinct-flagger count. com is a projection of the public signed rows,
 // so the log insert + projection share ONE transaction (a partial failure rolls back
 // the dht row, so replay re-ingests cleanly). on-conflict-do-nothing makes a genuine
-// replay a no-op. PUBLIC posts only: msg rows scoped to *org or @usr are rejected so
-// private bodies never enter the log.
+// replay a no-op. A msg row scoped to an *org or @usr name is rejected. One scoped to 64-hex
+// ids is stored, and the drain serves it only to those ids.
 const ingestMsg = async (
   row: Row,
   opts: { verify?: boolean; parentCid?: number | null; gate?: (pubkey: string) => void; comTags?: string[] } = {},
@@ -901,30 +903,37 @@ const sendVerify = async (email: string) => {
       `RESEND_API_KEY missing — cannot send verification email to ${email}`,
     );
   }
-  const claimed = await sql`
+  const [claim] = await sql`
     update usr set verify_sent_at = now()
     where email = ${email}
       and (verify_sent_at is null or verify_sent_at < now() - ${VERIFY_COOLDOWN}::interval)
-    returning email
+    returning verify_sent_at::text as at
   `;
-  if (claimed.length === 0) {
+  if (!claim) {
     console.log(`sendVerify skipped (cooldown) for ${email}`);
     return;
   }
-  const token = await emailToken(new Date(), email);
-  const { error } = await resend.emails.send({
-    to: email,
-    from: Deno.env.get("RESEND_FROM_EMAIL") ?? "noreply@ding.bar",
-    subject: "Verify your email",
-    text: `Welcome to ding.\n\nPlease verify your email: https://ding.bar/password?email=${
-      encodeURIComponent(
-        email,
-      )
-    }&token=${encodeURIComponent(token)}`,
-  }, { signal: AbortSignal.timeout(10_000) });
-  if (error) {
-    console.error(`Could not send verification email to ${email}:`, error);
-    throw new Error(`resend send failed (it aborts after 10 s): ${error.message}`);
+  try {
+    const token = await emailToken(new Date(), email);
+    const { error } = await resend.emails.send({
+      to: email,
+      from: Deno.env.get("RESEND_FROM_EMAIL") ?? "noreply@ding.bar",
+      subject: "Verify your email",
+      text: `Welcome to ding.\n\nPlease verify your email: https://ding.bar/password?email=${
+        encodeURIComponent(
+          email,
+        )
+      }&token=${encodeURIComponent(token)}`,
+    }, { signal: AbortSignal.timeout(10_000) });
+    if (error) {
+      console.error(`Could not send verification email to ${email}:`, error);
+      throw new Error(`resend send failed (it aborts after 10 s): ${error.message}`);
+    }
+  } catch (err) {
+    // Release only this request's claim, so a retry sends and a newer claim keeps its cooldown. The comparison is on
+    // text, because postgres.js cuts a timestamptz parameter to milliseconds.
+    await sql`update usr set verify_sent_at = null where email = ${email} and verify_sent_at::text = ${claim.at}`;
+    throw err;
   }
 };
 
@@ -952,7 +961,7 @@ const hasMailExchange = async (domain: string): Promise<boolean> => {
 // Signup email gate: reject a length db.sql refuses, known disposable domains, and domains that can't receive mail.
 // Returns a user-facing reason when the email should be rejected, else null.
 export const badSignupEmail = async (email: string): Promise<string | null> => {
-  const domain = email.split("@")[1]?.toLowerCase();
+  const domain = email.match(/^[^\s@]+@([^\s@]+)$/)?.[1].toLowerCase();
   if (!domain) return "that email address looks malformed.";
   const len = [...email].length; // code points, as usr_email_check counts them
   if (len < 4 || len > 64) return `expected an email of 4 to 64 characters, received ${len}.`;
@@ -2039,13 +2048,13 @@ const visibleTo = (rT: string[], me: string) =>
 type Frag = ReturnType<typeof visibleTo>;
 
 // A notification is someone else's post, inside my readable orgs, that names me in its @user label, replies to
-// something I wrote, or @-mentions me in its body. A body mention counts only on a post with no @user label: a DM
-// that mentions me is not mine to read. Shared by the nav badge, GET /n and GET /n/unread — they each
-// had their own copy, and the badge's had already drifted to a correlated orgs_r subselect.
+// something I wrote, or @-mentions me in its body. A DM counts only when its @user label names me, as in visibleTo: a DM
+// to others that replies to my post or mentions me is not mine to read. Shared by the nav badge, GET /n and GET
+// /n/unread — they each had their own copy, and the badge's had already drifted to a correlated orgs_r subselect.
 // Columns are unqualified, so the /n cross-join's subquery must expose ONLY last_seen_at —
 // adding created_by/orgs/usrs/parent_cid to it would make this ambiguous at runtime.
 const notifWhere = (me: string, orgs: Frag) =>
-  sql`created_by is distinct from ${me} and orgs <@ ${orgs}
+  sql`created_by is distinct from ${me} and orgs <@ ${orgs} and (usrs = '{}' or ${me}::text = any(usrs))
       and (${me}::text = any(usrs) or parent_cid in (select cid from com where created_by = ${me})
         or (mentions @> array[lower(${me}::text)] and usrs = '{}'))`;
 
@@ -2715,7 +2724,7 @@ app.post("/invite", authed, async (c) => {
   } catch (err) {
     logEmailFailure("/invite", u.email, err);
     throw new HTTPException(502, {
-      message: "Invite created, but the email failed to send. fix: wait 5 minutes, then enter that email at /forgot.",
+      message: "Invite created, but the email failed to send. fix: enter that email at /forgot.",
     });
   }
   return ok(c);
@@ -3307,6 +3316,9 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
   // A checkout session stays "complete" after its subscription ends, so an old success URL would revive the org free.
   const sub = await stripe.subscriptions.retrieve(subId);
   if (sub.status === "canceled" || sub.status === "incomplete_expired") {
+    console.error(
+      `createOrg refused: "${orgName}" for ${creatorName} (sub=${subId}) has a subscription with status "${sub.status}". If the buyer paid and has no org, reconcile it by hand.`,
+    );
     throw new HTTPException(409, {
       message:
         `${source}: expected an active subscription, received ${subId} with status "${sub.status}". fix: start a new org from /o/new.`,
@@ -3318,7 +3330,7 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
     const inserted = await sql`
     insert into org (name, created_by, stripe_sub_id)
     select ${orgName}, ${creatorName}, ${subId} where not ${orgHasPosts(orgName)}
-    on conflict (name) do nothing
+    on conflict do nothing
     returning name
   `;
     if (!inserted.length) {
@@ -3455,10 +3467,9 @@ app.post("/o/:name/invite", authed, async (c) => {
       await sendVerify(email);
     } catch (err) {
       logEmailFailure("/o/:name/invite", email, err);
-      // sendVerify claims its cooldown before it sends, so /forgot skips this address until the cooldown ends.
       throw new HTTPException(502, {
         message:
-          `${email} is now a member of ${org.name}, but the email failed to send. fix: wait 5 minutes, then enter that email at /forgot.`,
+          `${email} is now a member of ${org.name}, but the email failed to send. fix: enter that email at /forgot.`,
       });
     }
   }
@@ -3558,12 +3569,17 @@ app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
 });
 
 app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
-  // One statement: `for update` makes a second delete of the same row read the blank body, so it subtracts nothing.
-  // The row stays, because it can have replies. It locks the row, then its parent, in the order un-react does.
+  // One statement: the row lock makes a second delete of the same row read the blank body, so it subtracts nothing.
+  // The row stays, because it can have replies. It locks the parent, then the row, in the order refreshScores does.
   const [cm] = await sql`
-    with old as (
+    with held as (
       select cid, parent_cid, body from com
-      where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!} for update
+      where cid = any(array(
+        select unnest(array[cid, parent_cid]) from com
+        where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!}
+      )) order by cid for no key update
+    ), old as (
+      select * from held where cid = ${c.req.param("cid")}
     ), blank as (
       update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
       from old where com.cid = old.cid
@@ -3699,12 +3715,14 @@ const createPost = async (
       const [existing] =
         await sql`select cid from com where parent_cid = ${pid} and created_by = ${author} and body = ${body} and char_length(body) = 1 limit 1`;
       if (existing) {
-        // The lock comes first: a double-click un-react then finds no row, so it cannot subtract twice. The body test
-        // skips a row that /c/:cid/delete blanked and subtracted meanwhile. The lock also holds off new replies, and the
-        // second statement sees each reply that committed before it.
+        // The locks come first, the parent's before the reaction's, as refreshScores takes them. A double-click un-react
+        // then finds no row, so it cannot subtract twice. The body test skips a row that /c/:cid/delete blanked and
+        // subtracted meanwhile. The reaction's lock also holds off new replies to it, and the last statement sees each
+        // reply that committed before it.
         // NOTE: A reaction with replies turns blank, and any other is deleted. Alternative: blank every one. The inbox,
         // its badge, and ?replies_to= would then list each un-react as a deleted reply.
         await sql.begin(async (tx) => {
+          await tx`select 1 from com where cid = ${pid} for no key update`;
           const [held] = await tx`select 1 from com where cid = ${existing.cid} and body = ${body} for update`;
           if (!held) return;
           await tx`
@@ -3743,14 +3761,26 @@ const createPost = async (
       if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
       return org;
     });
-    usrs = l.usr;
+    // The feed ACL and the inbox compare com.usrs with usr.name by exact case, so store each name as usr holds it.
+    const found = await sql<{ name: string }[]>`
+      select name::text as name from usr where name = any(${l.usr}::citext[])`;
+    usrs = found.map((u) => u.name);
+    const known = new Set(usrs.map((u) => u.toLowerCase()));
+    const unknown = l.usr.filter((u) => !known.has(u.toLowerCase()));
+    if (unknown.length) {
+      throw new HTTPException(400, {
+        message: `This post names a user who does not exist. expected: the @name of an account. received: ${
+          unknown.map((u) => `"@${[...u].length > 40 ? [...u].slice(0, 40).join("") + "…" : u}"`).join(", ")
+        }. source: the labels. fix: correct the name, or remove it.`,
+      });
+    }
   }
 
   // A row that ingestMsg or the direct insert refuses is this author's input, e.g. a URL host too long to index.
   const refuse = (err: unknown): never => {
+    if (parentGone(err)) throw new HTTPException(404, { message: "Parent post not found." });
     const e = asReject(err, "this post");
     if (!(e instanceof DhtReject)) throw e;
-    if (parentGone(e.cause)) throw new HTTPException(404, { message: "Parent post not found." });
     throw new HTTPException(400, { message: e.message });
   };
 
@@ -3783,22 +3813,25 @@ const createPost = async (
     cm = { cid };
   } else {
     const { mentions, links, domains, thumb } = await deriveBody(body, !pid);
-    [cm] = await sql<{ cid: number }[]>`
-      insert into com (parent_cid, created_by, body, tags, orgs, usrs, mentions, links, thumb, domains)
-      values (${pid}, ${author}, ${body}, ${tags}, ${orgs}, ${usrs}, ${mentions}, ${links}, ${thumb}, ${domains})
-      on conflict (parent_cid, created_by, body) where char_length(body) = 1 do nothing
-      returning cid`.catch(refuse);
-    // No row back: a concurrent click by the same user already stored this reaction (com_reaction_once).
-    if (!cm) {
+    const row = await sql.begin(async (tx) => {
+      const [row] = await tx<{ cid: number }[]>`
+        insert into com (parent_cid, created_by, body, tags, orgs, usrs, mentions, links, thumb, domains)
+        values (${pid}, ${author}, ${body}, ${tags}, ${orgs}, ${usrs}, ${mentions}, ${links}, ${thumb}, ${domains})
+        on conflict (parent_cid, created_by, body) where char_length(body) = 1 do nothing
+        returning cid`;
+      if (row && pid) await bumpCounts(tx, pid, body);
+      return row as { cid: number } | undefined;
+    }).catch(refuse);
+    if (row) {
+      cm = row;
+      await refreshScores(pid ?? cm.cid);
+    } else {
+      // A concurrent click by the same user already stored this reaction (com_reaction_once). No row now means that a
+      // later click took it back, so the post holds no reaction and its count is right.
       const [twin] = await sql<{ cid: number }[]>`
         select cid from com where parent_cid = ${pid} and created_by = ${author} and body = ${body}`;
-      return { kind: "created", cid: twin.cid, parentCid: pid ? +pid : null, grandparent: prm?.prm_parent ?? null };
-    }
-    if (pid) {
-      await bumpCounts(sql, pid, body);
-      await refreshScores(pid);
-    } else {
-      await refreshScores(cm.cid);
+      if (!twin) return { kind: "unreacted", parentCid: Number(pid), grandparent: prm?.prm_parent ?? null };
+      cm = twin;
     }
   }
   return { kind: "created", cid: cm.cid, parentCid: pid ? +pid : null, grandparent: prm?.prm_parent ?? null };
@@ -4031,7 +4064,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
       : null;
     const usrRow = singleUsr
       ? (
-        await sql`select u.name, u.bio, (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and ${
+        await sql`select (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and ${
           visibleTo(rT, n || "")
         }) as post_count from usr u where u.name = ${singleUsr}`
       )[0]

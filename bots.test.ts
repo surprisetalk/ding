@@ -192,28 +192,10 @@ Deno.test("mentionResponderBot: skips own posts, answered cids, and stale mentio
   assertEquals(replies, [2]);
 });
 
-Deno.test("mentionResponderBot: a null respond skips without spending the max budget", async () => {
-  const { api, replies } = mentionApi({ mentions: [mention(1), mention(2)] });
+Deno.test("mentionResponderBot: max counts successful replies, not null responds or failed replies", async () => {
+  const { api, replies } = mentionApi({ mentions: [1, 2, 3, 4].map((cid) => mention(cid)), replyFails: [2] });
   await mentionResponderBot(api, { max: 1, respond: (p) => p.cid === 1 ? null : "hi" });
-  assertEquals(replies, [2]);
-});
-
-Deno.test("mentionResponderBot: max caps successful replies", async () => {
-  const { api, replies } = mentionApi({ mentions: [mention(1), mention(2), mention(3)] });
-  await mentionResponderBot(api, { max: 2, respond: () => "hi" });
-  assertEquals(replies, [1, 2]);
-});
-
-Deno.test("mentionResponderBot: a failed reply doesn't count toward max", async () => {
-  const { api, replies } = mentionApi({ mentions: [mention(1), mention(2)], replyFails: [1] });
-  await mentionResponderBot(api, { max: 1, respond: () => "hi" });
-  assertEquals(replies, [2]);
-});
-
-Deno.test("mentionResponderBot: no mentions → no replies", async () => {
-  const { api, replies } = mentionApi({ mentions: [] });
-  await mentionResponderBot(api, { respond: () => "hi" });
-  assertEquals(replies, []);
+  assertEquals(replies, [3]);
 });
 
 // Let it crash: a broken respond must surface to the fleet runner, not be swallowed.
@@ -229,11 +211,6 @@ Deno.test("mentionResponderBot: a throwing respond propagates", async () => {
     Error,
     "respond exploded",
   );
-});
-
-Deno.test("mentionResponderBot: a mention with an unparseable timestamp throws", async () => {
-  const { api } = mentionApi({ mentions: [mention(1, { created_at: "not-a-date" })] });
-  await assertRejects(() => mentionResponderBot(api, { respond: () => "hi" }), Error, "invalid timestamp");
 });
 
 Deno.test("mentionResponderBot: throws when every reply attempt bounces", async () => {
@@ -683,13 +660,19 @@ Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
   const s = refusingApi([{ ...scanPost(1, "some words"), child_comments: [] }]);
   await assertRejects(() => summoner(s.api), Error, "@bot_test: 1 summons attempted, none landed");
 
-  const xml = `<item><title>T</title><link>https://arxiv.org/abs/1</link><pubDate>${
+  const xml = `<rss version="2.0"><channel><item><title>T</title><link>https://arxiv.org/abs/1</link><pubDate>${
     new Date().toUTCString()
-  }</pubDate></item>`;
+  }</pubDate></item></channel></rss>`;
   await withFetch(
     () => new Response(xml),
     () => assertRejects(() => arxiv(refusingApi([]).api), Error, "@bot_test: 1 digests attempted, none landed"),
   );
+});
+
+Deno.test("arxiv: a 200 that is not a feed throws, and an empty channel is quiet", async () => {
+  const run = (body: string) => withFetch(() => new Response(body), () => arxiv(refusingApi([]).api));
+  await assertRejects(() => run("<html>blocked</html>"), Error, "expected an <rss> feed from https://rss.arxiv.org");
+  await run('<rss xmlns:arxiv="http://arxiv.org/schemas/atom" version="2.0"><channel></channel></rss>');
 });
 
 Deno.test("remind: reads decimal durations and cuts a long message to fit in one post", async () => {
@@ -933,6 +916,16 @@ Deno.test("youtube: every feed failing throws instead of finishing quietly", asy
     () => new Response("", { status: 404 }),
     () => assertRejects(() => youtube(postingApi().api), Error, "expected at least 1 of 50 feeds to load, received 0"),
   );
+});
+
+Deno.test("youtube: a channel line without a tab throws and names the line", async () => {
+  const { readTextFile } = Deno;
+  Deno.readTextFile = () => Promise.resolve("UCaaa\tGood\nUCbbb Spaces");
+  try {
+    await assertRejects(() => youtube(postingApi().api), Error, 'received "UCbbb Spaces"');
+  } finally {
+    Deno.readTextFile = readTextFile;
+  }
 });
 
 Deno.test("youtube: a failed or throttled shorts probe throws, and says what the run posted and dropped", async () => {

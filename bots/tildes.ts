@@ -5,5 +5,4 @@ export default (api: Api) =>
     feedUrl: "https://tildes.net/topics.rss",
     label: "Tildes",
     prefixTags: "#tildes",
-    slugSpaces: true,
   });

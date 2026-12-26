@@ -391,7 +391,7 @@ const parseRedditEntries = (xml: string): RedditItem[] => {
 const DEDUP_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 // My own rows of the last MAX_AGE_MS, newest-first. filter selects the kind:
-// "&comments=1" -> char_length(body) > 1, "&reactions=1" -> single-grapheme votes, "" -> all.
+// "&comments=1" -> char_length(body) > 1, "&reactions=1" -> single-grapheme votes, "" -> root posts.
 // The window is enough because each caller acts only on posts or users that pass isFresh, and a reply is newer than its
 // parent. At 10 posts a minute (POST_RATE_MAX) it holds at most 2,400 rows, under the 5,000 read here.
 export const myRecent = async <T>(api: Api, filter: string) => {
@@ -840,7 +840,7 @@ export async function verdictBot(api: Api, opts: {
 // <category> elements, body is title / link / "<Label>: <comments url>".
 export const categoryRssBot = (
   api: Api,
-  o: { feedUrl: string; label: string; prefixTags?: string; slugSpaces?: boolean },
+  o: { feedUrl: string; label: string; prefixTags?: string },
 ) =>
   rssBot(api, {
     feedUrl: o.feedUrl,
@@ -848,10 +848,7 @@ export const categoryRssBot = (
       const { title, link, comments } = parseTitleLinkComments(x);
       if (!title || !link) return null;
       const cats = (x.match(/<category>(.*?)<\/category>/g) || [])
-        .map((t) => {
-          const c = t.replace(/<\/?category>/g, "").toLowerCase();
-          return o.slugSpaces ? c.replace(/\s+/g, "-") : c;
-        });
+        .map((t) => t.replace(/<\/?category>/g, "").toLowerCase().replace(/\s+/g, "-"));
       return {
         link,
         commentsUrl: comments,

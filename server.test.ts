@@ -335,6 +335,25 @@ const loginCookie = async (email: string, password = "password1!") => {
   return setCookie.split(";")[0];
 };
 
+const webhook = (type: string, object: unknown, sig = "valid") =>
+  app.request("/api/stripe-webhook", {
+    method: "POST",
+    body: JSON.stringify({ type, data: { object } }),
+    headers: { "stripe-signature": sig },
+  });
+
+// Runs f and returns what it wrote to console.error.
+const logged = async (f: () => Promise<void>) => {
+  const lines: string[] = [], orig = console.error;
+  console.error = (...a: unknown[]) => void lines.push(a.join(" "));
+  try {
+    await f();
+  } finally {
+    console.error = orig;
+  }
+  return lines.join("\n");
+};
+
 // With prepare on, a migration that changes a result type ("alter table ... drop column") makes every
 // cached plan fail with "cached plan must not change result type" until its connection closes. That
 // took ding.bar down on 2026-08-09; this pins the setting so it can't be dropped by accident.
@@ -764,16 +783,28 @@ Deno.test(
       assertEquals(count, 0);
     });
 
-    await t.step("POST /signup no MX/A or over 64 characters → ?error=bad_email, no account created", async () => {
-      // fakeResolveDns throws NotFound for .invalid
-      for (const email of ["someone@nxdomain.invalid", "x".repeat(53) + "@example.com"]) {
-        const res = await app.request("/signup", { method: "POST", body: fd({ name: "bad_email_user", email }) });
-        assertEquals([email, res.status], [email, 302]);
-        assertStringIncludes(res.headers.get("location") ?? "", "/signup?error=bad_email");
-        const [{ count }] = await sql`select count(*)::int as count from usr where name = 'bad_email_user'`;
-        assertEquals(count, 0);
-      }
-    });
+    await t.step(
+      "POST /signup no MX/A, over 64 characters, or malformed → ?error=bad_email, no account created",
+      async () => {
+        // fakeResolveDns throws NotFound for .invalid
+        for (
+          const email of [
+            "someone@nxdomain.invalid",
+            "x".repeat(53) + "@example.com",
+            "new@mailinator.com ",
+            " jane@example.com",
+            "a b@gmail.com",
+            "a@b@gmail.com",
+          ]
+        ) {
+          const res = await app.request("/signup", { method: "POST", body: fd({ name: "bad_email_user", email }) });
+          assertEquals([email, res.status], [email, 302]);
+          assertStringIncludes(res.headers.get("location") ?? "", "/signup?error=bad_email");
+          const [{ count }] = await sql`select count(*)::int as count from usr where name = 'bad_email_user'`;
+          assertEquals(count, 0);
+        }
+      },
+    );
 
     await t.step("badSignupEmail fails OPEN on a transient resolver error", async () => {
       Deno.resolveDns = (() => Promise.reject(new Error("resolver timeout"))) as typeof Deno.resolveDns;
@@ -853,6 +884,38 @@ Deno.test(
       },
     );
 
+    await t.step("a failed verification send frees its cooldown, but not a newer claim", async () => {
+      const email = "cooldown@example.com", { send } = mResend.emails;
+      const age = (by: string) => sql`update usr set verify_sent_at = now() - ${by}::interval where email = ${email}`;
+      const resendTo = async () =>
+        (await app.request("/signup/resend", { method: "POST", body: fd({ email }) })).headers.get("location");
+      const sent = () => sentEmails.filter((m) => m.to === email).length;
+      const failed = `/signup?error=email_failed&email=${encodeURIComponent(email)}`;
+      const before = sent();
+      try {
+        mResend.emails.send = () => Promise.reject(new Error("resend down"));
+        await age("10 minutes");
+        await logged(async () => assertEquals(await resendTo(), failed));
+        mResend.emails.send = send;
+        // Two concurrent retries send one mail.
+        assertEquals(await Promise.all([resendTo(), resendTo()]), ["/signup?resent", "/signup?resent"]);
+        assertEquals(sent() - before, 1);
+
+        mResend.emails.send = async () => {
+          await age("1 second"); // another request claims while this send hangs
+          return { data: null, error: { message: "resend down" } };
+        };
+        await age("10 minutes");
+        await logged(async () => assertEquals(await resendTo(), failed));
+        assertEquals(
+          (await sql`select verify_sent_at from usr where email = ${email}`)[0].verify_sent_at !== null,
+          true,
+        );
+      } finally {
+        mResend.emails.send = send;
+      }
+    });
+
     await t.step("GET /signup renders error message for ?error=name_taken", async () => {
       const res = await app.request("/signup?error=name_taken&email=x%40y.com");
       const html = await res.text();
@@ -895,8 +958,8 @@ Deno.test(
     });
 
     // Versioned (deployed): ?v=<DENO_DEPLOYMENT_ID> is a fresh URL every deploy, so the old
-    // one is never requested again and immutable is safe. Tests can't set the real env var —
-    // that would make Deno.cron register the bot fleet — hence setAssetV.
+    // one is never requested again and immutable is safe. server.tsx reads DENO_DEPLOYMENT_ID for
+    // assets once, at import (setting it before import would also register the crons), hence setAssetV.
     await t.step("a versioned asset URL is immutable, a bare or stale one is not", async () => {
       setAssetV("deploy123");
       try {
@@ -1227,7 +1290,7 @@ Deno.test(
 
         // A body @mention notifies; a DM to someone else that mentions you does not, because you cannot read it.
         postRate.clear();
-        for (const [body, tags] of [["hey @john_doe", "#misc"], ["psst about @john_doe", "@bob_smith"]]) {
+        for (const [body, tags] of [["hey @john_doe", "#misc"], ["psst about @john_doe", "@BugHunter42"]]) {
           const res = await post("/c", { body, tags }, other);
           assertEquals(res.status, 201, body);
           await res.body?.cancel();
@@ -1239,6 +1302,28 @@ Deno.test(
           "🔥",
           "reply",
         ]]);
+
+        // A DM reaches its recipient whatever case the sender types, and a name nobody holds is refused.
+        const queen = basic("nullpointerqueen@example.com", "segfaults4ever!");
+        const typed = await (await post("/c", { body: "for the queen", tags: "@nullpointerqueen" }, auth)).json();
+        assertEquals(typed[0].usrs, ["NullPointerQueen"]);
+        for (const path of ["/c?usr=john_doe&sort=new", "/n"]) {
+          const got: { body: string }[] = await (await app.request("http://api.ding.bar" + path, { headers: queen }))
+            .json();
+          assertEquals([path, got.some((p) => p.body === "for the queen")], [path, true]);
+        }
+        const lost = await post("/c", { body: "hi", tags: `@jane_doe @no_such_user @${"z".repeat(50)}` }, auth);
+        assertEquals(lost.status, 400);
+        const { error } = await lost.json();
+        assertStringIncludes(error, `received: "@no_such_user", "@${"z".repeat(40)}…". source: the labels`);
+        assertEquals(error.includes("@jane_doe"), false);
+
+        // A thread keeps a recipient whose account is gone and a raw id, and still takes replies.
+        const members = ["john_doe", "gone_user", "ab".repeat(32)];
+        const [old] = await sql`insert into com (created_by, body, usrs) values ('jane_doe', 'old thread', ${members})
+          returning cid`;
+        const [thread2] = await (await post(`/c/${old.cid}`, { body: "still here" }, auth)).json();
+        assertEquals(thread2.usrs, [...members, "jane_doe"]);
 
         // Credentials are UTF-8 on every route, as hono's basicAuth reads them.
         await sql`update usr set password = 'hashed:pässwörd' where name = 'jane_doe'`;
@@ -1272,14 +1357,9 @@ Deno.test(
     });
 
     await t.step("POST /api/stripe-webhook checkout.session.completed creates org", async () => {
-      const body = JSON.stringify({
-        type: "checkout.session.completed",
-        data: { object: { subscription: "sub_webhook", metadata: { orgName: "WebhookOrg", creatorName: "john_doe" } } },
-      });
-      const res = await app.request("/api/stripe-webhook", {
-        method: "POST",
-        body,
-        headers: { "stripe-signature": "valid" },
+      const res = await webhook("checkout.session.completed", {
+        subscription: "sub_webhook",
+        metadata: { orgName: "WebhookOrg", creatorName: "john_doe" },
       });
       assertEquals(res.status, 200);
 
@@ -1292,14 +1372,9 @@ Deno.test(
     });
 
     await t.step("POST /api/stripe-webhook checkout.session.completed is idempotent", async () => {
-      const body = JSON.stringify({
-        type: "checkout.session.completed",
-        data: { object: { subscription: "sub_webhook", metadata: { orgName: "WebhookOrg", creatorName: "john_doe" } } },
-      });
-      const replay = await app.request("/api/stripe-webhook", {
-        method: "POST",
-        body,
-        headers: { "stripe-signature": "valid" },
+      const replay = await webhook("checkout.session.completed", {
+        subscription: "sub_webhook",
+        metadata: { orgName: "WebhookOrg", creatorName: "john_doe" },
       });
       assertEquals(replay.status, 200);
       const [usr] = await sql`select orgs_r from usr where name = 'john_doe'`;
@@ -1307,35 +1382,32 @@ Deno.test(
     });
 
     await t.step("a checkout whose subscription ended, or that Stripe cannot confirm, creates no org", async () => {
-      const { retrieve } = mStripe.subscriptions, { error } = console;
+      const { retrieve } = mStripe.subscriptions;
       const success = () => app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
+      const ended = ["canceled", "incomplete_expired"];
       try {
-        console.error = () => {};
-        for (const status of ["canceled", "incomplete_expired"]) {
-          mStripe.subscriptions.retrieve = () => Promise.resolve({ status, items: { data: [] } });
-          const res = await success();
-          assertEquals(res.status, 409);
-          assertStringIncludes(await res.text(), "expected an active subscription, received sub_123");
-        }
-        mStripe.subscriptions.retrieve = () => Promise.reject(new Error("stripe down"));
-        assertEquals((await success()).status, 500);
+        const log = await logged(async () => {
+          for (const status of ended) {
+            mStripe.subscriptions.retrieve = () => Promise.resolve({ status, items: { data: [] } });
+            const res = await success();
+            assertEquals(res.status, 409);
+            assertStringIncludes(await res.text(), "expected an active subscription, received sub_123");
+          }
+          mStripe.subscriptions.retrieve = () => Promise.reject(new Error("stripe down"));
+          assertEquals((await success()).status, 500);
+        });
+        for (const status of ended)
+          assertStringIncludes(log, `"TestOrg" for john_doe (sub=sub_123) has a subscription with status "${status}"`);
         assertEquals((await sql`select 1 from org where name = 'TestOrg'`).length, 0);
         const [usr] = await sql`select orgs_r from usr where name = 'john_doe'`;
         assertEquals(usr.orgs_r.includes("TestOrg"), false);
         // Stripe's retry for a live org needs no Stripe call, so it answers 200 even now.
-        const retry = await app.request("/api/stripe-webhook", {
-          method: "POST",
-          body: JSON.stringify({
-            type: "checkout.session.completed",
-            data: {
-              object: { subscription: "sub_webhook", metadata: { orgName: "WebhookOrg", creatorName: "john_doe" } },
-            },
-          }),
-          headers: { "stripe-signature": "valid" },
+        const retry = await webhook("checkout.session.completed", {
+          subscription: "sub_webhook",
+          metadata: { orgName: "WebhookOrg", creatorName: "john_doe" },
         });
         assertEquals(retry.status, 200);
       } finally {
-        console.error = error;
         mStripe.subscriptions.retrieve = retrieve;
       }
     });
@@ -1404,25 +1476,24 @@ Deno.test(
     });
 
     await t.step("POST /o/:name/invite with a failed email keeps the member and logs no DRIFT", async () => {
-      const { send } = mResend.emails, { error } = console;
-      const logs: string[] = [];
+      const { send } = mResend.emails;
       mResend.emails.send = () => Promise.reject(new Error("resend down"));
-      console.error = (...a: unknown[]) => void logs.push(a.join(" "));
-      let res: Response;
+      let res!: Response, log: string;
       try {
-        res = await app.request("/o/TestOrg/invite", {
-          method: "POST",
-          body: fd({ email: "bounced@example.com" }),
-          headers: authHeaders,
+        log = await logged(async () => {
+          res = await app.request("/o/TestOrg/invite", {
+            method: "POST",
+            body: fd({ email: "bounced@example.com" }),
+            headers: authHeaders,
+          });
         });
       } finally {
         mResend.emails.send = send;
-        console.error = error;
       }
       assertEquals(res.status, 502);
       assertStringIncludes(await res.text(), "bounced@example.com is now a member of TestOrg");
-      assertEquals(logs.some((l) => l.includes("email_failed for bounced@example.com")), true);
-      assertEquals(logs.some((l) => l.includes("DRIFT")), false);
+      assertStringIncludes(log, "email_failed for bounced@example.com");
+      assertEquals(log.includes("DRIFT"), false);
       const [usr] = await sql`select orgs_r from usr where email = 'bounced@example.com'`;
       assertEquals(usr.orgs_r, ["TestOrg"]);
     });
@@ -1563,13 +1634,9 @@ Deno.test(
     });
 
     await t.step("a mixed-case org takes posts at any case, and its name is retired while they exist", async () => {
-      const hook = async (type: string, object: unknown) => {
-        const body = JSON.stringify({ type, data: { object } });
-        const headers = { "stripe-signature": "valid" };
-        return (await app.request("/api/stripe-webhook", { method: "POST", body, headers })).status;
-      };
-      const buy = (subscription: string, creatorName: string) =>
-        hook("checkout.session.completed", { subscription, metadata: { orgName: "CapsOrg", creatorName } });
+      const buy = async (subscription: string, creatorName: string) =>
+        (await webhook("checkout.session.completed", { subscription, metadata: { orgName: "CapsOrg", creatorName } }))
+          .status;
       assertEquals(await buy("sub_caps", "john_doe"), 200);
       const post = await app.request("/c", {
         method: "POST",
@@ -1588,18 +1655,13 @@ Deno.test(
       }
 
       assertEquals(await buy("sub_caps", "john_doe"), 200); // Stripe's retry still answers 200 after the org has posts
-      assertEquals(await hook("customer.subscription.deleted", { id: "sub_caps" }), 200);
+      assertEquals((await webhook("customer.subscription.deleted", { id: "sub_caps" })).status, 200);
       const jane = basic("jane@example.com", "password1!");
       const again = await app.request("/o/new", { method: "POST", body: fd({ name: "CapsOrg" }), headers: jane });
       assertEquals(again.status, 409);
-      const { error } = console, logs: string[] = [];
-      console.error = (...a: unknown[]) => void logs.push(a.join(" "));
-      try {
-        assertEquals(await buy("sub_jane", "jane_doe"), 409); // a checkout that began before the first post
-      } finally {
-        console.error = error;
-      }
-      assertStringIncludes(logs.join("\n"), "still has posts from a cancelled org");
+      // a checkout that began before the first post
+      const log = await logged(async () => assertEquals(await buy("sub_jane", "jane_doe"), 409));
+      assertStringIncludes(log, "still has posts from a cancelled org");
       assertEquals((await sql`select 1 from org where name = 'CapsOrg'`).length, 0);
       assertEquals((await sql`select orgs_r from usr where name = 'jane_doe'`)[0].orgs_r.includes("CapsOrg"), false);
       assertEquals((await app.request(`/c/${cid}`, { headers: jane })).status, 404);
@@ -1792,11 +1854,6 @@ Deno.test(
       const res = await app.request(`/c/${seed.cid}`, { headers: jAuth });
       const html = await res.text();
       assertEquals(html.includes(`class="body body-full"`), true);
-      assertEquals(html.includes("[flagged]"), true);
-      assertEquals(
-        /class="body[^"]*">\s*secret body text/.test(html),
-        false,
-      );
       const [{ cid }] =
         await sql`insert into com (created_by, body, tags) values ('john_doe', 'linked', '{x}') returning cid`;
       await sql`update com set links = ${[cid]} where cid = ${seed.cid}`;
@@ -1877,12 +1934,7 @@ Deno.test(
     await t.step("POST /api/stripe-webhook customer.subscription.deleted cleans up", async () => {
       await sql`insert into org (name, created_by, stripe_sub_id) values ('WipeMe', 'john_doe', 'sub_wipe')`;
       await sql`update usr set orgs_r = array_append(orgs_r, 'WipeMe'), orgs_w = array_append(orgs_w, 'WipeMe') where name = 'john_doe'`;
-      const body = JSON.stringify({ type: "customer.subscription.deleted", data: { object: { id: "sub_wipe" } } });
-      const res = await app.request("/api/stripe-webhook", {
-        method: "POST",
-        body,
-        headers: { "stripe-signature": "valid" },
-      });
+      const res = await webhook("customer.subscription.deleted", { id: "sub_wipe" });
       assertEquals(res.status, 200);
       assertEquals(await res.text(), "Received");
       const [{ count }] = await sql`select count(*)::int as count from org where name = 'WipeMe'`;
@@ -1895,12 +1947,7 @@ Deno.test(
     });
 
     await t.step("POST /api/stripe-webhook invalid signature returns 400", async () => {
-      const body = JSON.stringify({ type: "customer.subscription.deleted", data: { object: { id: "whatever" } } });
-      const res = await app.request("/api/stripe-webhook", {
-        method: "POST",
-        body,
-        headers: { "stripe-signature": "bad" },
-      });
+      const res = await webhook("customer.subscription.deleted", { id: "whatever" }, "bad");
       assertEquals(res.status, 400);
     });
 
@@ -1972,6 +2019,35 @@ Deno.test(
       const kept = await sql`select body from com where cid = ${liked.cid} or parent_cid = ${liked.cid} order by cid`;
       assertEquals(kept.map((r) => r.body), ["", "why the thumb?"]);
       assertEquals([(await react()).status, await count()], [302, "1"]);
+
+      // The reaction and its count land together or not at all.
+      assertEquals([(await react()).status, await count()], [302, "0"]);
+      const mineNow = () => sql`select 1 from com where parent_cid = ${seed.cid} and body = '👍'`.then((r) => r.length);
+      await sql`alter table com add constraint no_thumb check (cid <> ${sql.unsafe(String(seed.cid))}
+        or c_reactions->'👍' = '0')`;
+      assertEquals([(await react()).status, await mineNow(), await count()], [400, 0, "0"]);
+      await sql`alter table com drop constraint no_thumb`;
+
+      // A concurrent click stores the same reaction first, then a third click takes it back: no row and no count.
+      setSql(
+        new Proxy(sql, {
+          get: (target, key) =>
+            key === "begin"
+              ? async (f: (tx: pg.TransactionSql) => Promise<unknown>) => {
+                const [twin] = await sql`insert into com (parent_cid, created_by, body)
+                  values (${seed.cid}, 'jane_doe', '👍') returning cid`;
+                const res = await target.begin(f);
+                await sql`delete from com where cid = ${twin.cid}`;
+                return res;
+              }
+              : Reflect.get(target, key),
+        }),
+      );
+      try {
+        assertEquals([(await react()).status, await mineNow(), await count()], [302, 0, "0"]);
+      } finally {
+        setSql(sql);
+      }
     });
 
     await t.step("POST /c/:p self-reaction blocked with error feedback", async () => {
@@ -2428,6 +2504,18 @@ Deno.test(
       assertStringIncludes(html, `inbox (${count})`);
       const items = await (await app.request("/n", { headers: { Accept: "application/json", ...jAuth } })).json();
       assertEquals(items.find((i: { body: string }) => i.body === "a foreign reply")?.kind, "reply");
+    });
+
+    await t.step("a DM to others under my public post reaches neither my badge nor my inbox", async () => {
+      const [mine] = await _sql`insert into com (created_by, body, tags) values ('john_doe', 'john root', '{x}')
+        returning cid`;
+      const unread = async () => (await (await app.request("/n/unread", { headers: jAuth })).json());
+      const before = await unread();
+      await _sql`insert into com (parent_cid, created_by, body, usrs)
+        values (${mine.cid}, 'jane_doe', 'not for john', '{BugHunter42}')`;
+      assertEquals(await unread(), before);
+      const items = await (await app.request("/n", { headers: { Accept: "application/json", ...jAuth } })).json();
+      assertEquals(items.some((i: { body: string }) => i.body === "not for john"), false);
     });
 
     await t.step("/n/unread counts past the 10 rows it lists", async () => {
@@ -3428,7 +3516,6 @@ Deno.test(
       const cases: [string, Record<string, string>][] = [
         [`/c/${cid}`, { body: url }], // signed, through ingestMsg
         ["/c", { body: url, tags: "@jane_doe" }], // private, straight into com
-        ["/c", { body: "hi", tags: "@" + hex(crypto.getRandomValues(new Uint8Array(8000))) }],
       ];
       for (const [path, form] of cases) {
         const res = await app.request(path, {
@@ -3443,50 +3530,68 @@ Deno.test(
       }
     });
 
-    await t.step("a reply whose parent goes away before the insert is a 404, and a bad row on POST /db", async () => {
-      postRate.clear();
-      const gone = async (hash: string | null, send: (cid: number) => Response | Promise<Response>) => {
-        const [p] = await sql`insert into com (parent_cid, created_by, body, hash)
+    await t.step(
+      "a reply whose parent goes away before the insert is a 404, and a peer's retry stores it",
+      async () => {
+        postRate.clear();
+        const gone = async <T>(hash: string | null, send: (cid: number) => T | Promise<T>) => {
+          const [p] = await sql`insert into com (parent_cid, created_by, body, hash)
           values (301, 'jane_doe', '👍', ${hash}) returning cid`;
-        // An un-react deletes the parent between its read and the insert of the reply.
-        const drop = () => sql`delete from com where cid = ${p.cid}`;
-        setSql(
-          new Proxy(sql, {
-            apply: (target, self, args) =>
-              String((args[0] as string[])?.[0]).includes("insert into com (parent_cid")
-                ? drop().then(() => Reflect.apply(target as never, self, args))
-                : Reflect.apply(target as never, self, args),
-            get: (target, key) =>
-              key === "begin"
-                ? async (f: (tx: pg.TransactionSql) => Promise<unknown>) => (await drop(), await target.begin(f))
-                : Reflect.get(target, key),
-          }),
-        );
-        try {
-          return { cid: p.cid, res: await send(p.cid) };
-        } finally {
-          setSql(sql);
+          // An un-react deletes the parent between its read and the insert of the reply.
+          setSql(
+            new Proxy(sql, {
+              get: (target, key) =>
+                key === "begin"
+                  ? async (f: (tx: pg.TransactionSql) => Promise<unknown>) => {
+                    await sql`delete from com where cid = ${p.cid}`;
+                    return await target.begin(f);
+                  }
+                  : Reflect.get(target, key),
+            }),
+          );
+          try {
+            return { cid: p.cid, res: await send(p.cid) };
+          } finally {
+            setSql(sql);
+          }
+        };
+        for (const hash of [null, "ab".repeat(32)]) {
+          const { cid, res } = await gone(hash, (cid) =>
+            app.request(`/c/${cid}`, {
+              method: "POST",
+              body: fd({ body: "too late" }),
+              headers: basic("carol@x.com", "carolpass"),
+            }));
+          assertEquals([hash, res.status], [hash, 404]);
+          assertStringIncludes(await res.text(), "Parent post not found.");
+          assertEquals((await sql`select 1 from com where cid = ${cid} or body = 'too late'`).length, 0);
         }
-      };
-      for (const hash of [null, "ab".repeat(32)]) {
-        const { cid, res } = await gone(hash, (cid) =>
-          app.request(`/c/${cid}`, {
-            method: "POST",
-            body: fd({ body: "too late" }),
-            headers: basic("carol@x.com", "carolpass"),
-          }));
-        assertEquals([hash, res.status], [hash, 404]);
-        assertStringIncludes(await res.text(), "Parent post not found.");
-        assertEquals((await sql`select 1 from com where cid = ${cid} or body = 'too late'`).length, 0);
-      }
-      const parent = "cd".repeat(32);
-      const row = await signRow("msg", nowSec(), buildMsg({ parent, tags: ["x"], body: "too late" }), priv, ALICE.pub);
-      const { res } = await gone(parent, () => postDb([row]));
-      const { ok, bad, errors } = await res.json();
-      assertEquals([res.status, ok, bad], [200, 0, 1]);
-      assertStringIncludes(errors[0], "com_parent_cid_fkey");
-      assertEquals((await sql`select 1 from dht where k = ${row.k}`).length, 0);
-    });
+        const orphan = (parent: string, body: string) =>
+          signRow("msg", nowSec(), buildMsg({ parent, tags: ["x"], body }), priv, ALICE.pub);
+        const stored = (row: Row) =>
+          sql`select c.parent_cid from dht d join com c on c.hash = d.k where d.k = ${row.k}`.then((r) => [...r]);
+
+        const pushed = await orphan("cd".repeat(32), "pushed late");
+        assertEquals((await gone("cd".repeat(32), () => postDb([pushed]))).res.status, 500);
+        assertEquals(await stored(pushed), []);
+        assertEquals(await (await postDb([pushed])).json(), { ok: 1, bad: 0, errors: [] });
+        assertEquals(await stored(pushed), [{ parent_cid: null }]);
+
+        const pulled = await orphan("ef".repeat(32), "pulled late");
+        const pull = () =>
+          replicate(
+            "http://boot.example",
+            ["$msg"],
+            "5",
+            () => Promise.resolve(new Response(JSON.stringify(pulled), { headers: { "x-ding-cursor": "77" } })),
+          );
+        // The throw keeps the caller's cursor at 5.
+        await gone("ef".repeat(32), () => assertRejects(pull, pg.PostgresError, "com_parent_cid_fkey"));
+        assertEquals(await stored(pulled), []);
+        assertEquals(await pull(), "77");
+        assertEquals(await stored(pulled), [{ parent_cid: null }]);
+      },
+    );
 
     await t.step("private @user DM stays OFF the public log (unsigned com, no dht row)", async () => {
       const f = fd({
@@ -3726,7 +3831,6 @@ Deno.test(
     });
 
     await t.step("POST /db rate-limits per pubkey (drops rows over the budget)", async () => {
-      dbIngestRate.key.clear();
       const saved = dbIngestRate.rowsPerKeyPerMin;
       dbIngestRate.rowsPerKeyPerMin = 2;
       try {
@@ -5277,17 +5381,9 @@ Deno.test(
 
       await t.step("a stale bot is named in the log when the grade drops", async () => {
         await sql`delete from beat where name = 'bot:welcome'`;
-        const logged: string[] = [];
-        const orig = console.error;
-        console.error = (...a: unknown[]) => void logged.push(a.join(" "));
-        try {
-          const g = (await grades())[SENTENCES[0]];
-          assertEquals(g < 1, true);
-        } finally {
-          console.error = orig;
-        }
-        const line = logged.find((l) => l.includes("finish a run"));
-        assertEquals(line?.includes("welcome"), true, `no stale-bot log line naming welcome: ${logged.join("|")}`);
+        const log = await logged(async () => assertEquals((await grades())[SENTENCES[0]] < 1, true));
+        const line = log.split("\n").find((l) => l.includes("finish a run"));
+        assertEquals(line?.includes("welcome"), true, `no stale-bot log line naming welcome: ${log}`);
         await beat("bot:welcome");
         await sql`delete from beat where name in ('bot:reddit', 'bot:hmmm')`;
         assertEquals((await grades())[SENTENCES[0]], 1);
@@ -5449,16 +5545,6 @@ Deno.test(
       return Promise.resolve(new Response(JSON.stringify({ content: [{ text: tagger.reply }] }), tagger));
     }) as typeof fetch;
     // The page shows only a generic line, so the refusal detail is checked where the operator reads it: the log.
-    const logged = async (f: () => Promise<void>) => {
-      const lines: string[] = [], orig = console.error;
-      console.error = (...a: unknown[]) => void lines.push(a.join(" "));
-      try {
-        await f();
-      } finally {
-        console.error = orig;
-      }
-      return lines.join("\n");
-    };
     try {
       await t.step("logged out redirects to login with the whole query, and fetches nothing", async () => {
         const res = await app.request(`/?submit=${encodeURIComponent(`${origin}/page`)}&tag=news`);

@@ -1,6 +1,15 @@
-import { type Api, decodeEntities, extractPubDate, getJson, isFresh, post, requireLanded } from "../bots.ts";
+import {
+  type Api,
+  decodeEntities,
+  extractPubDate,
+  fetchFeedText,
+  getJson,
+  isFresh,
+  post,
+  requireLanded,
+} from "../bots.ts";
 
-const CATEGORIES = ["cs"];
+const category = "cs";
 
 interface ArxivItem {
   title: string;
@@ -8,14 +17,17 @@ interface ArxivItem {
   categories: string[];
 }
 
-async function fetchArxivFeed(category: string): Promise<ArxivItem[]> {
-  const res = await fetch(`https://rss.arxiv.org/rss/${category}`, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) {
+async function fetchArxivFeed(): Promise<ArxivItem[]> {
+  const url = `https://rss.arxiv.org/rss/${category}`;
+  const xml = await fetchFeedText(url, "ding-bot/1.0 (+https://ding.bar)", "*/*", 15_000);
+  // Zero items is normal: arXiv serves an empty channel on days with no announcement.
+  if (!/<rss[\s>]/.test(xml)) {
     throw new Error(
-      `arxiv ${category}: expected HTTP 200 from rss.arxiv.org, received ${res.status}; retry later`,
+      `arxiv ${category}: expected an <rss> feed from ${url}, received ${
+        JSON.stringify(xml.slice(0, 80))
+      }; likely fix: open the URL and check for a block page`,
     );
   }
-  const xml = await res.text();
   const items: ArxivItem[] = [];
   let stale = 0, undated = 0;
   for (const itemXml of xml.match(/<item>[\s\S]*?<\/item>/g) || []) {
@@ -45,16 +57,16 @@ async function fetchArxivFeed(category: string): Promise<ArxivItem[]> {
 
 const categoryToTag = (c: string) => "#" + c.toLowerCase().replace(/\./g, "-");
 
-async function hasDigestForToday(api: Api, category: string): Promise<boolean> {
+async function hasDigestForToday(api: Api): Promise<boolean> {
   const posts = await getJson<{ body: string; created_at: string }[]>(
     api,
-    `/c?usr=${api.botUsername}&limit=10`,
+    `/c?usr=${api.botUsername}&sort=new&limit=1`,
   );
   const today = new Date().toISOString().slice(0, 10);
   return posts.some((p) => p.body.startsWith(`arXiv ${category}`) && p.created_at?.slice(0, 10) === today);
 }
 
-function buildDigest(category: string, items: ArxivItem[]): { body: string; included: ArxivItem[] } {
+function buildDigest(items: ArxivItem[]): { body: string; included: ArxivItem[] } {
   const header = `arXiv ${category} — ${new Date().toISOString().slice(0, 10)}`;
   let body = header;
   const included: ArxivItem[] = [];
@@ -75,29 +87,23 @@ function buildDigest(category: string, items: ArxivItem[]): { body: string; incl
 const MAX_SUBCAT_TAGS = 8;
 
 export default async (api: Api) => {
-  let attempted = 0, landed = 0;
-  for (const category of CATEGORIES) {
-    if (await hasDigestForToday(api, category)) {
-      console.log(`Digest already posted for ${category} today`);
-      continue;
-    }
-    const items = await fetchArxivFeed(category);
-    console.log(`Fetched ${items.length} items from arXiv/${category}`);
-    if (!items.length) continue;
-    const { body, included } = buildDigest(category, items);
-    const freq = new Map<string, number>();
-    for (const i of included) for (const c of i.categories) freq.set(c, (freq.get(c) ?? 0) + 1);
-    const catTags = [...freq.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_SUBCAT_TAGS)
-      .map(([c]) => categoryToTag(c))
-      .join(" ");
-    const tags = `${catTags} #arxiv #bot`.replace(/\s+/g, " ").trim();
-    attempted++;
-    if (await post(api, body, tags)) {
-      landed++;
-      console.log(`Posted digest for ${category}`);
-    } else { console.error(`Failed to post digest for ${category}`); }
+  if (await hasDigestForToday(api)) {
+    console.log(`Digest already posted for ${category} today`);
+    return;
   }
-  requireLanded(api, "digests", attempted, landed);
+  const items = await fetchArxivFeed();
+  console.log(`Fetched ${items.length} items from arXiv/${category}`);
+  if (!items.length) return;
+  const { body, included } = buildDigest(items);
+  const freq = new Map<string, number>();
+  for (const i of included) for (const c of i.categories) freq.set(c, (freq.get(c) ?? 0) + 1);
+  const catTags = [...freq.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_SUBCAT_TAGS)
+    .map(([c]) => categoryToTag(c))
+    .join(" ");
+  const tags = `${catTags} #arxiv #bot`.replace(/\s+/g, " ").trim();
+  const landed = await post(api, body, tags);
+  if (landed) console.log(`Posted digest for ${category}`);
+  requireLanded(api, "digests", 1, Number(landed));
 };

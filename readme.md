@@ -327,8 +327,10 @@ http  ding.bar/key                           # download your custodial key (POST
   `DATABASE_URL`. Basic Auth costs a bcrypt comparison in Postgres, so `botApi` does one per bot per run and resolves
   the real `usr.name`.
 - `createPost` validates its input for every caller: a blank body, a NUL byte, or a non-int parent id is a 4xx. A reply
-  in a DM thread adds the parent's author to `usrs`. A legacy flag is one
+  in a DM thread adds the parent's author to `usrs`. A root's `@user` labels resolve to the stored `usr.name`, because
+  `visibleTo` and `notifWhere` compare by exact case, and a name nobody holds is a 400. A legacy flag is one
   `update ... where not (author = any(flaggers))`.
+- A write that locks two `com` rows locks the lower `cid` first (a parent before its reply), as `refreshScores` does.
 - The ACL lives in `visibleTo` (inside `feedPosts`) and in the parent, org-write, self-react, and rate-limit checks
   (inside `createPost`). `postRate` applies to bots.
 - `pathToQuery` turns a bot path (`/c?usr=x&sort=new&limit=100&p=2`, `/c/123`) into a `FeedQuery`. It throws on an
@@ -411,9 +413,9 @@ http.host eq "ding.bar" and http.request.method eq "GET"
 
 - The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c`
   selects `child_comments` and needs `visibleTo` at the child and grandchild levels. `notifWhere` matches an `@user`
-  label naming me, a reply to my post, or a body `@mention` of me on a post with no `@user` label. The badge is skipped
-  on `/n/unread` so the 60s poller counts once. `visibleTo` emits `orgs = '{}'` for the no-readable-orgs case, because
-  gin's `<@` scans the whole index. `?sort=top` orders on `c_reactions`, because an alias in ORDER BY runs the
+  label naming me, or a reply to my post or a body `@mention` of me when the post is not a DM to others. The badge is
+  skipped on `/n/unread` so the 60s poller counts once. `visibleTo` emits `orgs = '{}'` for the no-readable-orgs case,
+  because gin's `<@` scans the whole index. `?sort=top` orders on `c_reactions`, because an alias in ORDER BY runs the
   correlated subquery for every candidate row.
 
 ## status
