@@ -293,8 +293,12 @@ if (fr) {
     e.preventDefault();
     const v = fr.querySelector('input[name="search"]').value, p = new URLSearchParams();
     v.split(/\s+/).filter(Boolean).forEach((t) => {
+      // The server's decodeLabels writes these filters into the box as key:value.
+      const [, key, val] = /^(mention|replies_to|reactions|comments):(.+)$/.exec(t) ?? [];
       const k = { "#": "tag", "*": "org", "@": "usr", "~": "www" }[t[0]];
-      if (k) {
+      if (key === "mention") p.append(key, val);
+      else if (key) p.set(key, val);
+      else if (k) {
         // A sigil alone names nothing, as in parseLabels (dht.ts).
         if (/[^#*@~]/.test(t.slice(1))) p.append(k, t.slice(1).toLowerCase());
       } else { p.set("q", (p.get("q") ? p.get("q") + " " : "") + t); }

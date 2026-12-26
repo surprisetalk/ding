@@ -257,8 +257,8 @@ http  ding.bar/key                           # download your custodial key (POST
   `unwrapSecret`. Golden vectors in `server.test.ts` (fixed ALICE key) keep server, CLI, and node in step.
 - `POST /c` signs public root posts and public replies to signed parents into `dht` in one transaction (dht insert and
   `com` projection commit or roll back together; `ingestMsg`). Reactions and replies to legacy posts stay on the
-  unsigned `com` path. Validation drops use `DhtReject` (per row, returns `{ok,bad,errors}`). Infrastructure errors
-  propagate as 5xx so peers retry.
+  unsigned `com` path. Validation drops and rows that break a `db.sql` constraint use `DhtReject` (per row, returns
+  `{ok,bad,errors}`). Infrastructure errors propagate as 5xx so peers retry.
 - `db.ding.bar` node endpoint (routed by `host()`): `POST` ingests NDJSON (per-row `verifyRow`, content-hash and ts-skew
   checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seen_at`.
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.

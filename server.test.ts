@@ -1040,7 +1040,7 @@ Deno.test(
     await t.step("GET /c with an unknown sort marks hot as the current order, as the feed sorts", async () => {
       const html = await (await app.request("/c?sort=HOT")).text();
       assertEquals(html.includes(">hot</a>"), false);
-      assertStringIncludes(html, ">new</a>");
+      assertStringIncludes(html, `<a href="/c?sort=new">new</a>`);
     });
 
     await t.step("GET /c with tag filter", async () => {
@@ -1060,8 +1060,11 @@ Deno.test(
     });
 
     await t.step("GET /c/:cid for non-existent post (404)", async () => {
-      const res = await app.request("/c/999999");
-      assertEquals(res.status, 404);
+      const cookie = await loginCookie("john@example.com");
+      for (const p of ["/c/999999", "/c/abc", "/c/1.5", "/c/9999999999", "/c/abc/delete"])
+        assertEquals([p, (await app.request(p, { headers: { cookie } })).status], [p, 404]);
+      const post = await app.request("/c/abc/delete", { method: "POST", body: new FormData(), headers: { cookie } });
+      assertEquals(post.status, 404);
     });
 
     await t.step("GET /c/:cid logged out shows signup form", async () => {
@@ -1080,6 +1083,12 @@ Deno.test(
       assertEquals(html.includes(`<h2>#humor</h2>`), true);
       assertEquals(html.includes("post to #humor"), true);
       assertEquals(html.includes(`href="/?tag=humor"`), true);
+
+      // A reaction copies its parent's tags, and the count must not take it for a post.
+      const [{ cid }] = await sql`
+        insert into com (created_by, body, tags) values ('jane_doe', 'one of a kind', '{countme}') returning cid`;
+      await sql`insert into com (parent_cid, created_by, body, tags) values (${cid}, 'john_doe', '▲', '{countme}')`;
+      assertStringIncludes(await (await app.request("/c?tag=countme")).text(), `<p class="note">1 post</p>`);
     });
 
     await t.step("GET /c?tag=humor&tag=bugs does not render single-tag header", async () => {
@@ -1095,6 +1104,17 @@ Deno.test(
       assertEquals(html.includes(`<h2>@BugHunter42</h2>`), true);
       assertEquals(html.includes(`href="/u/BugHunter42"`), true);
       assertEquals(html.includes("post to @BugHunter42"), true);
+
+      // The count follows the ACL: 357 is a DM and 355 is *secret, so only a recipient or a member counts them.
+      const count = (h: string) => +h.match(/(\d+) posts? · /)![1];
+      const listed = async (headers: Record<string, string>) =>
+        (await (await app.request("/c?usr=BugHunter42&limit=100", { headers })).json()).length;
+      const asJson = { Accept: "application/json" };
+      assertEquals(count(html), await listed(asJson));
+      const john = await loginCookie("john@example.com");
+      const johnHtml = await (await app.request("/c?usr=BugHunter42", { headers: { cookie: john } })).text();
+      assertEquals(count(johnHtml), await listed({ ...asJson, cookie: john }));
+      assertEquals(count(johnHtml), count(html) + 1);
     });
 
     await t.step("GET /c?org=secret renders single-org header for member", async () => {
@@ -1138,6 +1158,14 @@ Deno.test(
       assertEquals(Array.isArray(data), true);
       assertEquals(data[0].cid, 301);
       assertEquals(data[0].created_by, "BugHunter42");
+    });
+
+    await t.step("GET /u/:name names the inviter of an invited user and none for a self-signup", async () => {
+      assertStringIncludes(
+        await (await app.request("/u/jane_doe")).text(),
+        `<a href="/u/john_doe">invited by @john_doe</a>`,
+      );
+      assertEquals((await (await app.request("/u/john_doe")).text()).includes("invited by"), false);
     });
 
     await t.step("GET /u/:name JSON as non-owner hides orgs_r/orgs_w", async () => {
@@ -1421,6 +1449,30 @@ Deno.test(
       const calls = mStripe.__updateCalls;
       assertEquals(calls.length, 1);
       assertEquals(calls[0].args.items[0].quantity, 2);
+    });
+
+    await t.step("POST /o/:name/invite with a failed email keeps the member and logs no DRIFT", async () => {
+      const { send } = mResend.emails, { error } = console;
+      const logs: string[] = [];
+      mResend.emails.send = () => Promise.reject(new Error("resend down"));
+      console.error = (...a: unknown[]) => void logs.push(a.join(" "));
+      let res: Response;
+      try {
+        res = await app.request("/o/TestOrg/invite", {
+          method: "POST",
+          body: fd({ email: "bounced@example.com" }),
+          headers: authHeaders,
+        });
+      } finally {
+        mResend.emails.send = send;
+        console.error = error;
+      }
+      assertEquals(res.status, 502);
+      assertStringIncludes(await res.text(), "bounced@example.com is now a member of TestOrg");
+      assertEquals(logs.some((l) => l.includes("email_failed for bounced@example.com")), true);
+      assertEquals(logs.some((l) => l.includes("DRIFT")), false);
+      const [usr] = await sql`select orgs_r from usr where email = 'bounced@example.com'`;
+      assertEquals(usr.orgs_r, ["TestOrg"]);
     });
 
     await t.step("POST /o/:name/invite duplicate email is no-op, no Stripe call, no duped array entry", async () => {
@@ -1745,25 +1797,42 @@ Deno.test(
       );
     });
 
+    await t.step(
+      "a feed card hides the text, link, and image of a flagged post from everyone but its author",
+      async () => {
+        await sql`insert into com (created_by, body, tags, thumb, c_flags) values
+        ('jane_doe', 'flagged card https://bad.example/x', '{flagcard}', 'https://i.ding.bar/flagged1.png', 3)`;
+        const html =
+          await (await app.request("/c?tag=flagcard", { headers: { cookie: await loginCookie("john@example.com") } }))
+            .text();
+        assertStringIncludes(html, "[flagged]");
+        for (const s of ["flagged card", "bad.example", "flagged1.png"]) assertEquals(html.includes(s), false, s);
+        const own =
+          await (await app.request("/c?tag=flagcard", { headers: { cookie: await loginCookie("jane@example.com") } }))
+            .text();
+        for (const s of ["flagged card", "bad.example", "flagged1.png"]) assertStringIncludes(own, s);
+      },
+    );
+
     await t.step("POST /c/:p reply 403 on private parent from non-member", async () => {
       const res = await app.request("/c/355", { method: "POST", body: fd({ body: "sneaky" }), headers: janeAuth });
       assertEquals(res.status, 403);
     });
 
     await t.step("POST /c/:cid/delete owner soft-deletes", async () => {
-      const [seed] =
-        await sql`insert into com (created_by, body, tags) values ('john_doe', 'to delete', '{humor}') returning cid`;
+      const [seed] = await sql`insert into com (created_by, body, tags, thumb, links, mentions, domains) values
+          ('john_doe', 'to delete', '{humor}', 'https://x.example/a.png', '{301}', '{jane_doe}', '{x.example}') returning cid`;
       const res = await app.request(`/c/${seed.cid}/delete`, { method: "POST", body: new FormData(), headers: jAuth });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/");
-      const [row] = await sql`select body from com where cid = ${seed.cid}`;
-      assertEquals(row.body, "");
+      const [row] = await sql`select body, thumb, links, mentions, domains from com where cid = ${seed.cid}`;
+      assertEquals({ ...row }, { body: "", thumb: null, links: [], mentions: [], domains: [] });
     });
 
-    await t.step("POST /c/:cid/delete non-owner no-op", async () => {
+    await t.step("POST /c/:cid/delete by a non-owner is a 404 and changes nothing", async () => {
       const [before] = await sql`select body from com where cid = 301`;
       const res = await app.request("/c/301/delete", { method: "POST", body: new FormData(), headers: jAuth });
-      assertEquals(res.status, 302);
+      assertEquals(res.status, 404);
       const [after] = await sql`select body from com where cid = 301`;
       assertEquals(after.body, before.body);
     });
@@ -2448,6 +2517,36 @@ Deno.test(
       assertEquals(d.latest[0].title.includes("@jane_doe"), true);
     });
 
+    await t.step("a reply from a key with no local account notifies, in the badge and both inbox reads", async () => {
+      const r = await app.request("/c", {
+        method: "POST",
+        body: fd({ body: "john asks the mesh", tags: "#mesh" }),
+        headers: jAuth,
+      });
+      const [parent] = await _sql`select hash from com where cid = ${cidFromLocation(r.headers.get("location")!)}`;
+      const unread = async () => (await (await app.request("/n/unread", { headers: jAuth })).json());
+      const before = (await unread()).count;
+      const { priv, pub } = await mkKey();
+      const row = await signRow("msg", nowSec(), buildMsg({ parent: parent.hash, body: "a foreign reply" }), priv, pub);
+      assertEquals(await (await postDb([row])).json(), { ok: 1, bad: 0, errors: [] });
+
+      const { count, latest } = await unread();
+      assertEquals(count, before + 1);
+      assertEquals(latest[0].title, "@anon: a foreign reply");
+      const html = await (await app.request("/", { headers: { cookie: await loginCookie("john@example.com") } }))
+        .text();
+      assertStringIncludes(html, `data-unread="${count}"`);
+      const items = await (await app.request("/n", { headers: { Accept: "application/json", ...jAuth } })).json();
+      assertEquals(items.find((i: { body: string }) => i.body === "a foreign reply")?.kind, "reply");
+    });
+
+    await t.step("/n/unread counts past the 10 rows it lists", async () => {
+      await _sql`insert into com (created_by, body, tags, usrs)
+        select 'jane_doe', 'ping ' || i, '{hi}', '{john_doe}' from generate_series(1, 12) i`;
+      const d = await (await app.request("/n/unread", { headers: jAuth })).json();
+      assertEquals([d.count, d.latest.length], [12, 10]);
+    });
+
     // /c is the only feed that exposes child bodies (HTML and JSON). GET / renders roots only,
     // so it must not pay for a child_comments subquery it throws away.
     await t.step("a private reply under a public root never reaches a stranger", async () => {
@@ -2985,6 +3084,10 @@ Deno.test("decodeLabels", async (t) => {
     const params = new URLSearchParams("tag=pub&org=org&usr=user&www=example.com&q=query");
     const result = decodeLabels(params);
     assertEquals(result, "#pub *org @user ~example.com query");
+    assertEquals(
+      decodeLabels(new URLSearchParams("mention=bob&replies_to=amy&reactions=1&comments=1")),
+      "mention:bob replies_to:amy reactions:1 comments:1",
+    );
   });
 
   await t.step("handles empty params", () => {
@@ -3613,6 +3716,43 @@ Deno.test(
       assertEquals(drained.includes("@"), false); // no address anywhere in the served marks
     });
 
+    await t.step("a signed row that db.sql or its shape refuses drops alone, and the batch goes on", async () => {
+      const { priv, pub } = await mkKey();
+      const msg = (p: Record<string, unknown>) => signRow("msg", nowSec(), p, priv, pub);
+      const bad: [Record<string, unknown>, string, "org"?][] = [
+        [buildMsg({ body: "no tags" }), "com_tags_pub_check"],
+        [buildMsg({ tags: ["bad"], body: "x".repeat(4097) }), "com_body_check"],
+        [buildMsg({ tags: ["bad"], body: "nul \0 byte" }), 'lone surrogate in "body"'],
+        [buildMsg({ tags: ["bad"], body: "half a pair \ud800" }), 'lone surrogate in "body"'],
+        [buildMsg({ parent: "\0", body: "nul parent" }), 'lone surrogate in "parent"'],
+        [{ members: "not a list" }, "expected members to be an array of strings", "org"],
+        [{ tags: "bad", body: "tags is a string" }, "expected tags to be an array of strings"],
+        [{ tags: ["bad"], body: 7 }, "expected body to be a string"],
+      ];
+      for (const [i, [payload, why, kind]] of bad.entries()) {
+        const good = await msg(buildMsg({ tags: ["good"], body: `good after bad ${i}` }));
+        const row = await signRow(kind ?? "msg", nowSec(), payload, priv, pub);
+        const res = await postDb([row, good]);
+        assertEquals([why, res.status], [why, 200]);
+        const { ok, bad, errors } = await res.json();
+        assertEquals([why, ok, bad], [why, 1, 1]);
+        assertStringIncludes(errors[0], why);
+        assertEquals((await sql`select k from dht where k = ${row.k}`).length, 0); // the whole row rolled back
+      }
+    });
+
+    await t.step("an infrastructure error while a row is stored still answers 500", async () => {
+      const { priv, pub } = await mkKey();
+      const row = await signRow("msg", nowSec(), buildMsg({ tags: ["infra"], body: "stored later" }), priv, pub);
+      await sql`alter table dht rename to dht_away`;
+      try {
+        assertEquals((await postDb([row])).status, 500);
+      } finally {
+        await sql`alter table dht_away rename to dht`;
+      }
+      assertEquals((await (await postDb([row])).json()).ok, 1);
+    });
+
     await t.step("POST /db rate-limits per pubkey (drops rows over the budget)", async () => {
       dbIngestRate.key.clear();
       const saved = dbIngestRate.rowsPerKeyPerMin;
@@ -4164,6 +4304,9 @@ Deno.test(
     await sql`
       insert into com (parent_cid, created_by, body, usrs) values (${cid}, 'john_doe', 'psst a dm aside', '{jane_doe}')`;
     await sql`
+      insert into com (parent_cid, body, hash, author_id)
+      values (${cid}, 'a foreign aside', ${"a".repeat(64)}, ${"b".repeat(64)})`;
+    await sql`
       insert into com (created_by, body, tags, orgs, domains)
       values ('john_doe', 'secret scoop about https://example.com/article', '{reading}', '{secret}', '{example.com}')`;
 
@@ -4175,6 +4318,7 @@ Deno.test(
       const html = await res.text();
       assertEquals(html.includes("great read"), true);
       assertEquals(html.includes("i agree completely"), true);
+      assertStringIncludes(html, `<p class="note-sm">@bbbbbbbb</p>`); // a foreign author's id, as Meta shows it
       assertEquals(html.includes(`https://ding.bar/c/${cid}`), true);
       assertEquals(html.includes("secret scoop"), false); // org-scoped post never leaks
       assertEquals(html.includes("org-only aside"), false); // org child under a public root never leaks

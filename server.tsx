@@ -80,8 +80,8 @@ type ChildCom = {
   cid: number;
   parent_cid: number | null;
   body: string;
-  created_by: string | null; // null for foreign (dht) authors — render by short hash
-  hash?: string | null;
+  created_by: string | null; // null for foreign (dht) authors — render by short author_id
+  author_id?: string | null;
   created_at: string;
   tags?: string[];
   orgs?: string[];
@@ -98,7 +98,6 @@ type Com = {
   parent_cid: number | null;
   created_by: string;
   author_id?: string | null;
-  hash?: string | null;
   checked?: boolean;
   tags: string[];
   orgs: string[];
@@ -286,7 +285,7 @@ export const decodeLabels = (p: URLSearchParams) => {
     const v = p.get(k);
     if (v) {
       res.push(
-        k === "q" ? v : k === "reactions" || k === "comments" ? v === "1" ? k : "" : `${k}:${v}`,
+        k === "q" ? v : (k === "reactions" || k === "comments") && v !== "1" ? "" : `${k}:${v}`,
       );
     }
   });
@@ -456,6 +455,30 @@ const ingestMsg = async (
   }
   opts.gate?.(row.pubkey); // post-verify policy hook (rate-limit); throws DhtReject to drop the row
   const { k, kind, pubkey, ts, sig, ...payload } = row;
+  // Decode every field the queries below read. A shape or a string Postgres refuses is this row's fault, so it drops the row.
+  JSON.stringify(payload, (key, v) => {
+    if ([key, v].some((s) => typeof s === "string" && (s.includes("\0") || !s.isWellFormed()))) {
+      throw new DhtReject(
+        `row ${k.slice(0, 8)}…: expected text that Postgres can store, received a NUL or a lone surrogate in "${key}".`,
+      );
+    }
+    return v;
+  });
+  for (const f of ["body", "parent", "target", "subject"]) {
+    if (typeof (payload[f] ?? "") !== "string") {
+      throw new DhtReject(
+        `row ${k.slice(0, 8)}…: expected ${f} to be a string, received ${JSON.stringify(payload[f]).slice(0, 80)}.`,
+      );
+    }
+  }
+  for (const f of ["tags", "orgs", "usrs", "members"]) {
+    const v = payload[f] ?? [];
+    if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) {
+      throw new DhtReject(
+        `row ${k.slice(0, 8)}…: expected ${f} to be an array of strings, received ${JSON.stringify(v).slice(0, 80)}.`,
+      );
+    }
+  }
   const tags = (payload.tags as string[]) ?? [];
   const orgs = (payload.orgs as string[]) ?? [];
   const usrs = (payload.usrs as string[]) ?? [];
@@ -546,6 +569,12 @@ const ingestMsg = async (
     if (fn >= FLAG_THRESHOLD) await tx`update dht set flagged = true where k = ${k}`;
     if (parentCid != null) await bumpCounts(tx, parentCid, body);
     return { cid: cm.cid, isNew: true, scoreTarget: parentCid ?? cm.cid };
+  }).catch((e) => {
+    // The row itself breaks a db.sql constraint (23514 check, 23505 unique) or holds text Postgres cannot store (22021,
+    // 22P05). A retry fails the same way, so drop the row. Any other error is infrastructure and must reach the caller.
+    if (e instanceof pg.PostgresError && ["23514", "23505", "22021", "22P05"].includes(e.code))
+      throw new DhtReject(`row ${k.slice(0, 8)}…: expected a row that db.sql accepts, received: ${e.message}.`);
+    throw e;
   });
   if (res.isNew && res.scoreTarget != null) await refreshScores(res.scoreTarget);
   return { cid: res.cid, isNew: res.isNew };
@@ -648,11 +677,15 @@ const startDhtListener = async () => {
   if (!listenerStarting) {
     listenerStarting = sql.listen("dht", async (k: string) => {
       if (wsSubs.size === 0) return;
-      const [r] = await sql`
-        select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
-        where k = ${k} and orgs = '{}' and usrs = '{}'` as unknown as DhtFull[];
-      if (!r) return; // private/missing → never fans out over WS
-      for (const sub of wsSubs) if (matchesQ(r, sub.qs)) sub.onRow(r);
+      try {
+        const [r] = await sql`
+          select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
+          where k = ${k} and orgs = '{}' and usrs = '{}'` as unknown as DhtFull[];
+        if (!r) return; // private/missing → never fans out over WS
+        for (const sub of wsSubs) if (matchesQ(r, sub.qs)) sub.onRow(r);
+      } catch (e) {
+        console.error(`ws live-tail: row ${k} not delivered:`, e); // postgres.js does not catch this callback
+      }
       // A rejected promise must not be cached — otherwise one DB blip kills live-tail for
       // the whole isolate, since listenerHandle never becomes truthy to clear it.
     }).catch((e) => {
@@ -929,7 +962,7 @@ const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow
         </div>
       )}
       <div class="user-links">
-        {u.name !== u.invited_by || <a href={`/u/${u.invited_by}`}>invited by {Check(u.invited_by)}@{u.invited_by}</a>}
+        {u.name !== u.invited_by && <a href={`/u/${u.invited_by}`}>invited by {Check(u.invited_by)}@{u.invited_by}</a>}
         <a href={`/c?usr=${u.name}`}>posts</a>
         <a href={`/c?usr=${u.name}&comments=1`}>comments</a>
         {isOwner && (
@@ -956,37 +989,6 @@ const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow
 };
 
 const isReaction = (body: string): boolean => !!body && [...body].length === 1; // Single grapheme (handles emoji)
-
-const SortToggle = ({
-  sort,
-  baseHref,
-  title,
-}: {
-  sort: string;
-  baseHref: string;
-  title: string;
-}) => {
-  const base = new URL(baseHref, "http://x");
-  const href = (s: string) => {
-    const p = new URLSearchParams(base.search);
-    s === "hot" ? p.delete("sort") : p.set("sort", s);
-    p.delete("p");
-    return `${base.pathname}?${p}`;
-  };
-  return (
-    <nav class="sort-toggle" aria-label="sort">
-      <span>{title}</span>
-      <span class="sort-toggle__options">
-        {["hot", "new", "top"].map((s, i) => (
-          <Fragment key={s}>
-            {i > 0 && " • "}
-            {sort === s ? s : <a href={href(s)}>{s}</a>}
-          </Fragment>
-        ))}
-      </span>
-    </nav>
-  );
-};
 
 // The #tag / *org / @user / ~domain header above a filtered feed: same skeleton, different
 // subject. `vote` is its own slot rather than part of `head`/`note` because LabelVote is a
@@ -1320,14 +1322,15 @@ const EmbedComment = (p: Com) => (
       {p.c_flags >= FLAG_THRESHOLD ? "[flagged]" : formatBody(p.body)}
     </div>
     <p class="note-sm">
-      @{p.created_by ?? p.hash?.slice(0, 8)} · ▲{p.reaction_counts?.["▲"] ?? 0} · {p.comments} comments ·{" "}
+      @{p.created_by ?? p.author_id?.slice(0, 8) ?? "anon"} · ▲{p.reaction_counts?.["▲"] ?? 0} · {p.comments} comments ·
+      {" "}
       <a href={`https://ding.bar/c/${p.cid}`}>discuss on ding</a>
     </p>
     <div class="children">
       {(p.child_comments || []).map((ch) => (
         <div key={ch.cid} class="comment">
           <div class="body">{ch.c_flags >= FLAG_THRESHOLD ? "[flagged]" : formatBody(ch.body)}</div>
-          <p class="note-sm">@{ch.created_by ?? ch.hash?.slice(0, 8)}</p>
+          <p class="note-sm">@{ch.created_by ?? ch.author_id?.slice(0, 8) ?? "anon"}</p>
         </div>
       ))}
     </div>
@@ -1338,7 +1341,8 @@ const defaultThumb =
   "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 1 1%27%3E%3Crect fill=%27%23333%27 width=%271%27 height=%271%27/%3E%3C/svg%3E";
 
 const Post = (c: Com, user?: string, p?: URLSearchParams) => {
-  const linkUrl = (c.body && extractFirstUrl(c.body)) || null;
+  const flagged = c.c_flags >= FLAG_THRESHOLD && user !== c.created_by;
+  const linkUrl = (!flagged && c.body && extractFirstUrl(c.body)) || null;
   const labelHref = (l: string) => buildAdditiveLink(p, PFX[l[0]] ?? "tag", l.slice(1));
   return (
     <>
@@ -1348,7 +1352,7 @@ const Post = (c: Com, user?: string, p?: URLSearchParams) => {
         {...(linkUrl ? { target: "_blank", rel: "noopener" } : {})}
       >
         <img
-          src={c.thumb
+          src={c.thumb && !flagged
             ? c.thumb.startsWith("https://i.ding.bar/") ? c.thumb : `/img?url=${encodeURIComponent(c.thumb)}`
             : defaultThumb}
           loading="lazy"
@@ -1357,7 +1361,7 @@ const Post = (c: Com, user?: string, p?: URLSearchParams) => {
       </a>
       <div class="post-content">
         <a href={`/c/${c.cid}`}>
-          {c.body ? c.body.trim().split("\n")[0] : "[deleted by author]"}
+          {flagged ? "[flagged]" : c.body ? c.body.trim().split("\n")[0] : "[deleted by author]"}
         </a>
         {Meta(c, user, labelHref, true)}
       </div>
@@ -1410,14 +1414,8 @@ const form = async <K extends string = never>(
   return f as Record<K, string> & Partial<Record<string, string>>;
 };
 const host = (c: Context) => {
-  const src = c.req.header("host") ?? (() => {
-    try {
-      return new URL(c.req.url).host;
-    } catch {
-      return "";
-    }
-  })();
-  const h = src?.match(/^(?:https?:\/\/)?(?:www\.)?([^\/]+)\.([^\/]+)\./)?.[1];
+  const src = c.req.header("host") ?? new URL(c.req.url).host;
+  const h = src.match(/^(?:www\.)?([^\/]+)\.([^\/]+)\./)?.[1];
   if (h) return h;
   const a = c.req.header("accept") || "",
     t = c.req.header("content-type") || "";
@@ -1659,38 +1657,48 @@ app.use("*", async (c, next) => {
     let hb: ReturnType<typeof setInterval> | undefined;
     let closed = false;
     return upgradeWebSocket(() => ({
-      async onOpen(_e: Event, ws: { send: (s: string) => void }) {
-        const push = (r: DhtFull) => {
-          if (closed) return; // a drain page can resolve after the client left
-          ws.send(wireRow(r));
-          after = BigInt(r.seq);
-        };
-        for (;;) { // drain public history oldest→newest
+      async onOpen(_e: Event, ws: { send: (s: string) => void; close: (code?: number, reason?: string) => void }) {
+        // hono does not catch a rejected onOpen or onClose, and an unhandled rejection ends the process.
+        try {
+          const push = (r: DhtFull) => {
+            if (closed) return; // a drain page can resolve after the client left
+            ws.send(wireRow(r));
+            after = BigInt(r.seq);
+          };
+          for (;;) { // drain public history oldest→newest
+            if (closed) return;
+            const rows = await drainPage(after, qs);
+            if (!rows.length) break;
+            rows.forEach(push);
+          }
           if (closed) return;
-          const rows = await drainPage(after, qs);
-          if (!rows.length) break;
-          rows.forEach(push);
+          ws.send(JSON.stringify({ hb: String(after) }));
+          // register with the shared per-isolate listener (no per-subscriber DB connection)
+          mySub = { qs, onRow: push };
+          wsSubs.add(mySub);
+          await startDhtListener();
+          // A close during the await above already ran onClose, which may have stopped the listener before it started.
+          if (closed) return void await stopDhtListenerIfIdle();
+          // catch-up: any rows ingested between the history drain and registration (client
+          // dedups by k, so a row caught by both the sweep and the live listener is harmless).
+          (await drainPage(after, qs)).forEach(push);
+          // onClose clears only an interval that already exists, so a close during the drain must not start one.
+          if (closed) return;
+          hb = setInterval(() => ws.send(JSON.stringify({ hb: String(after) })), 60_000);
+        } catch (e) {
+          console.error("ws live-tail failed:", e);
+          ws.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
         }
-        if (closed) return;
-        ws.send(JSON.stringify({ hb: String(after) }));
-        // register with the shared per-isolate listener (no per-subscriber DB connection)
-        mySub = { qs, onRow: push };
-        wsSubs.add(mySub);
-        await startDhtListener();
-        // A close during the await above already ran onClose, which may have stopped the listener before it started.
-        if (closed) return void await stopDhtListenerIfIdle();
-        // catch-up: any rows ingested between the history drain and registration (client
-        // dedups by k, so a row caught by both the sweep and the live listener is harmless).
-        (await drainPage(after, qs)).forEach(push);
-        // onClose clears only an interval that already exists, so a close during the drain must not start one.
-        if (closed) return;
-        hb = setInterval(() => ws.send(JSON.stringify({ hb: String(after) })), 60_000);
       },
       async onClose() {
         closed = true;
         if (hb !== undefined) clearInterval(hb);
         if (mySub) wsSubs.delete(mySub);
-        await stopDhtListenerIfIdle(); // last subscriber out → release the shared connection
+        try {
+          await stopDhtListenerIfIdle(); // last subscriber out → release the shared connection
+        } catch (e) {
+          console.error("ws unlisten failed:", e);
+        }
       },
     }))(c, async () => {});
   }
@@ -1957,7 +1965,7 @@ type Frag = ReturnType<typeof visibleTo>;
 // Columns are unqualified, so the /n cross-join's subquery must expose ONLY last_seen_at —
 // adding created_by/orgs/usrs/parent_cid to it would make this ambiguous at runtime.
 const notifWhere = (me: string, orgs: Frag) =>
-  sql`created_by != ${me} and orgs <@ ${orgs}
+  sql`created_by is distinct from ${me} and orgs <@ ${orgs}
       and (${me}::text = any(usrs) or parent_cid in (select cid from com where created_by = ${me})
         or (mentions @> array[lower(${me}::text)] and usrs = '{}'))`;
 
@@ -2483,7 +2491,6 @@ app.post("/login", async (c) => {
   return c.redirect(next && /^\/(?![\/\\])/.test(next) ? next : "/u");
 });
 
-app.get("/logout", (c) => (deleteCookie(c, "name"), c.redirect("/")));
 app.post("/logout", (c) => (deleteCookie(c, "name"), ok(c)));
 
 app.get("/verify", async (c) => {
@@ -2797,7 +2804,7 @@ app.get("/u", async (c) => {
   // row (same table), and the three pref reads collapse into one pass over the same rows.
   const [[usr], tags, prefRows] = await Promise.all([
     sql`
-      select u.name, u.bio, u.pref_weight, u.invited_by, u.password, u.orgs_r, u.orgs_w, u.pubkey,
+      select u.name, u.bio, u.pref_weight, u.invited_by, u.orgs_r, u.orgs_w, u.pubkey,
              (u.seckey_enc is not null) as custodial,
              coalesce((
                select json_agg(json_build_object('name', i.name, 'verified', i.email_verified_at is not null)
@@ -2836,7 +2843,6 @@ app.get("/u", async (c) => {
     followers: prefRows[0].followers,
     following: prefRows[0].following,
   };
-  if (!usr.password) return c.redirect("/password");
   const accountErr = uErrMsg[c.req.query("error") ?? ""];
   return c.render(
     <>
@@ -3049,16 +3055,16 @@ app.get("/n/unread", authed, async (c) => {
   const name = c.get("name");
   const [usr] = await sql`select orgs_r, last_seen_at from usr where name = ${name}`;
   const rT = usr?.orgs_r || [];
-  const rows = await sql<Pick<Com, "cid" | "body" | "created_by" | "parent_cid">[]>`
-    select cid, body, created_by, parent_cid
+  const rows = await sql<(Pick<Com, "cid" | "body" | "created_by" | "parent_cid"> & { total: number })[]>`
+    select cid, body, created_by, parent_cid, count(*) over()::int as total
     from com c
     where ${notifWhere(name, sql`${rT}::text[]`)} and c.created_at > ${usr.last_seen_at}
     order by created_at desc limit 10
   `;
   return c.json({
-    count: rows.length,
+    count: rows[0]?.total ?? 0,
     latest: rows.map((r) => ({
-      title: `@${r.created_by}: ${(r.body || "").trim().slice(0, 80)}`,
+      title: `@${r.created_by ?? "anon"}: ${(r.body || "").trim().slice(0, 80)}`,
       url: `/c/${r.parent_cid || r.cid}#${r.cid}`,
     })),
   });
@@ -3322,7 +3328,6 @@ app.post("/o/:name/invite", authed, async (c) => {
         .get(
           "name",
         )!}, ${[org.name]}, ${[org.name]})`;
-      await sendVerify(email);
     }
   } catch (err) {
     console.error(
@@ -3330,6 +3335,18 @@ app.post("/o/:name/invite", authed, async (c) => {
       err,
     );
     throw err;
+  }
+  if (!existing) {
+    try {
+      await sendVerify(email);
+    } catch (err) {
+      logEmailFailure("/o/:name/invite", email, err);
+      // sendVerify claims its cooldown before it sends, so /forgot skips this address until the cooldown ends.
+      throw new HTTPException(502, {
+        message:
+          `${email} is now a member of ${org.name}, but the email failed to send. fix: wait 5 minutes, then enter that email at /forgot.`,
+      });
+    }
   }
   return c.redirect(`/o/${org.name}`);
 });
@@ -3409,7 +3426,7 @@ app.post("/api/stripe-webhook", async (c) => {
   return c.text("Received", 200);
 });
 
-app.get("/c/:cid/delete", authed, async (c) => {
+app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
   const [cm] = await sql`select body from com where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!}`;
   if (!cm) return notFound();
   return c.render(
@@ -3424,11 +3441,12 @@ app.get("/c/:cid/delete", authed, async (c) => {
   );
 });
 
-app.post("/c/:cid/delete", authed, async (c) => {
-  const [cm] = await sql`update com set body = '' where cid = ${c.req.param("cid")} and created_by = ${c.get(
-    "name",
-  )!} returning parent_cid`;
-  return c.redirect(cm?.parent_cid ? `/c/${cm.parent_cid}` : "/");
+app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
+  const [cm] = await sql`
+    update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
+    where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!} returning parent_cid`;
+  if (!cm) return notFound();
+  return c.redirect(cm.parent_cid ? `/c/${cm.parent_cid}` : "/");
 });
 
 app.get("/key", authed, async (c) => {
@@ -3755,7 +3773,7 @@ app.post("/p", async (c) => {
   return c.redirect(back);
 });
 
-app.get("/c/:cid?", async (c) => {
+app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   const q = c.req.query(),
     cid = c.req.param("cid"),
     n = await viewer(c),
@@ -3813,6 +3831,12 @@ app.get("/c/:cid?", async (c) => {
   if (!cid) {
     const cur = new URL(c.req.url).searchParams,
       meta = buildFilterTitle(cur);
+    const sortHref = (o: string) => {
+      const to = new URLSearchParams(cur);
+      o === "hot" ? to.delete("sort") : to.set("sort", o);
+      to.delete("p");
+      return `/c?${to}`;
+    };
     // An InfoBlock describes ONE subject, so it only renders when exactly one label filter
     // is active and nothing else narrows the feed. www counts as a label filter, like tag/org/usr.
     const onlyFilter = !mens.length && !q.q && !q.reactions && !q.replies_to && !q.comments &&
@@ -3832,7 +3856,9 @@ app.get("/c/:cid?", async (c) => {
       : [null];
     const tagCount = singleTag
       ? (
-        await sql`select count(*)::int as count from com where ${singleTag} = any(tags) and ${visibleTo(rT, n || "")}`
+        await sql`select count(*)::int as count from com where parent_cid is null and tags @> ${[
+          singleTag,
+        ]}::text[] and ${visibleTo(rT, n || "")}`
       )[0].count
       : null;
     const orgInfo = singleOrg
@@ -3842,7 +3868,9 @@ app.get("/c/:cid?", async (c) => {
       : null;
     const usrRow = singleUsr
       ? (
-        await sql`select u.name, u.bio, (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and orgs <@ ${rT}::text[]) as post_count from usr u where u.name = ${singleUsr}`
+        await sql`select u.name, u.bio, (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and ${
+          visibleTo(rT, n || "")
+        }) as post_count from usr u where u.name = ${singleUsr}`
       )[0]
       : null;
     const userMatches = q.q
@@ -3924,7 +3952,17 @@ app.get("/c/:cid?", async (c) => {
               ))}
             </div>
           )}
-          <SortToggle sort={s} baseHref={`/c?${cur}`} title="results" />
+          <nav class="sort-toggle" aria-label="sort">
+            <span>results</span>
+            <span class="sort-toggle__options">
+              {["hot", "new", "top"].map((o, i) => (
+                <Fragment key={o}>
+                  {i > 0 && " • "}
+                  {s === o ? o : <a href={sortHref(o)}>{o}</a>}
+                </Fragment>
+              ))}
+            </span>
+          </nav>
         </section>
         <section>
           {items.length === 0
@@ -3948,9 +3986,7 @@ app.get("/c/:cid?", async (c) => {
   >`select cid, body, created_at from com where parent_cid is null and links @> array[${post.cid}::int] and ${
     visibleTo(rT, n || "")
   } order by created_at desc limit 5`;
-  const replies = (post.child_comments || []).filter(
-    (r: ChildCom) => !isReaction(r.body),
-  );
+  const replies = post.child_comments || [];
   const errMsg: Record<string, string> = {
     "self-react": "you cannot react to your own post",
     "self-flag": "you cannot flag your own post",
@@ -3963,14 +3999,7 @@ app.get("/c/:cid?", async (c) => {
         </section>
       )}
       <section>
-        {Comment(
-          {
-            ...post,
-            child_comments: (post.child_comments || []).filter((r: ChildCom) => isReaction(r.body)),
-          } as Com,
-          n,
-          true,
-        )}
+        {Comment({ ...post, child_comments: [] } as Com, n, true)}
       </section>
       <section>
         {n
@@ -4014,7 +4043,6 @@ app.get("/c/:cid?", async (c) => {
               </p>
             </form>
           )}
-        <SortToggle sort={s} baseHref={`/c/${cid}`} title="comments" />
       </section>
       <section>
         {replies.length === 0 ? <p class="empty">no replies yet{n ? ". be the first." : "."}</p> : (
@@ -4101,7 +4129,7 @@ app.get("/embed", async (c) => {
   let domain: string;
   try {
     if (!/^https?:\/\//.test(url)) throw new Error("not http(s)");
-    domain = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    domain = normHost(new URL(url).hostname);
   } catch {
     return c.html(
       page(html`
@@ -4113,8 +4141,8 @@ app.get("/embed", async (c) => {
   }
   // strpos, not ilike/like — URLs routinely contain % and _.
   const posts = await sql<Com[]>`
-    select c.cid, c.body, c.created_by, c.hash, c.c_flags, ${aggCols("c", "")},
-      array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'c_flags', ch.c_flags, 'hash', ch.hash)
+    select c.cid, c.body, c.created_by, c.author_id, c.c_flags, ${aggCols("c", "")},
+      array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'c_flags', ch.c_flags, 'author_id', ch.author_id)
         from com ch where ch.parent_cid = c.cid and char_length(ch.body) > 1
           and ch.orgs = '{}' and ch.usrs = '{}'
         order by ch.created_at asc limit 20) as child_comments
