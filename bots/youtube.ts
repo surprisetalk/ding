@@ -73,6 +73,7 @@ export default async (api: Api) => {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: { "user-agent": UA },
     });
+    if (res.status !== 200 && res.status !== 303) throw new Error(`HTTP ${res.status}, expected 200 or 303`);
     return res.status === 200;
   };
 
@@ -95,7 +96,7 @@ export default async (api: Api) => {
       throw new Error(
         `youtube: expected an answer from https://www.youtube.com/shorts/${it.videoId} within ${FETCH_TIMEOUT_MS} ms, received ${e} (this run posted ${landed} and dropped the other ${
           todo.length - probes + 1
-        } videos; likely fix: check this host's network)`,
+        } videos; likely fix: check this host's network, or whether YouTube is throttling this IP or removed the video)`,
       );
     });
     if (short) {

@@ -47,15 +47,16 @@ Deno.test("githubDingId matches bio and sanitizes the handle", async () => {
   }
 });
 
-Deno.test("runCheckmark: a mark that is still fresh is not proved again", async () => {
+Deno.test("runCheckmark: a fresh mark is not proved again, and one register gets at most 10 proofs", async () => {
   const kp = await genKey(), pubkey = await pubHexOf(kp), id = await idOf(pubkey);
+  const many = await pubHexOf(await genKey()), hosts = Array.from({ length: 11 }, (_, i) => `d${i}.example`);
   const links = ["fresh.example", "due.example", "github.com/fresh", "github.com/due"];
   const sql = ((q: TemplateStringsArray) =>
     Promise.resolve(
       q[0].includes("select target")
         ? [{ target: id, claim: "dns:fresh.example" }, { target: id, claim: "github:fresh" }]
         : q[0].includes("distinct on")
-        ? [{ pubkey, val: { links } }]
+        ? [{ pubkey: many, val: { links: hosts } }, { pubkey, val: { links } }]
         : [],
     )) as unknown as ReturnType<typeof pg>;
   const env: Record<string, string> = { DING_ORG_PK: pubkey, DING_ORG_SK: JSON.stringify(await exportJwk(kp)) };
@@ -74,6 +75,10 @@ Deno.test("runCheckmark: a mark that is still fresh is not proved again", async 
     globalThis.fetch = fetch;
     for (const [k, v] of prev) v === undefined ? Deno.env.delete(k) : Deno.env.set(k, v);
   }
-  assertEquals(proved, ["_ding.due.example", "https://api.github.com/users/due"]);
+  assertEquals(proved, [
+    ...hosts.slice(0, 10).map((h) => `_ding.${h}`),
+    "_ding.due.example",
+    "https://api.github.com/users/due",
+  ]);
   assertEquals(marked.map((r) => (r.mark as { v: string }).v), ["dns:due.example", "github:due"]);
 });

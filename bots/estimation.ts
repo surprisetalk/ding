@@ -63,9 +63,9 @@ const QUESTIONS: Question[] = [
 
 function parseNumber(s: string): number | null {
   const cleaned = s.replace(/,/g, "").trim();
-  const sci = cleaned.match(/^([\d.]+)\s*[xX×]\s*10\s*\^\s*(\d+)$/);
-  // A lone letter counts only at the end, so the unit in "3 miles" or "5 trees" is not a multiplier.
-  const suf = cleaned.match(/^([\d.]+)\s*(?:(thousand|million|billion|trillion)\b|([kmbt])$)/i);
+  const sci = cleaned.match(/^(?:([\d.]+)\s*[xX×*]\s*)?10\s*\^\s*(\d+)\b/);
+  // A lone letter counts only when it stands alone, so "3 miles", "5 trees" and "500 m&ms" are not multiplied.
+  const suf = cleaned.match(/^([\d.]+)\s*(?:(thousand|million|billion|trillion)s?\b|([kmbt])(?![\w&'’-]))/i);
   const mult: Record<string, number> = {
     k: 1e3,
     thousand: 1e3,
@@ -77,12 +77,14 @@ function parseNumber(s: string): number | null {
     trillion: 1e12,
   };
   const n = sci
-    ? parseFloat(sci[1]) * Math.pow(10, +sci[2])
+    ? parseFloat(sci[1] ?? "1") * Math.pow(10, +sci[2])
     : suf
     ? parseFloat(suf[1]) * mult[(suf[2] ?? suf[3]).toLowerCase()]
     : parseFloat(cleaned);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
+
+const utcDay = (t: number) => Math.floor(t / 86_400_000);
 
 const logDist = (guess: number, actual: number) => Math.abs(Math.log10(guess) - Math.log10(actual));
 
@@ -97,7 +99,7 @@ export default async (api: Api) => {
   // Phase 2: Reveal yesterday's answer if 20–48h elapsed
   let revealed = false;
   if (lastPost && lastAgeHours >= 20 && lastAgeHours < 48) {
-    const dayIndex = Math.floor(new Date(lastPost.created_at).getTime() / 86_400_000) % QUESTIONS.length;
+    const dayIndex = utcDay(new Date(lastPost.created_at).getTime()) % QUESTIONS.length;
     const question = QUESTIONS[dayIndex];
 
     const [threadPost] = await getJson<ThreadPost[]>(api, `/c/${lastPost.cid}`);
@@ -137,9 +139,12 @@ export default async (api: Api) => {
     }
   }
 
-  // Phase 1: Post new question (skip same run as a reveal)
-  if (!revealed && lastAgeHours >= 20) {
-    const dayIndex = Math.floor(Date.now() / 86_400_000) % QUESTIONS.length;
+  // Phase 1: Post new question (skip same run as a reveal). The UTC day picks the question, so one day gets one post.
+  if (
+    !revealed && lastAgeHours >= 20 &&
+    (!lastPost || utcDay(new Date(lastPost.created_at).getTime()) < utcDay(Date.now()))
+  ) {
+    const dayIndex = utcDay(Date.now()) % QUESTIONS.length;
     const question = QUESTIONS[dayIndex];
     const dayNum = dayNumber();
     const body = `Estimation #${dayNum}\n\n${question.q}\n\nReply with your best guess (just a number)!`;

@@ -4,7 +4,7 @@
 import { type Api, getJson, isFresh, reply, requireLanded } from "../bots.ts";
 
 // Not \d*\.?\d+: it matches the same text, but a post of 4,096 digits backtracks for over a minute.
-const DURATION_RE = /(\d+(?:\.\d+)?|\.\d+)\s*(m|min|h|hr|hour|d|day|w|week)s?\b/i;
+const DURATION_RE = /(\d+(?:\.\d+)?|\.\d+)\s*(m(?:in(?:ute)?)?|h(?:r|our)?|d(?:ay)?|w(?:eek)?)s?\b/i;
 const MAX_MS = 7 * 86_400_000;
 const UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 const UNIT_NAME: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };

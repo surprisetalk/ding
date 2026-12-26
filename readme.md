@@ -276,9 +276,9 @@ http  ding.bar/key                           # download your custodial key (POST
   shows a ✓ when a non-expired identity mark (`email`/`payment`/`human`) from `DING_ORG_PK` targets the author's
   `author_id` (`checkedCol`).
 - `bots/checkmark.ts` `runCheckmark()` is the only signer with `DING_ORG_SK`. It signs `email` marks for verified users
-  (100 years) and `dns:`/`github:` marks (1-day leases) from a user's `usr` register links: `_ding.<domain>` TXT
-  `ding_id=<id>`, or the id in a GitHub bio. It runs hourly via `Deno.cron` in `server.tsx`, only when
-  `DENO_DEPLOYMENT_ID` is set. The in-server cron passes a `sink` so marks go through `ingestMsg` directly.
+  (100 years) and `dns:`/`github:` marks (1-day leases) from the first 10 links of a user's `usr` register:
+  `_ding.<domain>` TXT `ding_id=<id>`, or the id in a GitHub bio. It runs hourly via `Deno.cron` in `server.tsx`, only
+  when `DENO_DEPLOYMENT_ID` is set. The in-server cron passes a `sink` so marks go through `ingestMsg` directly.
   `deno task checkmark` runs standalone and POSTs over HTTP. `Deno.cron` needs `unstable: ["cron"]` in `deno.json`.
   `bots/checkmark.test.ts` mocks DNS and fetch.
 - Replication (pull): `dht.seq bigserial` is the local arrival order. `GET /db?after=<seq>` is keyset pagination, and
@@ -317,8 +317,8 @@ http  ding.bar/key                           # download your custodial key (POST
   runs `BOT_CONCURRENCY` at a time, each with a `BOT_TIMEOUT_MS` deadline and its own try/catch. Missing credentials
   warn and skip.
 - Dedup is windowed. `getPostedUrls` defaults to `DEDUP_WINDOW_MS` (30 days). `getAnsweredCids`, `getReactedCids` and
-  `myRecent` walk the bot's rows of the last `MAX_AGE_MS` (4 hours), because bots act only on fresh posts. A longer walk
-  can pass `paginate`'s `maxPages=50` and throw. `com.links` holds internal cids, so no index answers exact-URL dedup.
+  `myRecent` walk the bot's rows of the last `MAX_AGE_MS` (4 hours), because bots act only on fresh posts. A walk past
+  50 pages of 100 throws. `com.links` holds internal cids, so no index answers exact-URL dedup.
 - Bots talk to the database. `Api` carries `feed`/`post`/`users`, injected by `botApi()` and backed by
   `feedPosts`/`createPost`/`verifiedUsers`. Standalone runs need `DATABASE_URL`. Basic Auth costs a bcrypt comparison in
   Postgres, so `botApi` does one per bot per run and resolves the real `usr.name`.

@@ -136,36 +136,16 @@ const pathToQuery = (api: Api, path: string): BotFeedQuery => {
 // helper can only re-process up to 4h of content before the cutoff stops it.
 
 export const MAX_AGE_MS = 4 * 60 * 60 * 1000;
-export const isFresh = (ts: string | number | Date, max = MAX_AGE_MS) => {
+export const isFresh = (ts: string | number | Date) => {
   const t = new Date(ts).getTime();
   if (!Number.isFinite(t)) throw new Error(`isFresh: invalid timestamp ${ts}`);
-  return Date.now() - t < max;
+  return Date.now() - t < MAX_AGE_MS;
 };
 
 // ---- HTTP helpers ----
 
 export async function getJson<T = unknown>(api: Api, path: string): Promise<T> {
   return await api.feed(pathToQuery(api, path)) as T;
-}
-
-export async function paginate<T>(
-  api: Api,
-  pathFor: (p: number) => string,
-  opts: { until?: (item: T) => boolean; pageSize?: number; maxPages?: number } = {},
-): Promise<T[]> {
-  const pageSize = opts.pageSize ?? 100;
-  const maxPages = opts.maxPages ?? 50;
-  const out: T[] = [];
-  for (let p = 0; p < maxPages; p++) {
-    const items = await getJson<T[]>(api, pathFor(p));
-    if (!items.length) return out;
-    for (const it of items) {
-      if (opts.until?.(it)) return out;
-      out.push(it);
-    }
-    if (items.length < pageSize) return out;
-  }
-  throw new Error(`paginate: hit maxPages=${maxPages} for ${pathFor(0)}`);
 }
 
 export const firstMatch = (re: RegExp, s: string) => s.match(re)?.[1] || "";
@@ -413,13 +393,25 @@ const DEDUP_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // My own rows of the last MAX_AGE_MS, newest-first. filter selects the kind:
 // "&comments=1" -> char_length(body) > 1, "&reactions=1" -> single-grapheme votes, "" -> all.
 // The window is enough because each caller acts only on posts or users that pass isFresh, and a reply is newer than its
-// parent. At 10 posts a minute (POST_RATE_MAX) it holds at most 2,400 rows, under paginate's 5,000.
-export const myRecent = <T>(api: Api, filter: string) => {
+// parent. At 10 posts a minute (POST_RATE_MAX) it holds at most 2,400 rows, under the 5,000 read here.
+export const myRecent = async <T>(api: Api, filter: string) => {
   const since = Date.now() - MAX_AGE_MS;
-  return paginate<T & { created_at: string }>(
-    api,
-    (p) => `/c?usr=${api.botUsername}${filter}&sort=new&limit=100&p=${p}`,
-    { until: (r) => new Date(r.created_at).getTime() < since },
+  const out: (T & { created_at: string })[] = [];
+  for (let p = 0; p < 50; p++) {
+    const rows = await getJson<(T & { created_at: string })[]>(
+      api,
+      `/c?usr=${api.botUsername}${filter}&sort=new&limit=100&p=${p}`,
+    );
+    for (const r of rows) {
+      if (new Date(r.created_at).getTime() < since) return out;
+      out.push(r);
+    }
+    if (rows.length < 100) return out;
+  }
+  throw new Error(
+    `myRecent: expected the rows of @${api.botUsername} (filter "${filter}") since ${
+      new Date(since).toISOString()
+    } to end within 50 pages of 100, received 50 full pages; likely fix: find out why this bot posts so much`,
   );
 };
 
@@ -443,7 +435,7 @@ export async function getLastPostAge(api: Api, opts: { replies?: boolean } = {})
 }
 
 // Looks up only the candidates, so the cost does not grow with the bot's history: a walk of every
-// recent post hit paginate's maxPages once bot_blogs passed 5,000 posts in 30 days.
+// recent post hit its 5,000-row cap once bot_blogs passed 5,000 posts in 30 days.
 export const getPostedUrls = (api: Api, urls: string[], opts: { since?: number } = {}) =>
   api.posted(urls, opts.since ?? Date.now() - DEDUP_WINDOW_MS);
 
@@ -465,10 +457,15 @@ export async function rssBot(api: Api, opts: {
   // Dedup spans the last 30 days (DEDUP_WINDOW_MS). Feed-item 4h cutoff is the safety net
   // against runaway re-posts, but a stale URL can still resurface with a fresh pubDate
   // (HN front-page churn, etc.) so dedup must be wider than the cutoff.
-  const res = await fetch(opts.feedUrl, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) throw new Error(`rssBot: expected HTTP 200 from ${opts.feedUrl}, received ${res.status}`);
-  const xml = await res.text();
+  const xml = await fetchFeedText(opts.feedUrl, "ding-bot/1.0 (+https://ding.bar)", "*/*", 15_000);
   const rawItems = xml.match(opts.itemRe ?? /<item>[\s\S]*?<\/item>/g) || [];
+  if (!rawItems.length) {
+    throw new Error(
+      `rssBot: expected at least 1 item from ${opts.feedUrl}, received none in ${
+        JSON.stringify(xml.slice(0, 80))
+      }; likely fix: open the URL and check for a block page or a new format`,
+    );
+  }
   let stale = 0, undated = 0;
   const items: FeedItem[] = [];
   for (const itemXml of rawItems) {
@@ -524,9 +521,9 @@ export function firstLink(body: string): string | null {
   return body.match(/https?:\/\/[^\s)]+/)?.[0] ?? null;
 }
 
-export function isLinkPost(body: string, threshold = 140): boolean {
+export function isLinkPost(body: string): boolean {
   if (!/https?:\/\//.test(body)) return false;
-  return body.replace(/https?:\S+/g, "").trim().length < threshold;
+  return body.replace(/https?:\S+/g, "").trim().length < 140;
 }
 
 export async function extractArticle(

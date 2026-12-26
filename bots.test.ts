@@ -8,7 +8,7 @@ import {
   isLinkPost,
   MAX_AGE_MS,
   mentionResponderBot,
-  paginate,
+  myRecent,
   pickCandidates,
   type Post,
   R2Conflict,
@@ -78,59 +78,46 @@ Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown, out of 
   assertEquals(decodeEntities("Bird Stories"), "Bird Stories");
 });
 
-// ---- paginate ----
+// ---- myRecent ----
 
-// Api.feed is injected, so pagination needs no global fetch patch.
-const fakeApi = (pages: unknown[][]): Api => {
+// Api.feed is injected, so the walk needs no global fetch patch.
+const fakeApi = (pages: readonly (readonly unknown[])[]): Api => {
   let i = 0;
   return {
     botUsername: "bot_test",
     orgsR: [],
     users: () => Promise.resolve([]),
     posted: () => Promise.resolve(new Set()),
-    feed: () => Promise.resolve(pages[i++] ?? []),
+    feed: () => Promise.resolve([...pages[i++] ?? []]),
     post: () => Promise.resolve(true),
   };
 };
 
-Deno.test("paginate: stops on short page", async () => {
-  const out = await paginate<{ x: number }>(
-    fakeApi([Array(100).fill({ x: 1 }), Array(50).fill({ x: 2 })]),
-    (p) => `/c?p=${p}`,
-    { pageSize: 100 },
-  );
-  assertEquals(out.length, 150);
+Deno.test("myRecent: walks each page, and stops at a short page, an empty page, or the first stale row", async () => {
+  const row = (x: number, age = 0) => ({ x, created_at: new Date(Date.now() - age).toISOString() });
+  const full = Array(100).fill(row(1)), old = row(3, MAX_AGE_MS + 1000);
+  for (
+    const [pages, length, walked] of [
+      [[full, Array(50).fill(row(2)), full], 150, [0, 100]],
+      [[full, [], full], 100, [0, 100]],
+      [[full, [row(2), old, ...full.slice(2)], full], 101, [0, 100]],
+    ] as const
+  ) {
+    const api = fakeApi(pages), offsets: (number | undefined)[] = [];
+    const out = await myRecent<{ x: number }>({ ...api, feed: (q) => (offsets.push(q.offset), api.feed(q)) }, "");
+    assertEquals([out.length, offsets], [length, walked]);
+    assertEquals(out.some((r) => r.x === 3), false);
+  }
 });
 
-Deno.test("paginate: stops on empty page", async () => {
-  const out = await paginate<{ x: number }>(
-    fakeApi([Array(100).fill({ x: 1 }), []]),
-    (p) => `/c?p=${p}`,
-    { pageSize: 100 },
-  );
-  assertEquals(out.length, 100);
-});
-
-Deno.test("paginate: until() short-circuits mid-page", async () => {
-  const out = await paginate<{ id: number }>(
-    fakeApi([[{ id: 5 }, { id: 4 }, { id: 3 }, { id: 2 }, { id: 1 }]]),
-    (p) => `/c?p=${p}`,
-    { pageSize: 5, until: (it) => it.id < 3 },
-  );
-  assertEquals(out.map((x) => x.id), [5, 4, 3]);
-});
-
-Deno.test("paginate: throws past maxPages", async () => {
+Deno.test("myRecent: throws past 50 pages, and says how many it read", async () => {
+  const full = Array(100).fill({ created_at: new Date().toISOString() });
   await assertRejects(
-    () =>
-      paginate(
-        fakeApi(Array(10).fill(Array(100).fill({ x: 1 }))),
-        (p) => `/c?p=${p}`,
-        { pageSize: 100, maxPages: 3 },
-      ),
+    () => myRecent(fakeApi(Array(60).fill(full)), "&comments=1"),
     Error,
-    "maxPages=3",
+    "received 50 full pages",
   );
+  assertEquals((await myRecent(fakeApi([...Array(49).fill(full), []]), "")).length, 4900);
 });
 
 // ---- mentionResponderBot ----
@@ -684,16 +671,18 @@ Deno.test("remind: reads decimal durations and cuts a long message to fit in one
       scanPost(1, "1.5h check the oven"),
       scanPost(2, ".5 hours tea"),
       scanPost(3, "1 day"),
+      scanPost(6, "30 minutes tea"),
       due,
       scanPost(5, "1".repeat(4096)),
     ],
     [{ parent_cid: 4, body: "Got it, …" }],
   );
-  await assertRejects(() => remind(api), Error, "4 replies attempted, none landed");
+  await assertRejects(() => remind(api), Error, "5 replies attempted, none landed");
   assertEquals(posts, [
     "Got it, I'll remind you in 1.5 hours.",
     "Got it, I'll remind you in 0.5 hours.",
     "Got it, I'll remind you in 1 day.",
+    "Got it, I'll remind you in 30 minutes.",
     `@alice Reminder: ${"😀".repeat(1000)}…`,
   ]);
 });
@@ -737,12 +726,38 @@ Deno.test("estimation: a guess reads a written magnitude, and a unit is not one"
       ["250 kg", 250],
       ["1.3e24", 1.3e24],
       ["1.3 x 10^24", 1.3e24],
+      ["2 millions", 2e6],
+      ["2M golf balls", 2e6],
+      ["3 x 10^8 golf balls", 3e8],
+      ["10^6", 1e6],
+      ["500 m&ms", 500],
     ] as const
   ) {
     const { api, posts } = postingApi();
     const child_comments = [{ cid: 2, body, created_by: "alice" }];
     await estimation({ ...api, feed: () => Promise.resolve([{ cid: 1, created_at, child_comments }]) });
     assertStringIncludes(posts[0], `@alice with ${guess.toLocaleString()} (`, body);
+  }
+});
+
+// The UTC day picks the question, so a second post on the same day repeats the one just answered.
+Deno.test("estimation: after a reveal, the next question waits for the next UTC day", async () => {
+  const now = Date.now, asked = 20_000 * 86_400_000;
+  const { api, posts } = postingApi();
+  const root = {
+    cid: 1,
+    created_at: new Date(asked).toISOString(),
+    child_comments: [{ cid: 2, body: "Answer: …", created_by: "bot_test" }],
+  };
+  const at = async (hours: number) => {
+    Date.now = () => asked + hours * 3_600_000;
+    await estimation({ ...api, feed: () => Promise.resolve([root]) });
+    return posts.length;
+  };
+  try {
+    assertEquals([await at(20.1), await at(24.1)], [0, 1]);
+  } finally {
+    Date.now = now;
   }
 });
 
@@ -868,6 +883,20 @@ Deno.test("feed bots: titles and links are posted with entities decoded", async 
   }
 });
 
+Deno.test("rssBot: a page without items throws, and a timeout names the feed and the bound", async () => {
+  for (
+    const [answer, message] of [
+      [
+        () => new Response("<html>blocked</html>"),
+        'expected at least 1 item from https://hnrss.org/frontpage, received none in "<html>blocked</html>"',
+      ],
+      [() => {
+        throw new DOMException("Signal timed out.", "TimeoutError");
+      }, "expected HTTP 200 from https://hnrss.org/frontpage within 15000 ms, received Signal timed out."],
+    ] as const
+  ) { await withFetch(answer, () => assertRejects(() => hn(postingApi().api), Error, message)); }
+});
+
 Deno.test("youtube: every feed failing throws instead of finishing quietly", async () => {
   await withFetch(
     () => new Response("", { status: 404 }),
@@ -875,29 +904,35 @@ Deno.test("youtube: every feed failing throws instead of finishing quietly", asy
   );
 });
 
-Deno.test("youtube: a failed shorts probe throws, and says what the run posted and dropped", async () => {
-  const { api, posts } = postingApi();
-  let probes = 0;
-  await withFetch(
-    (url) => {
-      if (url.includes("/shorts/")) {
-        if (++probes === 1) return new Response(null, { status: 303 });
+Deno.test("youtube: a failed or throttled shorts probe throws, and says what the run posted and dropped", async () => {
+  for (
+    const [answer, received] of [
+      [() => {
         throw new DOMException("Signal timed out.", "TimeoutError");
-      }
-      const id = url.split("channel_id=")[1];
-      return new Response(
-        `<feed><entry><title>T</title><link href="https://www.youtube.com/watch?v=${id}"/><yt:videoId>${id}</yt:videoId>` +
-          `<published>${new Date().toISOString()}</published></entry></feed>`,
-      );
-    },
-    () =>
-      assertRejects(
-        () => youtube(api),
-        Error,
-        "received TimeoutError: Signal timed out. (this run posted 1 and dropped the other 49 videos",
-      ),
-  );
-  assertEquals([posts.length, probes], [1, 2]);
+      }, "TimeoutError: Signal timed out."],
+      [() => new Response(null, { status: 429 }), "Error: HTTP 429, expected 200 or 303"],
+    ] as const
+  ) {
+    const { api, posts } = postingApi();
+    let probes = 0;
+    await withFetch(
+      (url) => {
+        if (url.includes("/shorts/")) return ++probes === 1 ? new Response(null, { status: 303 }) : answer();
+        const id = url.split("channel_id=")[1];
+        return new Response(
+          `<feed><entry><title>T</title><link href="https://www.youtube.com/watch?v=${id}"/><yt:videoId>${id}</yt:videoId>` +
+            `<published>${new Date().toISOString()}</published></entry></feed>`,
+        );
+      },
+      () =>
+        assertRejects(
+          () => youtube(api),
+          Error,
+          `received ${received} (this run posted 1 and dropped the other 49 videos`,
+        ),
+    );
+    assertEquals([posts.length, probes], [1, 2]);
+  }
 });
 
 // createPost rejects a body over 4096 code points, and a rejected post is retried on every run.

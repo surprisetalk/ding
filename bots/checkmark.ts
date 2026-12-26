@@ -1,7 +1,6 @@
 #!/usr/bin/env -S deno run -A
-// ding checkmark cron (ding.bar-private; NOT a public server). The ONLY holder of
-// DING_ORG_SK. Emits org-signed `mark` rows verifying identities, then POSTs them to
-// the node for verification + storage.
+// The only signer with DING_ORG_SK. Emits org-signed `mark` rows that verify identities. The ding-checkmark cron in
+// server.tsx passes a sink into ingestMsg; `deno task checkmark` POSTs the rows to DING_DB instead.
 //
 // - email  : ding.bar already verifies emails (usr.email_verified_at) -> 100yr "email" mark.
 // - dns    : a `usr` register link whose domain serves TXT _ding.<domain>=ding_id=<id> -> 1day "dns:<domain>".
@@ -13,6 +12,9 @@ import { buildMark, idOf, importPriv, type Row, signRow } from "../dht.ts";
 
 type Sql = ReturnType<typeof pg>;
 const YEAR = 365 * 86400, DAY = 86400;
+// NOTE: Prove the first 10 links of a register. Alternative: prove every link. One proof takes up to 10 s and marks are
+// stored after the last one, so one key with thousands of slow domains would stall every checkmark.
+const MAX_LINKS = 10;
 
 // link -> {host, handle}. Accepts bare "taylor.town" or "github.com/you".
 export const parseLink = (url: string): { host: string; handle: string } | null => {
@@ -99,7 +101,9 @@ export const runCheckmark = async (opts: { sql?: Sql; sink?: (rows: Row[]) => Pr
       try { // one bad stored register must not abort the whole run
         const id = await idOf(reg.pubkey), links = reg.val.links ?? [];
         if (!Array.isArray(links)) throw new Error("expected links to be an array of strings");
-        for (const link of links as string[]) {
+        if (links.length > MAX_LINKS)
+          console.error(`checkmark: ${reg.pubkey} lists ${links.length} links, proving the first ${MAX_LINKS}`);
+        for (const link of links.slice(0, MAX_LINKS) as string[]) {
           const p = parseLink(link);
           if (!p) continue;
           const claim = p.host === "github.com" ? `github:${p.handle}` : `dns:${p.host}`;
