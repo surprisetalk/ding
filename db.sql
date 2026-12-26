@@ -107,8 +107,8 @@ create index com_feed_idx on com (score desc) where parent_cid is null and orgs 
 create index com_root_score_idx on com (score desc) where parent_cid is null;
 create index com_domains_idx on com using gin (domains);
 
--- The DHT: signed, content-addressed log. Source of truth; com/usr/org are a projection
--- rebuilt from it. seq (LOCAL arrival order) is the replication cursor and the drain order.
+-- The DHT: signed, content-addressed log. Public signed posts are also projected into com.
+-- Nothing rebuilds any table from it. seq (LOCAL arrival order) is the replication cursor and the drain order.
 -- seen_at (LOCAL arrival time) only serves the ?t= filter. Neither is the attacker-controlled signed ts.
 -- NOTE: Append-only except peer rows: a key's newer peer row deletes its older ones. Alternative: filter them in the
 -- drain. It keeps every row but adds a subquery per row.

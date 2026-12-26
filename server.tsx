@@ -388,8 +388,8 @@ const KEY_WRAP_SECRET = Deno.env.get("KEY_WRAP_SECRET") || (() => {
 })();
 
 // The default trust root: marks signed by this pubkey render a verified ✓. Optional —
-// without it, no checkmarks show (the network still works). The matching secret key
-// lives ONLY on the checkmark cron, never here.
+// without it, no checkmarks show (the network still works). The matching secret key,
+// DING_ORG_SK, is read only by bots/checkmark.ts, which the in-server cron runs.
 const DING_ORG_PK = Deno.env.get("DING_ORG_PK") ?? null;
 
 // Verified handles (local names with a live trust-root identity mark), cached ~60s so a ✓ can
@@ -435,8 +435,24 @@ const bumpCounts = (db: pg.ISql, cid: number | string, body: string) =>
     ? db`update com set c_reactions = c_reactions || hstore(${body}, (coalesce((c_reactions->${body})::int,0)+1)::text) where cid = ${cid}`
     : db`update com set c_comments = c_comments + 1 where cid = ${cid}`;
 
+// True when the parent row went away between its read and the insert, e.g. an un-react deleted the reaction.
+const parentGone = (e: unknown) =>
+  e instanceof pg.PostgresError && e.code === "23503" && e.constraint_name === "com_parent_cid_fkey";
+
+// A row that Postgres refuses for its content becomes a DhtReject: it breaks a db.sql constraint (23514 check, 23505
+// unique), holds text Postgres cannot store (22021, 22P05), a label, URL host or target too large for an index row
+// (54000), or answers a deleted parent. A retry fails the same way. Any other error is infrastructure: it passes.
+const asReject = (e: unknown, source: string): unknown =>
+  e instanceof pg.PostgresError &&
+    (["23514", "23505", "22021", "22P05", "54000"].includes(e.code) || parentGone(e))
+    ? new DhtReject(
+      `${source}: expected a row that db.sql accepts, received: ${e.message}. fix: correct the value that the database names. For an index row size, shorten the longest label or URL host.`,
+      { cause: e },
+    )
+    : e;
+
 // Store a signed row in the dht log and project it: msg -> com; flag -> the target's
-// distinct-flagger count. dht is the source of truth, com the rebuildable projection —
+// distinct-flagger count. com is a projection of the public signed rows,
 // so the log insert + projection share ONE transaction (a partial failure rolls back
 // the dht row, so replay re-ingests cleanly). on-conflict-do-nothing makes a genuine
 // replay a no-op. PUBLIC posts only: msg rows scoped to *org or @usr are rejected so
@@ -579,12 +595,7 @@ const ingestMsg = async (
     if (parentCid != null) await bumpCounts(tx, parentCid, body);
     return { cid: cm.cid, isNew: true, scoreTarget: parentCid ?? cm.cid };
   }).catch((e) => {
-    // The row itself breaks a db.sql constraint (23514 check, 23505 unique), holds text Postgres cannot store (22021,
-    // 22P05), or holds a tag or target too large for an index row (54000). A retry fails the same way, so drop the row.
-    // Any other error is infrastructure and must reach the caller.
-    if (e instanceof pg.PostgresError && ["23514", "23505", "22021", "22P05", "54000"].includes(e.code))
-      throw new DhtReject(`row ${k.slice(0, 8)}…: expected a row that db.sql accepts, received: ${e.message}.`);
-    throw e;
+    throw asReject(e, `row ${k.slice(0, 8)}…`);
   });
   if (res.isNew && res.scoreTarget != null) await refreshScores(res.scoreTarget);
   return { cid: res.cid, isNew: res.isNew };
@@ -917,7 +928,7 @@ const sendVerify = async (email: string) => {
   }
 };
 
-// Known throwaway/temp-mail domains, vendored (deploys with the code; readable on Deno Deploy).
+// Known throwaway/temp-mail domains, vendored (deploys with the code).
 const disposableDomains = new Set(
   Deno.readTextFileSync(new URL("./disposable-domains.txt", import.meta.url))
     .split("\n").map((l) => l.trim().toLowerCase())
@@ -1544,6 +1555,14 @@ const app = new Hono<{ Variables: { name: string } }>();
 // REVIEW: Log only failures: one line for each response of status 500 or more. Alternative: keep the access log with
 // the query cut. It halves the lines, but 1.4M a day still crowd pc's journal down to 2 days.
 app.use(async (c, next) => {
+  // Postgres text cannot hold a NUL, and hono decodes %00 into one. A literal "%00" arrives as %2500, which passes.
+  if (c.req.url.includes("%00")) {
+    throw new HTTPException(400, {
+      message: `${c.req.method} ${
+        new URL(c.req.url).pathname
+      }: expected a URL without a NUL byte, received %00. fix: remove %00 from the URL.`,
+    });
+  }
   const t = performance.now();
   await next();
   if (c.res.status >= 500)
@@ -1699,9 +1718,7 @@ app.use("*", async (c, next) => {
     }
     return c.json({ ok: okN, bad: errors.length, errors });
   }
-  // WebSocket live-tail (optional, low-latency). Runs on Deno Deploy: WS is supported and
-  // Postgres LISTEN/NOTIFY coordinates cross-isolate (the POST that fires pg_notify and the
-  // shared sql.listen needn't share a process). Each subscriber registers in `wsSubs` and is
+  // WebSocket live-tail (optional, low-latency). Each subscriber registers in `wsSubs` and is
   // fed by ONE per-isolate listener (see startDhtListener) — no DB connection per subscriber.
   // PUBLIC rows only; auth-gated private delivery stays on the HTTP drain.
   // Drain history → {hb:<seq>} → live-tail via NOTIFY.
@@ -3284,8 +3301,19 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
         `${source}: expected a checkout session with orgName, creatorName and a subscription id, received one without (session ${session.id}). fix: start a new org from /o/new.`,
     });
   }
+  // Stripe redelivers the webhook, and a live org answers without a call to Stripe.
+  const [live] = await sql`select name from org where stripe_sub_id = ${subId}`;
+  if (live) return live.name as string;
+  // A checkout session stays "complete" after its subscription ends, so an old success URL would revive the org free.
+  const sub = await stripe.subscriptions.retrieve(subId);
+  if (sub.status === "canceled" || sub.status === "incomplete_expired") {
+    throw new HTTPException(409, {
+      message:
+        `${source}: expected an active subscription, received ${subId} with status "${sub.status}". fix: start a new org from /o/new.`,
+    });
+  }
   // One transaction: a crash between the org insert and the member grant would leave a paid org with no member, and
-  // the retry's idempotent branch below would never grant it.
+  // the retry's live-org answer above would never grant it.
   return await sql.begin(async (sql) => {
     const inserted = await sql`
     insert into org (name, created_by, stripe_sub_id)
@@ -3295,7 +3323,7 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
   `;
     if (!inserted.length) {
       const [existing] = await sql`select created_by, stripe_sub_id from org where name = ${orgName}`;
-      if (existing?.stripe_sub_id === subId) return orgName; // idempotent retry, already created
+      if (existing?.stripe_sub_id === subId) return orgName; // the redirect and the webhook raced
       const why = existing ? "already exists" : "still has posts from a cancelled org";
       console.error(
         `createOrg collision: wanted "${orgName}" for ${creatorName} (sub=${subId}) but it ${why}: ${
@@ -3391,8 +3419,12 @@ app.post("/o/:name/invite", authed, async (c) => {
   const [org, { email }] = await Promise.all([getOrg(c), form(c, "email")]);
   if (org.created_by !== c.get("name"))
     throw new HTTPException(403, { message: "Only owner can invite" });
-  if (!email || !email.includes("@") || email.length < 4 || email.length > 64)
-    throw new HTTPException(400, { message: "Invalid email" });
+  // Only a new address passes the gate: an account stays invitable when its domain stops taking mail. The gate runs
+  // before the turn, because its DNS lookup can take 6 seconds and would hold up the org's other seat changes.
+  if (!(await sql`select 1 from usr where email = ${email}`).length) {
+    const why = await badSignupEmail(email);
+    if (why) throw new HTTPException(400, { message: `cannot invite ${JSON.stringify(email)}: ${why}` });
+  }
 
   const isNewUser = await inSeatTurn(org.name, async () => {
     const [existing] = await sql`select name, orgs_r from usr where email = ${email}`;
@@ -3526,8 +3558,8 @@ app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
 });
 
 app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
-  // One statement: `for update` makes a second delete of the same reaction read the blank body, so it subtracts nothing.
-  // The row stays, because it can have replies. It locks the reaction, then its parent, in the order un-react does.
+  // One statement: `for update` makes a second delete of the same row read the blank body, so it subtracts nothing.
+  // The row stays, because it can have replies. It locks the row, then its parent, in the order un-react does.
   const [cm] = await sql`
     with old as (
       select cid, parent_cid, body from com
@@ -3536,9 +3568,12 @@ app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
       update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
       from old where com.cid = old.cid
     ), uncount as (
-      update com p set c_reactions = p.c_reactions
-        || hstore(old.body, greatest(coalesce((p.c_reactions->old.body)::int, 0) - 1, 0)::text)
-      from old where p.cid = old.parent_cid and char_length(old.body) = 1
+      update com p set
+        c_comments = greatest(p.c_comments - (char_length(old.body) > 1)::int, 0),
+        c_reactions = case when char_length(old.body) = 1
+          then p.c_reactions || hstore(old.body, greatest(coalesce((p.c_reactions->old.body)::int, 0) - 1, 0)::text)
+          else p.c_reactions end
+      from old where p.cid = old.parent_cid and old.body <> ''
     )
     select parent_cid from old`;
   if (!cm) return notFound();
@@ -3693,7 +3728,7 @@ const createPost = async (
           }. fix: add a #tag.`,
       });
     }
-    // A private post skips ingestMsg, so without this a #tag too long for com_tags_idx is a 500 there.
+    // com_tags_idx refuses only a #tag of about 2,700 bytes, and its error names the index, not the #tag.
     const long = l.tag.find((t) => [...t].length > 100);
     if (long) {
       throw new HTTPException(400, {
@@ -3711,11 +3746,13 @@ const createPost = async (
     usrs = l.usr;
   }
 
-  // A row that ingestMsg refuses is this author's input, e.g. a URL whose host is too long to index.
-  const ingest = (...args: Parameters<typeof ingestMsg>) =>
-    ingestMsg(...args).catch((e) => {
-      throw e instanceof DhtReject ? new HTTPException(400, { message: e.message }) : e;
-    });
+  // A row that ingestMsg or the direct insert refuses is this author's input, e.g. a URL host too long to index.
+  const refuse = (err: unknown): never => {
+    const e = asReject(err, "this post");
+    if (!(e instanceof DhtReject)) throw e;
+    if (parentGone(e.cause)) throw new HTTPException(404, { message: "Parent post not found." });
+    throw new HTTPException(400, { message: e.message });
+  };
 
   if (pid && prm && body === "flag") {
     if (prm.created_by === author)
@@ -3723,7 +3760,7 @@ const createPost = async (
     if (prm.prm_hash) {
       // signed post -> sign a flag row; ingestMsg recomputes c_flags from distinct flaggers
       const key = await ensureKey(author);
-      await ingest(await signRow("flag", nowSec(), { target: prm.prm_hash }, key.priv, key.pub));
+      await ingestMsg(await signRow("flag", nowSec(), { target: prm.prm_hash }, key.priv, key.pub)).catch(refuse);
     } else {
       // One statement, so two concurrent flags by one user cannot both pass the "not yet a flagger" test.
       await sql`update com set c_flags = c_flags + 1, flaggers = array_append(flaggers, ${author}::citext)
@@ -3741,16 +3778,16 @@ const createPost = async (
     const key = await ensureKey(author);
     const payload = buildMsg({ parent: parentHash ?? undefined, tags, orgs, usrs, body });
     const row = await signRow("msg", nowSec(), payload, key.priv, key.pub);
-    const { cid } = await ingest(row, { parentCid: pid ? +pid : null, comTags: tags });
+    const { cid } = await ingestMsg(row, { parentCid: pid ? +pid : null, comTags: tags }).catch(refuse);
     if (cid == null) throw new HTTPException(500, { message: "post was logged but its com projection is missing." });
     cm = { cid };
   } else {
     const { mentions, links, domains, thumb } = await deriveBody(body, !pid);
-    [cm] = await sql`
+    [cm] = await sql<{ cid: number }[]>`
       insert into com (parent_cid, created_by, body, tags, orgs, usrs, mentions, links, thumb, domains)
       values (${pid}, ${author}, ${body}, ${tags}, ${orgs}, ${usrs}, ${mentions}, ${links}, ${thumb}, ${domains})
       on conflict (parent_cid, created_by, body) where char_length(body) = 1 do nothing
-      returning cid`;
+      returning cid`.catch(refuse);
     // No row back: a concurrent click by the same user already stored this reaction (com_reaction_once).
     if (!cm) {
       const [twin] = await sql<{ cid: number }[]>`
@@ -4512,10 +4549,10 @@ export const beat = async (name: string) => {
 
 const count = async (q: PromiseLike<{ n: number }[]>) => (await q)[0].n;
 
-// Each grade is actual / threshold, never clamped: 45 means 45 times the bar. A ceiling is threshold / actual.
 // When the deploy check first saw GitHub's main ahead of the running commit. A deploy restarts ding and clears it.
 let deployBehindSince: number | null = null;
 
+// Each grade is actual / threshold, never clamped: 45 means 45 times the bar. A ceiling is threshold / actual.
 const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
   {
     cond: "Every bot in bots/mod.ts except reddit and hmmm finished a run in the past hour.",

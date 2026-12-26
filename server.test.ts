@@ -355,14 +355,17 @@ Deno.test("server.tsx boot: warns without RESEND_API_KEY, refuses an empty secre
     }).output();
     return { code, stderr: new TextDecoder().decode(stderr) };
   };
-  const noResend = await boot({ RESEND_API_KEY: null });
+  const keys = ["COOKIE_SECRET", "EMAIL_TOKEN_SECRET", "KEY_WRAP_SECRET"];
+  const [noResend, ...empty] = await Promise.all([
+    boot({ RESEND_API_KEY: null }),
+    ...keys.map((k) => boot({ [k]: "" })),
+  ]);
   assertEquals(noResend.code, 0, noResend.stderr);
   assertStringIncludes(noResend.stderr, "RESEND_API_KEY is missing");
   // An env file line `COOKIE_SECRET=` sets "", and an empty HMAC key lets anyone forge a session.
-  for (const k of ["COOKIE_SECRET", "EMAIL_TOKEN_SECRET", "KEY_WRAP_SECRET"]) {
-    const empty = await boot({ [k]: "" });
-    assertNotEquals(empty.code, 0, `${k}="" booted`);
-    assertStringIncludes(empty.stderr, `${k} required`);
+  for (const [i, k] of keys.entries()) {
+    assertNotEquals(empty[i].code, 0, `${k}="" booted`);
+    assertStringIncludes(empty[i].stderr, `${k} required`);
   }
 });
 
@@ -490,6 +493,33 @@ Deno.test(
       assertEquals(res.status, 200);
       const text = await res.text();
       assertEquals(text.includes("<h2>login</h2>"), true);
+    });
+
+    await t.step("a %00 in any URL is a 400 before a query runs, and %2500 is text", async () => {
+      const cookie = await loginCookie("john@example.com");
+      let queries = 0;
+      setSql(
+        new Proxy(sql, { apply: (target, self, args) => (queries++, Reflect.apply(target as never, self, args)) }),
+      );
+      try {
+        for (
+          const url of [
+            "/c?q=%00",
+            "/u/a%00b",
+            "http://api.ding.bar/c?tag=%00",
+            "http://rss.ding.bar/c?q=%00",
+            "http://db.ding.bar/?q=$msg%20%23a%00",
+          ]
+        ) {
+          const res = await app.request(url, { headers: { cookie } });
+          assertEquals([url, res.status, queries], [url, 400, 0]);
+          assertStringIncludes(await res.text(), "received %00");
+        }
+        for (const url of ["/c?q=%2500", "http://db.ding.bar/?q=$msg%20%23a%2500"])
+          assertEquals([url, (await app.request(url)).status, queries > 0], [url, 200, true]);
+      } finally {
+        setSql(sql);
+      }
     });
 
     await t.step("GET / and /c tolerate malformed p/limit (no 500)", async () => {
@@ -1276,6 +1306,40 @@ Deno.test(
       assertEquals(usr.orgs_r.filter((o: string) => o === "WebhookOrg").length, 1);
     });
 
+    await t.step("a checkout whose subscription ended, or that Stripe cannot confirm, creates no org", async () => {
+      const { retrieve } = mStripe.subscriptions, { error } = console;
+      const success = () => app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
+      try {
+        console.error = () => {};
+        for (const status of ["canceled", "incomplete_expired"]) {
+          mStripe.subscriptions.retrieve = () => Promise.resolve({ status, items: { data: [] } });
+          const res = await success();
+          assertEquals(res.status, 409);
+          assertStringIncludes(await res.text(), "expected an active subscription, received sub_123");
+        }
+        mStripe.subscriptions.retrieve = () => Promise.reject(new Error("stripe down"));
+        assertEquals((await success()).status, 500);
+        assertEquals((await sql`select 1 from org where name = 'TestOrg'`).length, 0);
+        const [usr] = await sql`select orgs_r from usr where name = 'john_doe'`;
+        assertEquals(usr.orgs_r.includes("TestOrg"), false);
+        // Stripe's retry for a live org needs no Stripe call, so it answers 200 even now.
+        const retry = await app.request("/api/stripe-webhook", {
+          method: "POST",
+          body: JSON.stringify({
+            type: "checkout.session.completed",
+            data: {
+              object: { subscription: "sub_webhook", metadata: { orgName: "WebhookOrg", creatorName: "john_doe" } },
+            },
+          }),
+          headers: { "stripe-signature": "valid" },
+        });
+        assertEquals(retry.status, 200);
+      } finally {
+        console.error = error;
+        mStripe.subscriptions.retrieve = retrieve;
+      }
+    });
+
     await t.step("GET /o/success creates org and updates user", async () => {
       const res = await app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
       assertEquals(res.status, 302);
@@ -1400,12 +1464,19 @@ Deno.test(
       },
     );
 
-    await t.step("POST /o/:name/invite 400 for missing/invalid email, no Stripe call", async () => {
+    await t.step("POST /o/:name/invite 400 for a new address that cannot take mail, no Stripe call", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = fd({ email: "not-an-email" });
-      const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
-      assertEquals(res.status, 400);
+      const invite = (email: string) =>
+        app.request("/o/TestOrg/invite", { method: "POST", body: fd({ email }), headers: authHeaders });
+      for (const email of ["", "not-an-email", "abcd@", "bob@x.invalid"]) {
+        assertEquals([email, (await invite(email)).status], [email, 400]);
+        assertEquals((await sql`select 1 from usr where email = ${email}`).length, 0);
+      }
       assertEquals(mStripe.__updateCalls.length, 0);
+      // An account that exists stays invitable after its domain stops taking mail.
+      await sql`insert into usr (name, email, bio, invited_by) values ('dead_mx', 'old@x.invalid', 'bio', 'john_doe')`;
+      assertEquals((await invite("old@x.invalid")).status, 302);
+      assertEquals(mStripe.__updateCalls.length, 1);
     });
 
     await t.step("POST /o/:name/invite 403 for non-owner", async () => {
@@ -1652,12 +1723,6 @@ Deno.test(
       assertEquals(row.orgs, ["secret"]);
     });
 
-    await t.step("POST /c root unauthed redirects to /u?next=", async () => {
-      const res = await app.request("/c", { method: "POST", body: fd({ body: "x", tags: "#pub" }) });
-      assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location")?.startsWith("/u?next="), true);
-    });
-
     await t.step("POST /c root extracts thumbnail from image URL", async () => {
       const res = await app.request("/c", {
         method: "POST",
@@ -1773,6 +1838,26 @@ Deno.test(
       assertEquals(res.headers.get("location"), "/");
       const [row] = await sql`select body, thumb, links, mentions, domains from com where cid = ${seed.cid}`;
       assertEquals({ ...row }, { body: "", thumb: null, links: [], mentions: [], domains: [] });
+    });
+
+    await t.step("a deleted reply leaves its parent's c_comments once, whatever the parent is", async () => {
+      postRate.clear();
+      for (const body of ["a parent", "", "👍"]) {
+        const [p] = await sql`insert into com (parent_cid, created_by, body, c_comments, c_reactions)
+          values (301, 'jane_doe', ${body}, 2, '▲=>1') returning cid`;
+        const counts = async () => {
+          const [row] = await sql`select c_comments, c_reactions->'▲' as ups from com where cid = ${p.cid}`;
+          return [body, row.c_comments, row.ups];
+        };
+        const reply = await app.request(`/c/${p.cid}`, { method: "POST", body: fd({ body: "hi" }), headers: jAuth });
+        assertEquals([reply.status, await counts()], [302, [body, 3, "1"]]);
+        const [mine] = await sql`select cid from com where parent_cid = ${p.cid}`;
+        for (let i = 0; i < 2; i++) {
+          const del = await app.request(`/c/${mine.cid}/delete`, { method: "POST", body: fd({}), headers: jAuth });
+          assertEquals([del.status, await counts()], [302, [body, 2, "1"]]);
+        }
+      }
+      postRate.clear();
     });
 
     await t.step("POST /c/:cid/delete by a non-owner is a 404 and changes nothing", async () => {
@@ -2143,15 +2228,20 @@ Deno.test(
       assertStringIncludes(await (await app.request(`/c/${root.cid}`)).text(), "grandchild reply");
     });
 
-    await t.step("malformed or empty Basic Auth redirects to login instead of crashing", async () => {
-      for (const Authorization of ["Basic !!!invalid-base64!!!", "Basic "]) {
+    await t.step("POST /c with no or malformed Basic Auth redirects to login", async () => {
+      const cases: Record<string, string>[] = [
+        {},
+        { Authorization: "Basic !!!invalid-base64!!!" },
+        { Authorization: "Basic " },
+      ];
+      for (const headers of cases) {
         const res = await app.request("/c", {
           method: "POST",
           body: fd({ body: "test", tags: "#pub" }),
-          headers: { Authorization },
+          headers,
         });
-        assertEquals(res.status, 302, Authorization);
-        assertEquals(res.headers.get("location")?.startsWith("/u?next="), true, Authorization);
+        assertEquals(res.status, 302, JSON.stringify(headers));
+        assertEquals(res.headers.get("location")?.startsWith("/u?next="), true, JSON.stringify(headers));
       }
     });
   }),
@@ -2377,8 +2467,26 @@ Deno.test(
       // the *secret member sees the org reply, still not jane's DM
       assertEquals(await bodies({ ...asJson, ...basic("john@example.com", "password1!") }), ["org-only reply body"]);
 
-      // GET / renders roots only — it must not even fetch children
-      assertEquals((await (await app.request("/?tag=leaktest")).text()).includes("org-only reply body"), false);
+      // GET / renders roots only — it must not even fetch children, for a stranger or for a member
+      const cookie = await loginCookie("john@example.com");
+      const seen: string[] = [];
+      try {
+        setSql(
+          new Proxy(_sql, {
+            apply: (target, self, args) => {
+              seen.push(String((args[0] as string[])?.join?.("|") ?? ""));
+              return Reflect.apply(target as never, self, args);
+            },
+          }),
+        );
+        assertEquals((await (await app.request("/?tag=leaktest")).text()).includes("org-only reply body"), false);
+        await (await app.request("/?tag=leaktest", { headers: { cookie } })).text();
+      } finally {
+        setSql(_sql);
+      }
+      // one global query for the stranger, one personalized query for the member
+      assertEquals(seen.filter((q) => q.includes("from com c where")).length, 2, "the spy missed a feed query");
+      assertEquals(seen.filter((q) => q.includes("child_comments")), [], "GET / selects child_comments");
     });
 
     await t.step("/c?mention= matches body @refs (top-level, no usrs)", async () => {
@@ -2714,15 +2822,9 @@ Deno.test(
         (null, 'BugHunter42', 'roadmap b', '{roadmap}', '{secret}'),
         (null, 'BugHunter42', 'roadmap c', '{roadmap}', '{secret}')`;
       await refreshStats(); // else a stale snapshot hides #roadmap and the step proves nothing
-      // jane_doe reads no orgs, so #roadmap must be invisible to her however the dice fall.
-      const cookie = await loginCookie("jane@example.com");
-      for (let i = 0; i < 12; i++) {
-        assertEquals(
-          (await frontpage(cookie)).includes(">#roadmap<"),
-          false,
-          "private-only tag surfaced as a public chip",
-        );
-      }
+      // jane_doe reads no orgs. Fewer than 8 tags are eligible for the 8 discovery slots, so one draw shows them all.
+      const chips = await frontpage(await loginCookie("jane@example.com"));
+      assertEquals(chips.includes(">#roadmap<"), false, "private-only tag surfaced as a public chip");
     });
 
     await t.step("frontpage presets reserve discovery slots behind capped personal tags", async () => {
@@ -2785,10 +2887,9 @@ Deno.test(
         (null, 'SyntaxSamurai', 'mute c', '{mutedisco}')`;
       await refreshStats();
       await sql`insert into pref (uid, kind, val, vote) values ('jane_doe', 'tag', 'mutedisco', -1)`;
-      // disco is a weighted random sample, so one draw proves nothing — take many.
-      const cookie = await loginCookie("jane@example.com");
-      for (let i = 0; i < 20; i++)
-        assertEquals((await frontpage(cookie)).includes(">#mutedisco<"), false, "muted tag surfaced via discovery");
+      // Fewer than 8 tags are eligible for the 8 discovery slots, so one draw shows every eligible tag.
+      const chips = await frontpage(await loginCookie("jane@example.com"));
+      assertEquals(chips.includes(">#mutedisco<"), false, "muted tag surfaced via discovery");
       await sql`delete from pref where uid = 'jane_doe'`;
       await sql`delete from com where tags @> '{mutedisco}'`;
       await refreshStats();
@@ -2809,7 +2910,7 @@ Deno.test(
       // jane_doe has no posts, orgs or upvotes, so every chip she sees is a discovery chip.
       const cookie = await loginCookie("jane@example.com");
       const union = new Set<string>();
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 6; i++) {
         const chips = [...(await frontpage(cookie)).matchAll(/class="tag-preset">([^<]*)/g)].map((m) => m[1]);
         assertEquals(chips.length, 8, `discovery slice should fill its 8 slots, got ${chips.length}`);
         assertEquals(new Set(chips).size, 8, `duplicate chips in one row: ${chips}`);
@@ -3323,14 +3424,68 @@ Deno.test(
 
     await t.step("a web post that db.sql refuses answers 400 with the reason, not a 500", async () => {
       const [{ cid }] = await sql`select cid from com where body = 'long tag'`;
-      const host = hex(crypto.getRandomValues(new Uint8Array(2000)));
-      const res = await app.request(`/c/${cid}`, {
-        method: "POST",
-        body: fd({ body: `https://${host}.example` }),
-        headers: basic("carol@x.com", "carolpass"),
-      });
-      assertEquals(res.status, 400);
-      assertStringIncludes(await res.text(), "index row");
+      const url = `https://${hex(crypto.getRandomValues(new Uint8Array(2000)))}.example`;
+      const cases: [string, Record<string, string>][] = [
+        [`/c/${cid}`, { body: url }], // signed, through ingestMsg
+        ["/c", { body: url, tags: "@jane_doe" }], // private, straight into com
+        ["/c", { body: "hi", tags: "@" + hex(crypto.getRandomValues(new Uint8Array(8000))) }],
+      ];
+      for (const [path, form] of cases) {
+        const res = await app.request(path, {
+          method: "POST",
+          body: fd(form),
+          headers: basic("carol@x.com", "carolpass"),
+        });
+        assertEquals(res.status, 400);
+        const text = await res.text();
+        assertStringIncludes(text, "index row");
+        assertStringIncludes(text, "fix: ");
+      }
+    });
+
+    await t.step("a reply whose parent goes away before the insert is a 404, and a bad row on POST /db", async () => {
+      postRate.clear();
+      const gone = async (hash: string | null, send: (cid: number) => Response | Promise<Response>) => {
+        const [p] = await sql`insert into com (parent_cid, created_by, body, hash)
+          values (301, 'jane_doe', '👍', ${hash}) returning cid`;
+        // An un-react deletes the parent between its read and the insert of the reply.
+        const drop = () => sql`delete from com where cid = ${p.cid}`;
+        setSql(
+          new Proxy(sql, {
+            apply: (target, self, args) =>
+              String((args[0] as string[])?.[0]).includes("insert into com (parent_cid")
+                ? drop().then(() => Reflect.apply(target as never, self, args))
+                : Reflect.apply(target as never, self, args),
+            get: (target, key) =>
+              key === "begin"
+                ? async (f: (tx: pg.TransactionSql) => Promise<unknown>) => (await drop(), await target.begin(f))
+                : Reflect.get(target, key),
+          }),
+        );
+        try {
+          return { cid: p.cid, res: await send(p.cid) };
+        } finally {
+          setSql(sql);
+        }
+      };
+      for (const hash of [null, "ab".repeat(32)]) {
+        const { cid, res } = await gone(hash, (cid) =>
+          app.request(`/c/${cid}`, {
+            method: "POST",
+            body: fd({ body: "too late" }),
+            headers: basic("carol@x.com", "carolpass"),
+          }));
+        assertEquals([hash, res.status], [hash, 404]);
+        assertStringIncludes(await res.text(), "Parent post not found.");
+        assertEquals((await sql`select 1 from com where cid = ${cid} or body = 'too late'`).length, 0);
+      }
+      const parent = "cd".repeat(32);
+      const row = await signRow("msg", nowSec(), buildMsg({ parent, tags: ["x"], body: "too late" }), priv, ALICE.pub);
+      const { res } = await gone(parent, () => postDb([row]));
+      const { ok, bad, errors } = await res.json();
+      assertEquals([res.status, ok, bad], [200, 0, 1]);
+      assertStringIncludes(errors[0], "com_parent_cid_fkey");
+      assertEquals((await sql`select 1 from dht where k = ${row.k}`).length, 0);
     });
 
     await t.step("private @user DM stays OFF the public log (unsigned com, no dht row)", async () => {

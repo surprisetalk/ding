@@ -83,7 +83,7 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
   503. A check that throws or runs over 5s grades 0.
 - snitch runs `deno task status` hourly. ding keeps no status history.
 - `beat(name)` records the last time X happened. Every cron and every finished bot beats.
-- Run `migrate.sql` before a deploy. Crons write `beat`.
+- Run `migrate.sql` before a deploy.
 
 ## Testing
 

@@ -142,7 +142,7 @@ Supported: `_italic_`, `**bold**`, `` `code` ``, `[text](https://...)`, `# headi
   409. `uploadToR2` overwrites by default, because bots reuse keys (`clipart-<date>.svg`).
 - Bare or linked `.mp4`/`.webm` URLs render as muted looping autoplay `<video class="pre-img">` above the link. No
   transcoding. `POST /i` accepts the same extensions (`IMG_EXT_RE`/`MIME_BY_EXT`). `resolveThumbnail` skips video URLs.
-- `/c/:cid` fetches two levels of comments. The feed (`/`) stays one level deep.
+- `/c` and `/c/:cid` fetch two levels of comments. `/` renders roots only.
 
 ## account hub (/u)
 
@@ -187,11 +187,13 @@ prefills the bare link and shows the reason.
   On refusal (SVG, over 25 MB, dead or private host) the client adds the original link. Refusals answer one generic
   line. The detail goes to the log. A copy counts against `postRate`. The button keeps the copy in `data-mirror`.
 - The tagger is one Haiku call (`claude()`, 3s, temperature 0) after Readability. It picks only candidates: the top 150
-  `stat_tag` tags plus the viewer's ▲ tags, minus ▼ tags. It drops and logs other words. It never picks `*org` or
-  `@user`. A failure leaves the labels to the viewer and logs `tags not suggested`.
+  `stat_tag` tags by `human_posts` (at least 2), the viewer's 50 latest public tags, the 30 tags humans use most on the
+  same ~domain, and the viewer's ▲ tags, minus ▼ tags. It drops and logs other words. It never picks `*org` or `@user`.
+  A failure leaves the labels to the viewer and logs `tags not suggested`.
 - `taggerCap.perDay` (200) caps Haiku calls per UTC day. Each call upserts the `spend` row `(day, 'tagger', n)`. `n`
   over the cap throws `daily cap of N Haiku calls reached` into that catch. `/status` grades today's row.
-- A brand-new tag is not a candidate until `refreshStats` runs.
+- A brand-new tag is not a candidate until `refreshStats` runs, unless the viewer or the domain already uses it, or the
+  viewer ▲'d it.
 
 ### fetchPublic
 
@@ -229,9 +231,10 @@ and no forms. The empty state links `/?www=<domain>`. A bad `?url=` returns 400 
   - `hash`/`author_id`/`sig`/`parent_hash`/`t` carry the signed DHT identity. `created_by` is null for foreign authors
     (rendered by short hash).
 - `dht`: the signed, content-addressed log. It is append-only, except that a key's newer `peer` row deletes its older
-  ones. It is the source of truth. `com`/`usr`/`org` are a rebuildable projection. `seq` (local arrival order) is the
-  replication cursor and the drain order. `seen_at` (local arrival time) only serves the `?t=` filter. Neither is the
-  signed `ts`.
+  ones. Public signed posts and their flags are also projected into `com`. `usr`, `org`, reactions, private posts from
+  the web and replies to legacy posts are not rebuilt from it, and no code rebuilds any table from `dht`, so back up the
+  whole database. `seq` (local arrival order) is the replication cursor and the drain order. `seen_at` (local arrival
+  time) only serves the `?t=` filter. Neither is the signed `ts`.
 
 ## dht (decentralization)
 
@@ -268,10 +271,10 @@ http  ding.bar/key                           # download your custodial key (POST
   posts keep the name-based `flaggers` array.
 - `usr`/`org` registers: signed rows `{name, bio, links[]}` (org adds `members[]`).
 - Private content uses auth-gated delivery, not e2e encryption. `@user` DMs and `*org` posts enter the log with
-  id-scoped `usrs`/`orgs`. `ingestMsg` accepts them. The `GET /db` drain is default-deny: public rows, plus the DMs of
-  an id and the `*org` rows of orgs whose signed `members` register lists it, for a subscriber that proves a key via a
-  single-use challenge (`GET /db/challenge`, then `Authorization: Ding <pubkey> <nonce> <sig>`). A DM projects to
-  `com.usrs` as local names, or the raw id for a non-local recipient, never `'{}'`. `*org` content is dht-only.
+  id-scoped `usrs`/`orgs`. `ingestMsg` accepts them. The `db.ding.bar` drain is default-deny: public rows, plus the DMs
+  of an id and the `*org` rows of orgs whose signed `members` register lists it, for a subscriber that proves a key via
+  a single-use challenge (`GET db.ding.bar/challenge`, then `Authorization: Ding <pubkey> <nonce> <sig>`). A DM projects
+  to `com.usrs` as local names, or the raw id for a non-local recipient, never `'{}'`. `*org` content is dht-only.
 - Checkmarks: issuer-signed `mark` rows endorse a subject id with a TTL'd claim (`buildMark`, no PII). The renderer
   shows a ✓ when a non-expired identity mark (`email`/`payment`/`human`) from `DING_ORG_PK` targets the author's
   `author_id` (`checkedCol`).
@@ -281,8 +284,8 @@ http  ding.bar/key                           # download your custodial key (POST
   when `DENO_DEPLOYMENT_ID` is set. The in-server cron passes a `sink` so marks go through `ingestMsg` directly.
   `deno task checkmark` runs standalone and POSTs over HTTP. `Deno.cron` needs `unstable: ["cron"]` in `deno.json`.
   `bots/checkmark.test.ts` mocks DNS and fetch.
-- Replication (pull): `dht.seq bigserial` is the local arrival order. `GET /db?after=<seq>` is keyset pagination, and
-  returns the next `seq` in the `X-Ding-Cursor` header. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
+- Replication (pull): `dht.seq bigserial` is the local arrival order. `GET db.ding.bar/?after=<seq>` is keyset
+  pagination, and returns the next `seq` in the `X-Ding-Cursor` header. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
   `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
   rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
@@ -290,14 +293,14 @@ http  ding.bar/key                           # download your custodial key (POST
   `publishPeer` announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts
   hourly. Each node keeps only the newest `peer` row of a key. `node.tsx` fetches a discovered peer through
   `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
-- WebSocket live-tail: `ws://…/db?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
+- WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows
   only. Short-poll `replicate` stays the default. When a NOTIFY'd row cannot be read, the server closes every subscriber
   with 1011, and each reconnects from its last cursor. The tests stub `sql.listen`, because the test database has no
   LISTEN/NOTIFY.
-- `POST /db` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory. `ingestMsg`
-  takes a post-verify `gate(pubkey)` hook.
+- `POST db.ding.bar` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory.
+  `ingestMsg` takes a post-verify `gate(pubkey)` hook.
 - Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after
   production has it.
 - DHT secrets live in `/var/lib/ding/env` on pc (`KEY_WRAP_SECRET`, `DING_ORG_PK`, `DING_ORG_SK`, `DING_DB`). Run
@@ -319,9 +322,10 @@ http  ding.bar/key                           # download your custodial key (POST
 - Dedup is windowed. `getPostedUrls` defaults to `DEDUP_WINDOW_MS` (30 days). `getAnsweredCids`, `getReactedCids` and
   `myRecent` walk the bot's rows of the last `MAX_AGE_MS` (4 hours), because bots act only on fresh posts. A walk past
   50 pages of 100 throws. `com.links` holds internal cids, so no index answers exact-URL dedup.
-- Bots talk to the database. `Api` carries `feed`/`post`/`users`, injected by `botApi()` and backed by
-  `feedPosts`/`createPost`/`verifiedUsers`. Standalone runs need `DATABASE_URL`. Basic Auth costs a bcrypt comparison in
-  Postgres, so `botApi` does one per bot per run and resolves the real `usr.name`.
+- Bots talk to the database. `Api` carries `feed`/`post`/`users`/`posted`, injected by `botApi()` and backed by
+  `feedPosts`/`createPost`/`verifiedUsers` and, for `posted`, a query over the bot's own posts. Standalone runs need
+  `DATABASE_URL`. Basic Auth costs a bcrypt comparison in Postgres, so `botApi` does one per bot per run and resolves
+  the real `usr.name`.
 - `createPost` validates its input for every caller: a blank body, a NUL byte, or a non-int parent id is a 4xx. A reply
   in a DM thread adds the parent's author to `usrs`. A legacy flag is one
   `update ... where not (author = any(flaggers))`.
