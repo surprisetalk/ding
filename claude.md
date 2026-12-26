@@ -19,7 +19,7 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
 ## Architecture
 
 - `server.tsx`: Hono, postgres.js, server-rendered JSX, Resend. Sections: IMPORTS, TYPES, CONSTANTS & HELPERS, LABEL
-  PARSING, EMAIL TOKEN, POSTGRES, DHT, RESEND, STRIPE, COMPONENTS, HONO.
+  PARSING, EMAIL TOKEN, POSTGRES, DHT, RESEND, STRIPE, COMPONENTS, HONO, BOT FLEET, STATUS.
 - `dht.ts`: signing and canonical serialization. Server, CLI, node, and tests import it.
 - `ding.ts`: CLI. `node.tsx`: replica node. `bots.ts`, `bots/`: bots. `db.sql`: schema. `public/client.js`: client JS,
   served statically.

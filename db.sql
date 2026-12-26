@@ -126,7 +126,6 @@ create table dht (
   usrs     text[] not null default '{}',            -- msg delivery scope: @recipient ids
   members  text[] not null default '{}',            -- org register: the member ids (for *org delivery gating)
   target   text,                                    -- flag/mark subject (id or content hash)
-  flagged  boolean not null default false,          -- set when >=3 distinct flagger pubkeys target k
   seen_at  timestamptz not null default current_timestamp
 );
 create unique index dht_seq_idx on dht (seq);
@@ -172,7 +171,8 @@ create materialized view stat_domain as
 select d.domain,
   count(*) filter (where r.body = '▲')::int as ups_received,
   count(*) filter (where r.body = '▼')::int as downs_received
-from (select unnest(domains) as domain, cid from com where domains <> '{}') d
+from (select unnest(domains) as domain, cid from com
+       where domains <> '{}' and parent_cid is null and orgs = '{}' and usrs = '{}') d
 join com r on r.parent_cid = d.cid and char_length(r.body) = 1
 group by d.domain;
 

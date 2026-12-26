@@ -127,7 +127,7 @@ Both surfaces render as `.tag-preset` chips.
 - `refresh_score` ranks against a snapshot up to 10 minutes old. A new tag or domain earns no reputation until the next
   tick.
 - Both are readable by strangers. They filter to public root posts (`orgs = '{}' and usrs = '{}'`) and never use
-  `visibleTo`. Private posts do not count in `tag_ups`/`tag_downs`.
+  `visibleTo`. Private posts and replies do not count in `tag_ups`/`tag_downs` or `domain_ups`/`domain_downs`.
 
 ## body formatting
 
@@ -264,8 +264,8 @@ http  ding.bar/key                           # download your custodial key (POST
   checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`.
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
-  (the `[flagged]` suppression), and sets `dht.flagged` at the threshold. `ding flag <hash>` and the web flag button on
-  signed posts emit them. Legacy unsigned posts keep the name-based `flaggers` array.
+  (the `[flagged]` suppression). `ding flag <hash>` and the web flag button on signed posts emit them. Legacy unsigned
+  posts keep the name-based `flaggers` array.
 - `usr`/`org` registers: signed rows `{name, bio, links[]}` (org adds `members[]`).
 - Private content uses auth-gated delivery, not e2e encryption. `@user` DMs and `*org` posts enter the log with
   id-scoped `usrs`/`orgs`. `ingestMsg` accepts them. The `GET /db` drain is default-deny: public rows, plus the DMs of
@@ -286,10 +286,10 @@ http  ding.bar/key                           # download your custodial key (POST
   `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
   rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
-- Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them. `publishPeer`
-  announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts hourly. Each node
-  keeps only the newest `peer` row of a key. `node.tsx` fetches a discovered peer through `fetchPublic`, so only
-  `BOOTSTRAP` may be on a private address.
+- Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them, newest first.
+  `publishPeer` announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts
+  hourly. Each node keeps only the newest `peer` row of a key. `node.tsx` fetches a discovered peer through
+  `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
 - WebSocket live-tail: `ws://…/db?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows

@@ -558,12 +558,11 @@ const ingestMsg = async (
     }
     await tx`select pg_notify('dht', ${k})`; // wake any live WS subscriber (fires on commit; it skips a deleted row)
     if (kind === "flag" && target) {
-      // count DISTINCT flagger pubkeys (replay-/sybil-resistant), mirror onto the
-      // projected com row's c_flags, and mark the target row at the threshold.
+      // count DISTINCT flagger pubkeys (replay-/sybil-resistant) and mirror onto the
+      // projected com row's c_flags.
       const [{ n }] =
         await tx`select count(distinct pubkey)::int as n from dht where kind = 'flag' and target = ${target}`;
       await tx`update com set c_flags = ${n} where hash = ${target}`;
-      if (n >= FLAG_THRESHOLD) await tx`update dht set flagged = true where k = ${target}`;
     }
     if (kind !== "msg") return { cid: null, isNew: true, scoreTarget: null as number | null };
     // *org content is dht-only for now (the web org UI stays on the local name-based ACL).
@@ -577,7 +576,6 @@ const ingestMsg = async (
     // Backfill suppression from any flag rows that arrived before this msg (out-of-order ingest).
     const [{ fn }] = await tx`select count(distinct pubkey)::int as fn from dht where kind = 'flag' and target = ${k}`;
     if (fn > 0) await tx`update com set c_flags = ${fn} where cid = ${cm.cid}`;
-    if (fn >= FLAG_THRESHOLD) await tx`update dht set flagged = true where k = ${k}`;
     if (parentCid != null) await bumpCounts(tx, parentCid, body);
     return { cid: cm.cid, isNew: true, scoreTarget: parentCid ?? cm.cid };
   }).catch((e) => {
@@ -813,7 +811,9 @@ export const replicate = async (
   return res.headers.get("x-ding-cursor") ?? cursor;
 };
 
-// Gossip discovery: read peer rows from a node to learn other nodes' dialable origins.
+// Gossip discovery: read peer rows from a node to learn other nodes' dialable origins, newest first.
+// NOTE: The drain is oldest first, and a live peer announces hourly, so its row is among the newest. node.tsx mirrors
+// the first few. Alternative: keep the drain order. It resists new keys that grab a slot, but dead peers hold every slot.
 export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[]; serves: string[] }[]> => {
   const res = await fetch(`${bootstrap}/?q=$peer`, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {
@@ -833,7 +833,7 @@ export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[];
     if (!strs(r.ips) || !strs(r.serves))
       throw new Error(`${src}: expected a peer row with string arrays ips and serves, received ${l.slice(0, 80)}`);
     return { ips: r.ips as string[], serves: r.serves as string[] };
-  });
+  }).reverse();
 };
 
 // Announce this node's dialable origins + the queries it serves, so others can find us.
@@ -3661,11 +3661,21 @@ const createPost = async (
       const [existing] =
         await sql`select cid from com where parent_cid = ${pid} and created_by = ${author} and body = ${body} and char_length(body) = 1 limit 1`;
       if (existing) {
-        // One statement: the decrement runs only if this request deleted the reaction, so a double-click un-react
-        // cannot subtract twice. The body test skips a row that /c/:cid/delete blanked and subtracted meanwhile.
-        await sql`with del as (delete from com where cid = ${existing.cid} and body = ${body} returning 1)
-          update com set c_reactions = c_reactions || hstore(${body}, greatest(coalesce((c_reactions->${body})::int,0)-1, 0)::text)
-          where cid = ${pid} and exists (select 1 from del)`;
+        // The lock comes first: a double-click un-react then finds no row, so it cannot subtract twice. The body test
+        // skips a row that /c/:cid/delete blanked and subtracted meanwhile. The lock also holds off new replies, and the
+        // second statement sees each reply that committed before it.
+        // NOTE: A reaction with replies turns blank, and any other is deleted. Alternative: blank every one. The inbox,
+        // its badge, and ?replies_to= would then list each un-react as a deleted reply.
+        await sql.begin(async (tx) => {
+          const [held] = await tx`select 1 from com where cid = ${existing.cid} and body = ${body} for update`;
+          if (!held) return;
+          await tx`
+            with replied as (select exists (select 1 from com where parent_cid = ${existing.cid}) as yes),
+            blank as (update com set body = '' where cid = ${existing.cid} and (select yes from replied)),
+            gone as (delete from com where cid = ${existing.cid} and not (select yes from replied))
+            update com set c_reactions = c_reactions || hstore(${body}, greatest(coalesce((c_reactions->${body})::int,0)-1, 0)::text)
+            where cid = ${pid}`;
+        });
         await refreshScores(pid);
         return { kind: "unreacted", parentCid: +pid, grandparent: prm.prm_parent };
       }
@@ -3680,6 +3690,15 @@ const createPost = async (
           }. fix: add a #tag.`,
       });
     }
+    // A private post skips ingestMsg, so without this a #tag too long for com_tags_idx is a 500 there.
+    const long = l.tag.find((t) => [...t].length > 100);
+    if (long) {
+      throw new HTTPException(400, {
+        message: `A #tag is too long. expected: at most 100 characters. received: ${[...long].length}, in "#${
+          [...long].slice(0, 20).join("")
+        }…". source: the labels. fix: shorten the #tag.`,
+      });
+    }
     tags = l.tag;
     // parseLabels lowercases *org, and visibleTo compares the stored spelling.
     orgs = l.org.map((t) => {
@@ -3690,7 +3709,7 @@ const createPost = async (
     usrs = l.usr;
   }
 
-  // A row that ingestMsg refuses is this author's input, e.g. a #tag too long to index.
+  // A row that ingestMsg refuses is this author's input, e.g. a URL whose host is too long to index.
   const ingest = (...args: Parameters<typeof ingestMsg>) =>
     ingestMsg(...args).catch((e) => {
       throw e instanceof DhtReject ? new HTTPException(400, { message: e.message }) : e;

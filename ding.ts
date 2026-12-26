@@ -32,7 +32,8 @@ const die = (msg: string): never => {
 
 const loadKey = async (): Promise<{ priv: CryptoKey; pub: string }> => {
   try {
-    await Deno.chmod(KEY_PATH, 0o600); // the mode below applies only to a new file, and older CLIs set none
+    // The mode below applies only to a new file, and older CLIs set none. A read-only mount refuses even a no-op chmod.
+    if ((await Deno.stat(KEY_PATH)).mode! & 0o077) await Deno.chmod(KEY_PATH, 0o600);
     const { jwk, pubkey } = JSON.parse(await Deno.readTextFile(KEY_PATH));
     return { priv: await importPriv(jwk), pub: pubkey };
   } catch (e) {
@@ -70,8 +71,19 @@ const send = async (row: Row) => {
   const text = await res.text();
   if (!res.ok) return die(`POST ${DB} → ${res.status}: ${text}`);
   // The node returns 200 with {ok,bad,errors} even for rejected rows — fail loudly.
-  const r = JSON.parse(text);
-  if (r.bad > 0 || r.ok === 0) return die(`node rejected the row: ${(r.errors ?? []).join("; ") || text}`);
+  let ok: unknown;
+  try {
+    ok = JSON.parse(text)?.ok;
+  } catch {
+    // The check below rejects a body that is not JSON.
+  }
+  if (ok !== 1) {
+    return die(
+      `POST ${DB} → expected {"ok":1}, received: ${
+        text.slice(0, 500)
+      }\nFix: read any error above. Otherwise check that DING_DB is a ding node, this machine's clock, and the rate limit.`,
+    );
+  }
   console.log(`ok (id ${row.k.slice(0, 12)}…)`);
 };
 
@@ -83,8 +95,14 @@ const parseArgs = (argv: string[]) => {
     const a = argv[i];
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
-      if (eq >= 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
-      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
+      const name = eq >= 0 ? a.slice(2, eq) : a.slice(2);
+      if (Object.hasOwn(flags, name)) {
+        die(
+          `expected --${name} once, received "--${name}" twice. Fix: write it once, and join the values of a list with commas.`,
+        );
+      }
+      if (eq >= 0) flags[name] = a.slice(eq + 1);
+      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[name] = argv[++i];
       else die(`expected a value after ${a}, received "${a}" alone. Fix: write ${a}=<value>.`);
     } else { positional.push(a); }
   }
@@ -94,23 +112,22 @@ const parseArgs = (argv: string[]) => {
 const [cmd, ...rest] = Deno.args;
 const { flags, positional } = parseArgs(rest);
 
-// A register replaces the one before it, so an argument that is dropped in silence deletes what it meant to set.
-const onlyFlags = (known: string[], usage: string) => {
-  const extra = [...Object.keys(flags).filter((f) => !known.includes(f)).map((f) => `--${f}`), ...positional][0];
-  if (extra !== undefined) {
-    die(
-      `expected only ${
-        known.map((f) => `--${f}`).join(", ")
-      }, received "${extra}". Fix: correct or remove it.\n${usage}`,
-    );
-  }
-  if (!flags.name) die(usage);
+// An argument that is dropped in silence does harm: a register without it deletes what it meant to set, and a private
+// post without its --usr is public.
+const only = (known: string[], maxPositional: number, usage: string) => {
+  const extra = [
+    ...Object.keys(flags).filter((f) => !known.includes(f)).map((f) => `--${f}`),
+    ...positional.slice(maxPositional),
+  ][0];
+  if (extra !== undefined)
+    die(`expected only the arguments below, received "${extra}". Fix: correct or remove it.\n${usage}`);
 };
 
 switch (cmd) {
   case "msg": {
     const body = positional[0];
     const usage = `usage: ding msg "hello world" "#tag *<org-id> @<user-id>"`;
+    only([], Infinity, usage);
     if (!body) die(usage);
     const l = parseLabels(positional.slice(1).join(" "));
     const extra = [l.text, ...l.www.map((w) => `~${w}`)].filter(Boolean).join(" ");
@@ -136,10 +153,9 @@ switch (cmd) {
   case "usr": {
     // declare an identity register: a self-asserted name/bio + links the checkmark
     // cron will verify (DNS TXT, GitHub bio) into dns:/github: marks
-    onlyFlags(
-      ["name", "bio", "links"],
-      `usage: ding usr --name=taylor_town [--bio=hello] [--links=taylor.town,github.com/you]`,
-    );
+    const usage = `usage: ding usr --name=taylor_town [--bio=hello] [--links=taylor.town,github.com/you]`;
+    only(["name", "bio", "links"], 0, usage);
+    if (!flags.name) die(usage);
     const links = csv(flags.links);
     const key = await loadKey();
     const payload = { name: flags.name, bio: flags.bio ?? "", links };
@@ -148,20 +164,26 @@ switch (cmd) {
   }
   case "flag": {
     const target = positional[0];
-    if (!/^[0-9a-f]{64}$/.test(target ?? ""))
-      die(`usage: ding flag <content-hash>  (64 hex chars; identity flagging by handle is not yet supported)`);
+    const usage = `usage: ding flag <content-hash>  (64 hex chars; identity flagging by handle is not yet supported)`;
+    only([], 1, usage);
+    if (!/^[0-9a-f]{64}$/.test(target ?? "")) die(usage);
     const key = await loadKey();
     await send(await signRow("flag", nowSec(), { target }, key.priv, key.pub));
     break;
   }
   case "org": {
     // an org register: the org IS this key. members are 64-hex ids who may read *org content.
-    onlyFlags(
-      ["name", "bio", "links", "members"],
-      `usage: ding org --name=nba [--bio=...] [--links=nba.com] [--members=id1,id2]`,
-    );
+    const usage = `usage: ding org --name=nba [--bio=...] [--links=nba.com] [--members=id1,id2]`;
+    only(["name", "bio", "links", "members"], 0, usage);
+    if (!flags.name) die(usage);
     const links = csv(flags.links);
     const members = csv(flags.members);
+    const badId = members.find((m) => !/^[0-9a-f]{64}$/.test(m));
+    if (badId !== undefined) {
+      die(
+        `expected a 64-hex lowercase id in --members, received "${badId}". Fix: use the id that \`ding id\` prints.\n${usage}`,
+      );
+    }
     const key = await loadKey();
     const payload = { name: flags.name, bio: flags.bio ?? "", links, members };
     await send(await signRow("org", nowSec(), payload, key.priv, key.pub));
@@ -170,20 +192,23 @@ switch (cmd) {
   case "mark": {
     // personal web-of-trust vouch: you, as issuer, endorse another identity id
     const subject = positional[0];
-    if (!/^[0-9a-f]{64}$/.test(subject ?? ""))
-      die(`usage: ding mark <id>  (the 64-hex id of the identity you vouch for)`);
+    const usage = `usage: ding mark <id>  (the 64-hex id of the identity you vouch for)`;
+    only([], 1, usage);
+    if (!/^[0-9a-f]{64}$/.test(subject ?? "")) die(usage);
     const key = await loadKey();
     const payload = buildMark(subject, "vouch", nowSec() + YEAR);
     await send(await signRow("mark", nowSec(), payload, key.priv, key.pub));
     break;
   }
   case "id": {
+    only([], 0, "usage: ding id");
     const key = await loadKey();
     console.log(JSON.stringify({ pubkey: key.pub, id: await idOf(key.pub) }, null, 2));
     break;
   }
   case "status": {
     const url = positional[0];
+    only([], 1, "usage: ding status <url>");
     if (!/^https?:\/\//.test(url ?? "") || !URL.canParse(url)) {
       die(
         `status takes the URL of /status.\n\n    expected: an http or https URL, such as https://ding.bar/status\n    received: ${
