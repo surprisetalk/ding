@@ -95,7 +95,10 @@ type EmailMsg = { to: string; subject: string; text: string };
 
 type MockResend = {
   emails: {
-    send: (msg: EmailMsg) => Promise<{ data: { id: string }; error: null }>;
+    send: (
+      msg: EmailMsg,
+      opts?: { signal?: AbortSignal },
+    ) => Promise<{ data: { id: string }; error: null } | { data: null; error: { message: string } }>;
   };
 };
 
@@ -1041,6 +1044,14 @@ Deno.test(
       assertEquals(html.includes("post to *secret"), true);
     });
 
+    await t.step("GET /c?org= shows a non-member the same page for a real org as for no org", async () => {
+      await sql`insert into org (name, created_by) values ('secret', 'john_doe')`;
+      for (const headers of [undefined, { cookie: await loginCookie("jane@example.com") }]) {
+        const page = async (org: string) => (await (await app.request(`/c?org=${org}`, { headers })).text());
+        assertEquals(await page("secret"), (await page("no_such_org")).replaceAll("no_such_org", "secret"));
+      }
+    });
+
     await t.step("GET /c with Accept: application/json returns JSON array", async () => {
       const res = await app.request("/c", { headers: { Accept: "application/json" } });
       assertEquals(res.status, 200);
@@ -1394,6 +1405,43 @@ Deno.test(
       assertEquals(usr.orgs_r, ["TestOrg"]);
     });
 
+    await t.step(
+      "concurrent seat changes in one org bill every seat once, and a failed one frees the org",
+      async () => {
+        const saved = { ...mStripe.subscriptions };
+        let quantity = 5, down = true;
+        mStripe.subscriptions.retrieve = async () => {
+          const data = [{ id: "si_123", quantity }];
+          await new Promise((r) => setTimeout(r, 5));
+          if (down) throw new Error("stripe down");
+          return { items: { data } };
+        };
+        mStripe.subscriptions.update = (_id, args) => Promise.resolve(void (quantity = args.items[0].quantity));
+        const { error } = console;
+        const seat = async (path: string, form: Record<string, string>) =>
+          (await app.request(`/o/TestOrg/${path}`, { method: "POST", body: fd(form), headers: authHeaders })).status;
+        try {
+          console.error = () => {};
+          assertEquals(await seat("invite", { email: "seat1@example.com" }), 500);
+          console.error = error;
+          down = false;
+          // seat1 is a double click: one seat, and no 500 from the unique email
+          const emails = ["seat1@example.com", "seat1@example.com", "seat2@example.com"];
+          assertEquals(await Promise.all(emails.map((email) => seat("invite", { email }))), [302, 302, 302]);
+          assertEquals(quantity, 7);
+          const rows = await sql<
+            { name: string }[]
+          >`select name from usr where email in ('seat1@example.com', 'seat2@example.com')`;
+          assertEquals(await Promise.all(rows.map(({ name }) => seat("remove", { name }))), [302, 302]);
+          assertEquals(quantity, 5);
+          assertEquals(stripe.getApiField("timeout"), 10_000); // a hung Stripe must not hold the org's turn
+        } finally {
+          console.error = error;
+          mStripe.subscriptions = saved;
+        }
+      },
+    );
+
     await t.step("POST /o/:name/invite 400 for missing/invalid email, no Stripe call", async () => {
       mStripe.__updateCalls.length = 0;
       const body = fd({ email: "not-an-email" });
@@ -1690,6 +1738,15 @@ Deno.test(
         /class="body[^"]*">\s*secret body text/.test(html),
         false,
       );
+      const [{ cid }] =
+        await sql`insert into com (created_by, body, tags) values ('john_doe', 'linked', '{x}') returning cid`;
+      await sql`update com set links = ${[cid]} where cid = ${seed.cid}`;
+      // the <title>, a backlink, and an RSS item title
+      for (const url of [`/c/${seed.cid}`, `/c/${cid}`, "http://rss.ding.bar/c?sort=new"]) {
+        const text = await (await app.request(url, { headers: jAuth })).text();
+        assertStringIncludes(text, "[flagged]", url);
+        assertEquals(text.includes("secret body"), false, url);
+      }
     });
 
     await t.step(
@@ -2209,6 +2266,10 @@ Deno.test(
       const reply = items.find((i: { body: string }) => i.body === "reply from jane");
       assertEquals(reply?.kind, "reply");
       assertEquals(reply?.unread, true);
+
+      await app.request(`/c/${reply.cid}`, { method: "POST", body: fd({ body: "▲" }), headers: jAuth });
+      const html = await (await app.request("/n", { headers: { Accept: "text/html", ...jAuth } })).text();
+      assertEquals(/class="reaction reacted">.*?▲ 1/s.test(html), true);
     });
 
     await t.step("own replies are excluded from /n", async () => {
@@ -2927,6 +2988,7 @@ Deno.test("extractLinks", () => {
       ["no links here", []],
       ["https://example.com/c/42", []],
       ["see /c/42", []],
+      ["https://ding.bar/c/2147483647 and https://ding.bar/c/2147483648", [2147483647]], // com.links is int[]
     ] as [string, number[]][]
   ) { assertEquals(extractLinks(input), expected, input); }
 });
@@ -3165,7 +3227,7 @@ Deno.test(
     });
 
     await t.step("GET /db refuses a malformed ?t= instead of draining everything", async () => {
-      for (const t of ["2026-11-18", ""]) {
+      for (const t of ["2026-11-18", "", "20261399000000", "20260230000000", "00000101000000"]) {
         const res = await app.request(`http://db.ding.bar/?q=$msg&t=${encodeURIComponent(t)}`);
         assertEquals([t, res.status], [t, 400]);
         assertStringIncludes(await res.text(), "YYYYMMDDhhmmss");
@@ -3343,7 +3405,8 @@ Deno.test(
     await t.step("a signed row that db.sql or its shape refuses drops alone, and the batch goes on", async () => {
       const { priv, pub } = await mkKey();
       const msg = (p: Record<string, unknown>) => signRow("msg", nowSec(), p, priv, pub);
-      const bad: [Record<string, unknown>, string, "org"?][] = [
+      const long = hex(crypto.getRandomValues(new Uint8Array(8000))); // random, because Postgres compresses a repeated character
+      const bad: [Record<string, unknown>, string, ("org" | "usr" | "flag")?][] = [
         [buildMsg({ body: "no tags" }), "com_tags_pub_check"],
         [buildMsg({ tags: ["bad"], body: "x".repeat(4097) }), "com_body_check"],
         [buildMsg({ tags: ["bad"], body: "nul \0 byte" }), 'lone surrogate in "body"'],
@@ -3352,9 +3415,14 @@ Deno.test(
         [{ members: "not a list" }, "expected members to be an array of strings", "org"],
         [{ tags: "bad", body: "tags is a string" }, "expected tags to be an array of strings"],
         [{ tags: ["bad"], body: 7 }, "expected body to be a string"],
+        [{ name: "bad", bio: "", links: 7 }, "expected links to be an array of strings", "usr"],
+        [buildMsg({ tags: [long], body: "a tag too long to index" }), "index row"],
+        [{ target: long }, "index row", "flag"],
       ];
       for (const [i, [payload, why, kind]] of bad.entries()) {
-        const good = await msg(buildMsg({ tags: ["good"], body: `good after bad ${i}` }));
+        const good = await msg(
+          buildMsg({ tags: ["good"], body: `good after bad ${i}, https://ding.bar/c/3000000000` }),
+        );
         const row = await signRow(kind ?? "msg", nowSec(), payload, priv, pub);
         const res = await postDb([row, good]);
         assertEquals([why, res.status], [why, 200]);
@@ -3362,6 +3430,89 @@ Deno.test(
         assertEquals([why, ok, bad], [why, 1, 1]);
         assertStringIncludes(errors[0], why);
         assertEquals((await sql`select k from dht where k = ${row.k}`).length, 0); // the whole row rolled back
+      }
+    });
+
+    await t.step("a row takes its seq under the dht lock, so seq order equals commit order", async () => {
+      const { priv, pub } = await mkKey();
+      const row = await signRow("msg", nowSec(), buildMsg({ tags: ["lock"], body: "locked" }), priv, pub);
+      await sql`create function want_lock() returns trigger language plpgsql as $$ begin
+        if not exists (select 1 from pg_locks where locktype = 'advisory' and granted) then raise 'no dht lock'; end if;
+        return new; end $$`;
+      await sql`create trigger want_lock before insert on dht for each row execute function want_lock()`;
+      try {
+        assertEquals(await (await postDb([row])).json(), { ok: 1, bad: 0, errors: [] });
+      } finally {
+        await sql`drop function want_lock cascade`;
+      }
+    });
+
+    await t.step("a live row that cannot be read closes every subscriber, so none skips it", async () => {
+      const { priv, pub } = await mkKey();
+      const [lost, next] = await Promise.all(
+        ["lost once", "the next row"].map((body) =>
+          signRow("msg", nowSec(), buildMsg({ tags: ["tail"], body }), priv, pub)
+        ),
+      );
+      let notify = (_k: string): Promise<void> => Promise.reject(new Error("no listener"));
+      let failing = false;
+      // PGlite holds one connection, so a stub stands in for LISTEN and the test sends each NOTIFY.
+      setSql(
+        new Proxy(sql, {
+          get: (t, p) =>
+            p === "listen"
+              ? (_c: string, cb: typeof notify) => {
+                notify = cb;
+                return Promise.resolve({ unlisten: () => Promise.resolve() });
+              }
+              : Reflect.get(t, p),
+          apply: (t, _this, a) => failing ? Promise.reject(new Error("db blip")) : Reflect.apply(t, undefined, a),
+        }) as never,
+      );
+      const { error } = console, logs: string[] = [];
+      const server = Deno.serve({ port: 0, onListen() {} }, (req) => {
+        // host() routes on the Host header, and a WebSocket client cannot set it.
+        const headers = new Headers(req.headers);
+        headers.set("host", "db.ding.bar");
+        return app.fetch(Object.defineProperty(req, "headers", { value: headers }));
+      });
+      const open = async (after: string) => {
+        const url = `ws://127.0.0.1:${server.addr.port}/?after=${after}&q=${encodeURIComponent("$msg #tail")}`;
+        const ws = new WebSocket(url);
+        const got: string[] = [], closed = Promise.withResolvers<number>(), live = Promise.withResolvers<void>();
+        ws.onmessage = (e) => {
+          const m = JSON.parse(e.data);
+          m.hb === undefined ? got.push(m.k) : live.resolve();
+        };
+        ws.onclose = (e) => (closed.resolve(e.code), live.reject(new Error(`closed ${e.code} before the hb`)));
+        await live.promise;
+        return { ws, got, closed: closed.promise };
+      };
+      try {
+        const [{ seq }] = await sql`select max(seq) as seq from dht`;
+        const subs = await Promise.all([open(seq), open(seq)]);
+        assertEquals((await (await postDb([lost])).json()).ok, 1);
+        console.error = (...a: unknown[]) => void logs.push(a.join(" "));
+        failing = true;
+        await notify(lost.k);
+        failing = false;
+        const late = setTimeout(() => subs.forEach((x) => x.ws.close()), 2_000); // so a miss fails here and does not hang
+        assertEquals(await Promise.all(subs.map((x) => x.closed)), [1011, 1011]);
+        clearTimeout(late);
+        assertStringIncludes(logs.join("\n"), `row ${lost.k} not delivered`);
+        assertEquals(subs.map((x) => x.got), [[], []]);
+        const again = await open(seq); // the same cursor drains the lost row, and the tail still works
+        assertEquals(again.got, [lost.k]);
+        assertEquals((await (await postDb([next])).json()).ok, 1);
+        await notify(next.k);
+        failing = true;
+        await notify(next.k); // the server closes after it sends the row, so the row arrives first
+        await again.closed;
+        assertEquals(again.got, [lost.k, next.k]);
+      } finally {
+        console.error = error;
+        await server.shutdown();
+        setSql(sql);
       }
     });
 
@@ -3894,6 +4045,44 @@ Deno.test(
       assertEquals(html.includes("(pending)"), true);
     });
 
+    await t.step("POST /invite 400s on a value that usr_email_check refuses, and creates nobody", async () => {
+      for (
+        const [email, why] of [
+          ["notanemail", "malformed"],
+          ["a@b", "received 3"],
+          ["x".repeat(60) + "@example.com", "received 72"],
+        ]
+      ) {
+        const res = await app.request("/invite", { method: "POST", body: fd({ email }), headers: { cookie } });
+        assertEquals([email, res.status], [email, 400]);
+        assertStringIncludes(await res.text(), why);
+        assertEquals((await sql`select 1 from usr where email = ${email}`).length, 0);
+      }
+    });
+
+    await t.step(
+      "POST /invite with a failed email points at /forgot, because a second /invite sends nothing",
+      async () => {
+        const { send } = mResend.emails, { error } = console;
+        let signal: AbortSignal | undefined;
+        mResend.emails.send = (_msg, opts) => {
+          signal = opts?.signal;
+          return Promise.resolve({ data: null, error: { message: "resend down" } });
+        };
+        console.error = () => {};
+        try {
+          const body = fd({ email: "unsent@example.com" });
+          const res = await app.request("/invite", { method: "POST", body, headers: { cookie } });
+          assertEquals(res.status, 502);
+          assertStringIncludes(await res.text(), "enter that email at /forgot");
+          assertEquals(signal instanceof AbortSignal, true); // the send has a time limit
+        } finally {
+          mResend.emails.send = send;
+          console.error = error;
+        }
+      },
+    );
+
     await t.step("POST /invite duplicate email surfaces an error banner, not silent success", async () => {
       const body = fd({
         email: "jane@example.com", // already registered
@@ -3983,6 +4172,31 @@ Deno.test(
       const john = await loginCookie("john@example.com");
       const johnHtml = await (await app.request("/c/301", { headers: { cookie: john } })).text();
       assertEquals(johnHtml.includes("secret org aside"), true); // orgs_r = {secret}
+    });
+
+    await t.step("a foreign author shows a short id and a ✓ on every page and at every depth", async () => {
+      const [id, john] = ["b".repeat(64), await loginCookie("john@example.com")];
+      await sql`insert into dht (k, kind, pubkey, ts, sig, val, target) values ('m', 'mark', ${ORG.pub}, 1, ${
+        "0".repeat(128)
+      },
+        ${sql.json({ mark: { v: "email", exp: nowSec() + YEAR } })}, ${id})`;
+      const [{ cid }] = await sql`insert into com (body, tags, mentions, author_id)
+        values ('root @john_doe', '{far}', '{john_doe}', ${id}) returning cid`;
+      const [ch] =
+        await sql`insert into com (parent_cid, body, author_id) values (${cid}, 'child', ${id}) returning cid`;
+      await sql`insert into com (parent_cid, body, author_id) values (${ch.cid}, 'grandchild', ${id})`;
+      for (
+        const [url, headers, n] of [
+          [`/c/${cid}`, {}, 3],
+          ["/?tag=far", {}, 1],
+          ["/?tag=far", { cookie: john }, 1], // the personalized window
+          ["/n", { cookie: john }, 1],
+        ] as [string, Record<string, string>, number][]
+      ) {
+        const html = await (await app.request(url, { headers })).text();
+        const signed = html.match(/title="verified">✓<\/span><span class="author-foreign">@bbbbbbbb</g);
+        assertEquals([url, signed?.length], [url, n]);
+      }
     });
 
     await t.step("GET /?body= prefills the compose textarea", async () => {

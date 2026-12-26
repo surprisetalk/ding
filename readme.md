@@ -273,7 +273,7 @@ http  ding.bar/key                           # download your custodial key (POST
   `com.usrs` as local names, or the raw id for a non-local recipient, never `'{}'`. `*org` content is dht-only.
 - Checkmarks: issuer-signed `mark` rows endorse a subject id with a TTL'd claim (`buildMark`, no PII). The renderer
   shows a ✓ when a non-expired identity mark (`email`/`payment`/`human`) from `DING_ORG_PK` targets the author's
-  `author_id` (`GET /c` `checked` subquery).
+  `author_id` (`checkedCol`).
 - `bots/checkmark.ts` `runCheckmark()` is the only signer with `DING_ORG_SK`. It signs `email` marks for verified users
   (100 years) and `dns:`/`github:` marks (1-day leases) from a user's `usr` register links: `_ding.<domain>` TXT
   `ding_id=<id>`, or the id in a GitHub bio. It runs hourly via `Deno.cron` in `server.tsx`, only when
@@ -290,7 +290,8 @@ http  ding.bar/key                           # download your custodial key (POST
 - WebSocket live-tail: `ws://…/db?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll `replicate`
-  stays the default. PGlite has no LISTEN/NOTIFY, so only `matchesQ` has a unit test.
+  stays the default. When a NOTIFY'd row cannot be read, the server closes every subscriber with 1011, and each
+  reconnects from its last cursor. The tests stub `sql.listen`, because the test database has no LISTEN/NOTIFY.
 - `POST /db` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory. `ingestMsg`
   takes a post-verify `gate(pubkey)` hook.
 - Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after

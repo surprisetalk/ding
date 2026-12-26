@@ -82,6 +82,7 @@ type ChildCom = {
   body: string;
   created_by: string | null; // null for foreign (dht) authors — render by short author_id
   author_id?: string | null;
+  checked?: boolean;
   created_at: string;
   tags?: string[];
   orgs?: string[];
@@ -135,7 +136,9 @@ const extractFirstUrl = (b: string) => {
   const closes = url.slice(core.length).split(")").length - 1;
   return core + ")".repeat(Math.max(0, Math.min(open, closes)));
 };
-export const extractLinks = (b: string) => [...b.matchAll(/https:\/\/ding\.bar\/c\/(\d+)/g)].map((m) => parseInt(m[1]));
+// com.links is int[], so a cid above int4 names no post.
+export const extractLinks = (b: string) =>
+  [...b.matchAll(/https:\/\/ding\.bar\/c\/(\d+)/g)].map((m) => parseInt(m[1])).filter((n) => n <= 2147483647);
 const extractMentions = (b: string) => [
   ...new Set(
     [...b.matchAll(/@([0-9a-zA-Z_]{4,32})/g)].map((m) => m[1].toLowerCase()),
@@ -179,6 +182,7 @@ export const refreshStats = async () => {
 };
 
 const FLAG_THRESHOLD = 3;
+const shownBody = (c: Pick<Com, "c_flags" | "body">) => c.c_flags >= FLAG_THRESHOLD ? "[flagged]" : c.body;
 
 // The first 1 MB holds the <head> and the article. Reading more lets one big page fill the isolate's memory.
 const PAGE_MAX_BYTES = 1_000_000;
@@ -471,7 +475,7 @@ const ingestMsg = async (
       );
     }
   }
-  for (const f of ["tags", "orgs", "usrs", "members"]) {
+  for (const f of ["tags", "orgs", "usrs", "members", "links"]) {
     const v = payload[f] ?? [];
     if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) {
       throw new DhtReject(
@@ -535,6 +539,8 @@ const ingestMsg = async (
   const rowId = kind === "usr" || kind === "org" || kind === "peer" ? await idOf(pubkey) : null;
   const members = kind === "org" ? (payload.members as string[]) ?? [] : []; // org register: member ids
   const res = await sql.begin(async (tx) => {
+    // dht.seq order must equal commit order, or a drain cursor that already passed a higher seq skips a late commit.
+    await tx`select pg_advisory_xact_lock(hashtext('dht'))`;
     const [stored] = await tx`
       insert into dht (k, kind, pubkey, id, ts, sig, val, tags, orgs, usrs, members, target)
       values (${k}, ${kind}, ${pubkey}, ${rowId}, ${ts}, ${sig}, ${
@@ -570,9 +576,10 @@ const ingestMsg = async (
     if (parentCid != null) await bumpCounts(tx, parentCid, body);
     return { cid: cm.cid, isNew: true, scoreTarget: parentCid ?? cm.cid };
   }).catch((e) => {
-    // The row itself breaks a db.sql constraint (23514 check, 23505 unique) or holds text Postgres cannot store (22021,
-    // 22P05). A retry fails the same way, so drop the row. Any other error is infrastructure and must reach the caller.
-    if (e instanceof pg.PostgresError && ["23514", "23505", "22021", "22P05"].includes(e.code))
+    // The row itself breaks a db.sql constraint (23514 check, 23505 unique), holds text Postgres cannot store (22021,
+    // 22P05), or holds a tag or target too large for an index row (54000). A retry fails the same way, so drop the row.
+    // Any other error is infrastructure and must reach the caller.
+    if (e instanceof pg.PostgresError && ["23514", "23505", "22021", "22P05", "54000"].includes(e.code))
       throw new DhtReject(`row ${k.slice(0, 8)}…: expected a row that db.sql accepts, received: ${e.message}.`);
     throw e;
   });
@@ -596,14 +603,22 @@ const parseAfter = (a: string | null): bigint => {
 };
 
 const parseT = (t: string | null): string => {
-  if (t === null) return "1970-01-01 00:00:00";
+  if (t === null) return "1970-01-01T00:00:00.000Z";
   if (!/^\d{14}$/.test(t)) {
     throw new HTTPException(400, {
       message:
         `bad t "${t}": expected YYYYMMDDhhmmss (14 digits), received ${t.length} chars. fix: e.g. ?t=20261118000000.`,
     });
   }
-  return `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)} ${t.slice(8, 10)}:${t.slice(10, 12)}:${t.slice(12, 14)}`;
+  const iso = t.replace(/^(....)(..)(..)(..)(..)(..)$/, "$1-$2-$3T$4:$5:$6"), d = new Date(iso + "Z");
+  // Date rolls Feb 30 over to March, and Postgres has no year 0.
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 19) !== iso || iso < "0001") {
+    throw new HTTPException(400, {
+      message:
+        `bad t "${t}": expected a real UTC date as YYYYMMDDhhmmss, received a date that does not exist. fix: e.g. ?t=20261118000000.`,
+    });
+  }
+  return d.toISOString();
 };
 
 // q = "$msg #lol" | "mark @gwern" | "$peer" → { kind, tags, orgs, usrs }. Free text rejected.
@@ -647,7 +662,7 @@ type DhtFull = {
   orgs: string[];
   usrs: string[];
 };
-type WsSub = { qs: ReturnType<typeof parseQ>[]; onRow: (r: DhtFull) => void };
+type WsSub = { qs: ReturnType<typeof parseQ>[]; onRow: (r: DhtFull) => void; fail: () => void };
 const wsSubs = new Set<WsSub>();
 // The on-the-wire NDJSON row shape. The WS live-tail and the HTTP drain MUST emit
 // byte-identical rows (subscribers dedup by k across both paths).
@@ -685,6 +700,8 @@ const startDhtListener = async () => {
         for (const sub of wsSubs) if (matchesQ(r, sub.qs)) sub.onRow(r);
       } catch (e) {
         console.error(`ws live-tail: row ${k} not delivered:`, e); // postgres.js does not catch this callback
+        // The next row would move each client's cursor past this one, so every client must reconnect from its last cursor.
+        for (const sub of wsSubs) sub.fail();
       }
       // A rejected promise must not be cached — otherwise one DB blip kills live-tail for
       // the whole isolate, since listenerHandle never becomes truthy to clear it.
@@ -878,10 +895,10 @@ const sendVerify = async (email: string) => {
         email,
       )
     }&token=${encodeURIComponent(token)}`,
-  });
+  }, { signal: AbortSignal.timeout(10_000) });
   if (error) {
     console.error(`Could not send verification email to ${email}:`, error);
-    throw new Error(`resend send failed: ${error.message}`);
+    throw new Error(`resend send failed (it aborts after 10 s): ${error.message}`);
   }
 };
 
@@ -931,6 +948,7 @@ export const stripe = new Stripe(
   isStripeConfigured ? stripeKey : "sk_test_placeholder",
   {
     httpClient: Stripe.createFetchHttpClient(),
+    timeout: 10_000,
   },
 );
 
@@ -988,7 +1006,8 @@ const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow
   );
 };
 
-const isReaction = (body: string): boolean => !!body && [...body].length === 1; // Single grapheme (handles emoji)
+// One code point, as char_length(body) = 1 counts it in SQL. A multi-code-point emoji is a comment.
+const isReaction = (body: string): boolean => !!body && [...body].length === 1;
 
 // The #tag / *org / @user / ~domain header above a filtered feed: same skeleton, different
 // subject. `vote` is its own slot rather than part of `head`/`note` because LabelVote is a
@@ -1274,10 +1293,10 @@ const Meta = (
         {Reactions(c, votesOnly)}
       </span>
       {c.parent_cid && <a href={`/c/${c.parent_cid}`}>parent</a>}
-      {c.created_by ? Check(c.created_by) : (c as Com).checked && checkSpan()}
+      {c.created_by ? Check(c.created_by) : c.checked && checkSpan()}
       {c.created_by
         ? <a href={`/u/${c.created_by}`}>@{c.created_by}</a>
-        : <span class="author-foreign">@{((c as Com).author_id ?? "").slice(0, 8) || "anon"}</span>}
+        : <span class="author-foreign">@{(c.author_id ?? "").slice(0, 8) || "anon"}</span>}
       {c.body && user && user === c.created_by && <a href={`/c/${c.cid}/delete`}>delete</a>}
       {formatLabels(c).map((l) => (
         <a key={l} href={lh(l)}>
@@ -1461,6 +1480,19 @@ const subQty = async (subId: string, delta: 1 | -1) => {
   const qty = sub.items.data[0].quantity! + delta;
   if (qty >= 1) await stripe.subscriptions.update(subId, { items: [{ id: sub.items.data[0].id, quantity: qty }] });
   return qty;
+};
+
+// NOTE: Serialize one org's seat changes in process, because one ding process serves production. Alternative:
+// pg_advisory_xact_lock. It survives a second process, but it holds one of 3 pool connections across the Stripe calls.
+const seatTurns = new Map<string, Promise<unknown>>();
+const inSeatTurn = async <T,>(org: string, f: () => Promise<T>): Promise<T> => {
+  const turn = (seatTurns.get(org) ?? Promise.resolve()).then(f, f);
+  seatTurns.set(org, turn);
+  try {
+    return await turn;
+  } finally {
+    if (seatTurns.get(org) === turn) seatTurns.delete(org);
+  }
 };
 
 const authed = some(
@@ -1658,6 +1690,13 @@ app.use("*", async (c, next) => {
     let closed = false;
     return upgradeWebSocket(() => ({
       async onOpen(_e: Event, ws: { send: (s: string) => void; close: (code?: number, reason?: string) => void }) {
+        // onClose can fire long after ws.close, and a send in between throws, so stop the pushes and the heartbeat first.
+        const fail = () => {
+          closed = true;
+          clearInterval(hb);
+          if (mySub) wsSubs.delete(mySub);
+          ws.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
+        };
         // hono does not catch a rejected onOpen or onClose, and an unhandled rejection ends the process.
         try {
           const push = (r: DhtFull) => {
@@ -1674,7 +1713,7 @@ app.use("*", async (c, next) => {
           if (closed) return;
           ws.send(JSON.stringify({ hb: String(after) }));
           // register with the shared per-isolate listener (no per-subscriber DB connection)
-          mySub = { qs, onRow: push };
+          mySub = { qs, onRow: push, fail };
           wsSubs.add(mySub);
           await startDhtListener();
           // A close during the await above already ran onClose, which may have stopped the listener before it started.
@@ -1687,7 +1726,7 @@ app.use("*", async (c, next) => {
           hb = setInterval(() => ws.send(JSON.stringify({ hb: String(after) })), 60_000);
         } catch (e) {
           console.error("ws live-tail failed:", e);
-          ws.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
+          fail();
         }
       },
       async onClose() {
@@ -1997,6 +2036,14 @@ const aggPairs = (a: string, me: string) =>
       'reaction_counts', ${aggReactionCounts(a)},
       'user_reactions', ${aggUserReactions(a, me)}`;
 
+// True when the trust root signed an unexpired mark for the row's author.
+const checkedCol = (a: string) =>
+  DING_ORG_PK
+    ? sql`exists(select 1 from dht m where m.kind='mark' and m.target = ${
+      sql(a)
+    }.author_id and m.pubkey = ${DING_ORG_PK} and m.val->'mark'->>'v' in ('email','payment','human') and (m.val->'mark'->>'exp')::bigint > extract(epoch from now()))`
+    : sql`false`;
+
 // What a user is known for, ranked by upvotes received. Profiles are world-readable, so
 // `visibleTo` can't gate this — hard-filter to public root posts instead.
 const topTags = (who: string) =>
@@ -2063,15 +2110,15 @@ export const feedPosts = (o: FeedQuery) => {
     mens = o.mentions ?? [],
     www = (o.www ?? []).map(normHost);
   return sql<Com[]>`
-    select c.*, ${
-    DING_ORG_PK
-      ? sql`exists(select 1 from dht m where m.kind='mark' and m.target = c.author_id and m.pubkey = ${DING_ORG_PK} and m.val->'mark'->>'v' in ('email','payment','human') and (m.val->'mark'->>'exp')::bigint > extract(epoch from now()))`
-      : sql`false`
-  } as checked,
+    select c.*, ${checkedCol("c")} as checked,
       ${aggCols("c", me)},
-      array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'parent_cid', ch.parent_cid, 'created_at', ch.created_at, 'tags', ch.tags, 'orgs', ch.orgs, 'usrs', ch.usrs, 'c_flags', ch.c_flags,
+      array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'parent_cid', ch.parent_cid, 'created_at', ch.created_at, 'tags', ch.tags, 'orgs', ch.orgs, 'usrs', ch.usrs, 'c_flags', ch.c_flags, 'author_id', ch.author_id, 'checked', ${
+    checkedCol("ch")
+  },
         ${aggPairs("ch", me)},
-        'child_comments', array(select jsonb_build_object('body', gc.body, 'created_by', gc.created_by, 'cid', gc.cid, 'parent_cid', gc.parent_cid, 'created_at', gc.created_at, 'tags', gc.tags, 'orgs', gc.orgs, 'usrs', gc.usrs, 'c_flags', gc.c_flags,
+        'child_comments', array(select jsonb_build_object('body', gc.body, 'created_by', gc.created_by, 'cid', gc.cid, 'parent_cid', gc.parent_cid, 'created_at', gc.created_at, 'tags', gc.tags, 'orgs', gc.orgs, 'usrs', gc.usrs, 'c_flags', gc.c_flags, 'author_id', gc.author_id, 'checked', ${
+    checkedCol("gc")
+  },
           ${aggPairs("gc", me)}
         ) from com gc where gc.parent_cid = ch.cid and char_length(gc.body) > 1 and ${
     visibleTo(rT, me)
@@ -2317,7 +2364,7 @@ const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body:
       // Anonymous, an explicit chronological/most-voted sort, or a page past the window:
       // one global ranking. Keeps com_feed_idx driving the anonymous case exactly as before.
       ? sql<Com[]>`
-        select c.*, ${aggCols("c", me)}
+        select c.*, ${checkedCol("c")} as checked, ${aggCols("c", me)}
         from com c where ${feedWhere}
         order by ${orderBy(s)}
         offset ${p * 25} limit 25
@@ -2364,7 +2411,7 @@ const home = async (c: Context<{ Variables: { name: string } }>, draft?: { body:
         )
         -- aggCols is three correlated subqueries per row, so it must sit above the window:
         -- selecting it inside pick would run them for every candidate, not the 25 returned.
-        select c.*, ${aggCols("c", me)} from com c join pick on pick.cid = c.cid
+        select c.*, ${checkedCol("c")} as checked, ${aggCols("c", me)} from com c join pick on pick.cid = c.cid
         order by pick.pscore desc, c.cid desc
       `,
   ]);
@@ -2609,6 +2656,16 @@ app.post("/invite", authed, async (c) => {
   const e = (await form(c, "email")).email,
     n = Math.random().toString(36).slice(2),
     me = c.get("name")!;
+  // Code points, as usr_email_check counts them.
+  const len = [...e].length;
+  if (len < 4 || len > 64) {
+    throw new HTTPException(400, {
+      message:
+        `expected an email of 4 to 64 characters, received ${len}. source: the invite form. fix: check the address.`,
+    });
+  }
+  const why = await badSignupEmail(e);
+  if (why) throw new HTTPException(400, { message: `cannot invite ${JSON.stringify(e)}: ${why}` });
   // The lock serializes one inviter's requests, so concurrent POSTs cannot all pass the count and exceed the cap.
   const [u] = await sql.begin(async (sql) => {
     await sql`select pg_advisory_xact_lock(hashtext(${`invite:${me}`}))`;
@@ -2625,7 +2682,7 @@ app.post("/invite", authed, async (c) => {
   } catch (err) {
     logEmailFailure("/invite", u.email, err);
     throw new HTTPException(502, {
-      message: "Invite created, but the email failed to send. Try /invite again in a moment.",
+      message: "Invite created, but the email failed to send. fix: wait 5 minutes, then enter that email at /forgot.",
     });
   }
   return ok(c);
@@ -3009,7 +3066,8 @@ app.get("/n", authed, async (c) => {
   // Sequential on purpose: this query reads last_seen_at to mark rows unread, so the
   // "mark read" update must land after it.
   const items = await sql<Com[]>`
-  select c.*, (c.created_at > u.last_seen_at) as unread,
+  select c.*, ${checkedCol("c")} as checked, ${aggCols("c", name)},
+    (c.created_at > u.last_seen_at) as unread,
     -- A reply to my post is a reply even inside a DM, where usrs now names me too.
     case when c.parent_cid in (select cid from com where created_by = ${name}) then 'reply'
       when ${name}::text = any(c.usrs) or c.mentions @> array[lower(${name}::text)] then 'mention'
@@ -3248,17 +3306,13 @@ app.get("/o/success", authed, async (c) => {
 });
 
 app.get("/o/:name", async (c) => {
-  const [org, hasAccess, members] = await Promise.all([
+  const [org, members] = await Promise.all([
     getOrg(c),
-    sql<{ exists: boolean }[]>`select true from usr where true and name = ${c.get("name") ?? ""} and ${
-      c.req.param("name") ?? ""
-    } = any(orgs_r)`
-      .then((r) => r[0]),
     sql<{ name: string }[]>`select name from usr where ${c.req.param("name") ?? ""} = any(orgs_r)`,
   ]);
-  if (!hasAccess) throw new HTTPException(403, { message: "Access denied" });
-
   const viewer = c.get("name") ?? "";
+  if (!members.some((m) => m.name === viewer)) throw new HTTPException(403, { message: "Access denied" });
+
   return c.render(
     <section>
       <h2>*{org.name}</h2>
@@ -3315,28 +3369,31 @@ app.post("/o/:name/invite", authed, async (c) => {
   if (!email || !email.includes("@") || email.length < 4 || email.length > 64)
     throw new HTTPException(400, { message: "Invalid email" });
 
-  const [existing] = await sql`select name, orgs_r from usr where email = ${email}`;
-  if (existing?.orgs_r.includes(org.name)) return c.redirect(`/o/${org.name}`);
+  const isNewUser = await inSeatTurn(org.name, async () => {
+    const [existing] = await sql`select name, orgs_r from usr where email = ${email}`;
+    if (existing?.orgs_r.includes(org.name)) return false;
 
-  const newQty = await subQty(org.stripe_sub_id, 1);
-  try {
-    if (existing)
-      await sql`update usr set orgs_r = array_append(orgs_r, ${org.name}), orgs_w = array_append(orgs_w, ${org.name}) where name = ${existing.name}`;
-    else {
-      const newName = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-      await sql`insert into usr (name, email, bio, invited_by, orgs_r, orgs_w) values (${newName}, ${email}, '...', ${c
-        .get(
-          "name",
-        )!}, ${[org.name]}, ${[org.name]})`;
+    const newQty = await subQty(org.stripe_sub_id, 1);
+    try {
+      if (existing)
+        await sql`update usr set orgs_r = array_append(orgs_r, ${org.name}), orgs_w = array_append(orgs_w, ${org.name}) where name = ${existing.name}`;
+      else {
+        const newName = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+        await sql`insert into usr (name, email, bio, invited_by, orgs_r, orgs_w) values (${newName}, ${email}, '...', ${c
+          .get(
+            "name",
+          )!}, ${[org.name]}, ${[org.name]})`;
+      }
+    } catch (err) {
+      console.error(
+        `DRIFT invite: bumped ${org.stripe_sub_id} to qty=${newQty} but SQL write for ${email} in ${org.name} failed.`,
+        err,
+      );
+      throw err;
     }
-  } catch (err) {
-    console.error(
-      `DRIFT invite: bumped ${org.stripe_sub_id} to qty=${newQty} but SQL write for ${email} in ${org.name} failed.`,
-      err,
-    );
-    throw err;
-  }
-  if (!existing) {
+    return !existing;
+  });
+  if (isNewUser) {
     try {
       await sendVerify(email);
     } catch (err) {
@@ -3364,23 +3421,25 @@ app.post("/o/:name/remove", authed, async (c) => {
   if (!isOwner && !isSelfLeave)
     throw new HTTPException(403, { message: "Only owner or self can remove" });
 
-  const [member] = await sql`select name from usr where name = ${paramName} and ${org.name} = any(orgs_r)`;
-  if (!member) {
-    throw new HTTPException(404, {
-      message: `${paramName} is not a member of ${org.name}`,
-    });
-  }
+  await inSeatTurn(org.name, async () => {
+    const [member] = await sql`select name from usr where name = ${paramName} and ${org.name} = any(orgs_r)`;
+    if (!member) {
+      throw new HTTPException(404, {
+        message: `${paramName} is not a member of ${org.name}`,
+      });
+    }
 
-  const newQty = await subQty(org.stripe_sub_id, -1);
-  try {
-    await sql`update usr set orgs_r = array_remove(orgs_r, ${org.name}), orgs_w = array_remove(orgs_w, ${org.name}) where name = ${paramName}`;
-  } catch (err) {
-    console.error(
-      `DRIFT remove: decremented ${org.stripe_sub_id} to qty=${newQty} but SQL update for ${paramName} in ${org.name} failed.`,
-      err,
-    );
-    throw err;
-  }
+    const newQty = await subQty(org.stripe_sub_id, -1);
+    try {
+      await sql`update usr set orgs_r = array_remove(orgs_r, ${org.name}), orgs_w = array_remove(orgs_w, ${org.name}) where name = ${paramName}`;
+    } catch (err) {
+      console.error(
+        `DRIFT remove: decremented ${org.stripe_sub_id} to qty=${newQty} but SQL update for ${paramName} in ${org.name} failed.`,
+        err,
+      );
+      throw err;
+    }
+  });
   return c.redirect(`/o/${org.name}`);
 });
 
@@ -3490,7 +3549,7 @@ const refBack = (c: Context): string | null => {
 // self-react/self-flag, reaction toggle, dht signing — so calling it directly cannot bypass
 // one. Outcomes are returned rather than redirected: the route turns them into redirects, the
 // bots turn them into a boolean.
-export type PostOutcome =
+type PostOutcome =
   | { kind: "created"; cid: number; parentCid: number | null; grandparent: number | null }
   | { kind: "unreacted"; parentCid: number; grandparent: number | null }
   | { kind: "flagged"; parentCid: number; grandparent: number | null }
@@ -3815,7 +3874,9 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
         items
           .map(
             (i) =>
-              `<item><title>${escapeXml(i.body.slice(0, 60))}</title><link>https://ding.bar/c/${i.cid}</link><pubDate>${
+              `<item><title>${
+                escapeXml(shownBody(i).slice(0, 60))
+              }</title><link>https://ding.bar/c/${i.cid}</link><pubDate>${
                 new Date(
                   i.created_at,
                 ).toUTCString()
@@ -3842,7 +3903,8 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
     const onlyFilter = !mens.length && !q.q && !q.reactions && !q.replies_to && !q.comments &&
       tags.length + orgs.length + usrs.length + www.length === 1;
     const singleTag = onlyFilter && tags.length === 1 ? tags[0] : null;
-    const singleOrg = onlyFilter && orgs.length === 1 ? orgs[0] : null;
+    // Members only: a stranger gets the page of an org that does not exist.
+    const singleOrg = onlyFilter && orgs.length === 1 && rT.includes(orgs[0]) ? orgs[0] : null;
     const singleUsr = onlyFilter && usrs.length === 1 ? usrs[0] : null;
     // A hostname the feed could actually hold — otherwise the block would present an
     // attacker-chosen `?www=` value as "the domain this page is about", link to it, and
@@ -3982,8 +4044,8 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   const post = items[0];
   if (!post) return notFound();
   const backlinks = await sql<
-    { cid: number; body: string }[]
-  >`select cid, body, created_at from com where parent_cid is null and links @> array[${post.cid}::int] and ${
+    { cid: number; body: string; c_flags: number }[]
+  >`select cid, body, c_flags from com where parent_cid is null and links @> array[${post.cid}::int] and ${
     visibleTo(rT, n || "")
   } order by created_at desc limit 5`;
   const replies = post.child_comments || [];
@@ -4056,7 +4118,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
             {backlinks.map((bl) => (
               <div key={bl.cid}>
                 <a href={`/c/${bl.cid}`}>
-                  {bl.body.trim().split("\n")[0].slice(0, 60)}
+                  {shownBody(bl).trim().split("\n")[0].slice(0, 60)}
                 </a>
               </div>
             ))}
@@ -4064,7 +4126,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
         </section>
       )}
     </>,
-    { title: post.body.slice(0, 16) },
+    { title: shownBody(post).slice(0, 16) },
   );
 });
 
