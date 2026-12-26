@@ -19,7 +19,7 @@ export default (api: Api) =>
           a.creators?.[0]?.description || "Unknown artist"
         }\n\n${a.images.web.url}\n\n${url}`;
       }
-      // Never Deno.exit here — under the in-server cron that kills the whole isolate.
+      // Never Deno.exit here — under the in-server cron that kills the whole process.
       throw new Error("Cleveland API returned no artwork with an image after 2 attempts");
     },
   });

@@ -1,4 +1,4 @@
-import { type Api, decodeEntities, extractPubDate, getJson, isFresh, post } from "../bots.ts";
+import { type Api, decodeEntities, extractPubDate, getJson, isFresh, post, requireLanded } from "../bots.ts";
 
 const CATEGORIES = ["cs"];
 
@@ -75,6 +75,7 @@ function buildDigest(category: string, items: ArxivItem[]): { body: string; incl
 const MAX_SUBCAT_TAGS = 8;
 
 export default async (api: Api) => {
+  let attempted = 0, landed = 0;
   for (const category of CATEGORIES) {
     if (await hasDigestForToday(api, category)) {
       console.log(`Digest already posted for ${category} today`);
@@ -92,7 +93,11 @@ export default async (api: Api) => {
       .map(([c]) => categoryToTag(c))
       .join(" ");
     const tags = `${catTags} #arxiv #bot`.replace(/\s+/g, " ").trim();
-    if (await post(api, body, tags)) console.log(`Posted digest for ${category}`);
-    else console.error(`Failed to post digest for ${category}`);
+    attempted++;
+    if (await post(api, body, tags)) {
+      landed++;
+      console.log(`Posted digest for ${category}`);
+    } else { console.error(`Failed to post digest for ${category}`); }
   }
+  requireLanded(api, "digests", attempted, landed);
 };

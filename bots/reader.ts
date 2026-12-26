@@ -5,8 +5,10 @@ import {
   firstLink,
   getAnsweredCids,
   MAX_AGE_MS,
+  MAX_REPLIES,
   pickCandidates,
   reply,
+  requireLanded,
 } from "../bots.ts";
 
 const MAX_CHARS = 3500;
@@ -60,7 +62,9 @@ export default async (api: Api) => {
   });
 
   console.log(`Found ${candidates.length} link candidates`);
+  let attempted = 0, landed = 0;
   for (const p of candidates) {
+    if (attempted >= MAX_REPLIES) break;
     const url = firstLink(p.body)!;
     const article = await extractArticle(url).catch((e) => {
       console.error(`extract failed for cid=${p.cid} ${url}: ${e.message}`);
@@ -82,7 +86,10 @@ export default async (api: Api) => {
     const truncated = smartTruncate(text, MAX_CHARS);
     const header = article.title ? `# [${article.title}](${url})\n\n` : `[${url}](${url})\n\n`;
     const body = (header + truncated).split("\n").map((l) => l ? `> ${l}` : ">").join("\n");
-    await reply(api, p.cid, body);
+    attempted++;
+    if (!await reply(api, p.cid, body)) continue;
+    landed++;
     console.log(`Replied to cid=${p.cid} (${url})`);
   }
+  requireLanded(api, "replies", attempted, landed);
 };

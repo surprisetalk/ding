@@ -5,6 +5,7 @@ import {
   firstMatch as m,
   getPostedUrls,
   post,
+  requireLanded,
   shuffle,
   slugTag,
   sweepFeeds,
@@ -61,7 +62,7 @@ export default async (api: Api) => {
       "application/atom+xml, application/xml;q=0.9, */*;q=0.5",
       FETCH_TIMEOUT_MS,
     );
-    return xml ? parseEntries(xml, ch) : [];
+    return parseEntries(xml, ch);
   };
 
   // Real shorts return 200 at /shorts/{id}; regular videos return 303 to /watch?v=...
@@ -107,5 +108,5 @@ export default async (api: Api) => {
     attempted++;
     if (await post(api, body, tags)) landed++;
   }
-  if (attempted && !landed) throw new Error(`youtube: ${attempted} posts attempted, none landed`);
+  requireLanded(api, "posts", attempted, landed);
 };

@@ -10,8 +10,8 @@ const SYSTEM = "Rewrite the user's text using only the thousand most common Engl
 export default (api: Api) =>
   mentionResponderBot(api, {
     max: 5,
-    respond: async (p, ctx) => {
-      const text = await claude(await resolveTextContent(ctx, p), { system: SYSTEM, maxTokens: 300, temperature: 0.6 });
+    respond: async (p) => {
+      const text = await claude(await resolveTextContent(api, p), { system: SYSTEM, maxTokens: 300, temperature: 0.6 });
       return text.split("\n").map((l) => `> ${l}`).join("\n");
     },
   });

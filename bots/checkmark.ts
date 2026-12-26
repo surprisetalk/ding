@@ -29,7 +29,13 @@ export const parseLink = (url: string): { host: string; handle: string } | null 
 
 // DNS proof: TXT record at _ding.<domain> equal to `ding_id=<64hex>`. Returns the id or null.
 export const dnsDingId = async (domain: string): Promise<string | null> => {
-  for (const rec of await Deno.resolveDns(`_ding.${domain}`, "TXT").catch(() => [] as string[][])) {
+  const records = await Deno.resolveDns(`_ding.${domain}`, "TXT", { signal: AbortSignal.timeout(10_000) }).catch(
+    (e) => {
+      if (e instanceof Deno.errors.NotFound) return [];
+      throw e;
+    },
+  );
+  for (const rec of records) {
     const m = rec.join("").match(/^ding_id=([0-9a-f]{64})$/);
     if (m) return m[1];
   }
@@ -94,12 +100,11 @@ export const runCheckmark = async (opts: { sql?: Sql; sink?: (rows: Row[]) => Pr
       for (const link of (reg.val.links ?? []) as string[]) {
         const p = parseLink(link);
         if (!p) continue;
+        const claim = p.host === "github.com" ? `github:${p.handle}` : `dns:${p.host}`;
+        if (fresh.has(`${id}:${claim}`)) continue; // before the proof: GitHub allows 60 unauthenticated requests an hour
         try { // one flaky domain/handle must not abort the whole run
-          if (p.host === "github.com") {
-            if (await githubDingId(p.handle, id)) await mark(id, `github:${p.handle}`, now + DAY);
-          } else if (await dnsDingId(p.host) === id) {
-            await mark(id, `dns:${p.host}`, now + DAY);
-          }
+          const proven = p.host === "github.com" ? await githubDingId(p.handle, id) : await dnsDingId(p.host) === id;
+          if (proven) await mark(id, claim, now + DAY);
         } catch (e) {
           console.error(`checkmark: ${link} proof failed: ${e instanceof Error ? e.message : e}`);
         }

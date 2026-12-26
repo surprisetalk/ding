@@ -3,6 +3,8 @@
 import { parseHTML } from "linkedom";
 import { Readability } from "@mozilla/readability";
 import ipaddr from "ipaddr.js";
+import { AwsClient } from "aws4fetch";
+import { hex } from "./dht.ts";
 
 // ---- Public fetch ----
 
@@ -182,28 +184,24 @@ export const shuffle = <T>(arr: T[]): T[] => { // in-place Fisher-Yates; returns
 
 export const dayNumber = () => Math.floor(Date.now() / 86_400_000) - 20818; // daily-challenge day counter
 
-// Fetch a syndication feed as text. null on timeout/network error, so feed sweeps can skip dead feeds.
-// A body that stalls mid-read skips this feed, not the sweep.
+// Fetch a syndication feed as text. Throws on a network error, a timeout, a body that stalls, or a non-2xx.
 export const fetchFeedText = async (url: string, ua: string, accept: string, timeoutMs: number) => {
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": ua, accept } })
-    .catch(() => null);
-  if (!res?.ok) return null;
-  return await res.text().catch(() => null);
-};
-
-// One bad feed skips itself, never the sweep: these bots read dozens of uncurated public
-// feeds, and a single oversized body (parser RangeError) must not take the whole run with it.
-const sweepOne = async <F, T>(f: F, fetchOne: (f: F) => Promise<T[]>): Promise<T[]> => {
   try {
-    return await fetchOne(f);
-  } catch (err) {
-    console.warn(`feed ${String(f)} failed: ${(err as Error).message}`);
-    return [];
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": ua, accept } });
+    if (!res.ok) {
+      await res.body?.cancel();
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.text();
+  } catch (e) {
+    throw new Error(`expected HTTP 200 from ${url} within ${timeoutMs} ms, received ${(e as Error).message}`);
   }
 };
 
 // Worker-pool sweep over many feeds: fetch each concurrently (bounded), keep each
-// feed's newest item inside the freshness window.
+// feed's newest item inside the freshness window. One bad feed skips itself, never the sweep: these bots read dozens of
+// uncurated public feeds, and a single oversized body (parser RangeError) must not take the whole run with it. Every feed
+// failing means this host cannot reach them, so it throws.
 export async function sweepFeeds<F, T>(
   sample: F[],
   concurrency: number,
@@ -213,28 +211,31 @@ export async function sweepFeeds<F, T>(
 ): Promise<T[]> {
   let idx = 0;
   const newest: T[] = [];
+  const failures: string[] = [];
   await Promise.all(
     Array.from({ length: concurrency }, async () => {
       while (idx < sample.length) {
-        const fresh = (await sweepOne(sample[idx++], fetchOne)).filter((i) => ts(i) > cutoff);
-        fresh.sort((a, b) => ts(b) - ts(a));
-        if (fresh[0]) newest.push(fresh[0]);
+        const f = sample[idx++];
+        try {
+          const fresh = (await fetchOne(f)).filter((i) => ts(i) > cutoff);
+          fresh.sort((a, b) => ts(b) - ts(a));
+          if (fresh[0]) newest.push(fresh[0]);
+        } catch (err) {
+          failures.push((err as Error).message);
+          console.warn(`feed ${JSON.stringify(f)} failed: ${failures.at(-1)}`);
+        }
       }
     }),
   );
+  if (sample.length && failures.length === sample.length) {
+    throw new Error(
+      `sweepFeeds: expected at least 1 of ${sample.length} feeds to load, received 0 (last: ${
+        failures.at(-1)
+      }; likely fix: check this host's network and its DNS filter)`,
+    );
+  }
   return newest;
 }
-
-// Atom <entry>: title (CDATA or plain) + the non-rel=self link href.
-export const atomTitleLink = (entry: string) => ({
-  title: (firstMatch(/<title[^>]*>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, entry) ||
-    firstMatch(/<title[^>]*>([\s\S]*?)<\/title>/, entry)).trim(),
-  link: firstMatch(
-    /href=["']([^"']+)["']/,
-    [...entry.matchAll(/<link\s+([^>]*?)\/?>/g)].map((x) => x[1])
-      .find((a) => !/rel=["']self["']/i.test(a) && /href=/.test(a)) ?? "",
-  ),
-});
 
 // Feeds double-encode (&amp;#39;), so decode to a fixpoint rather than once.
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
@@ -250,11 +251,26 @@ export const decodeEntities = (s: string) => {
   return s;
 };
 
+// Atom <entry>: title (CDATA or plain) + the non-rel=self link href.
+export const atomTitleLink = (entry: string) => ({
+  title: decodeEntities(
+    firstMatch(/<title[^>]*>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, entry) ||
+      firstMatch(/<title[^>]*>([\s\S]*?)<\/title>/, entry),
+  ).trim(),
+  link: decodeEntities(firstMatch(
+    /href=["']([^"']+)["']/,
+    [...entry.matchAll(/<link\s+([^>]*?)\/?>/g)].map((x) => x[1])
+      .find((a) => !/rel=["']self["']/i.test(a) && /href=/.test(a)) ?? "",
+  )),
+});
+
 // RSS <item>: title (CDATA or plain) + <link> + <comments>.
 export const parseTitleLinkComments = (itemXml: string) => ({
-  title: firstMatch(/<title><!\[CDATA\[(.*?)\]\]><\/title>/, itemXml) || firstMatch(/<title>(.*?)<\/title>/, itemXml),
-  link: firstMatch(/<link>(.*?)<\/link>/, itemXml),
-  comments: firstMatch(/<comments>(.*?)<\/comments>/, itemXml),
+  title: decodeEntities(
+    firstMatch(/<title><!\[CDATA\[(.*?)\]\]><\/title>/, itemXml) || firstMatch(/<title>(.*?)<\/title>/, itemXml),
+  ),
+  link: decodeEntities(firstMatch(/<link>(.*?)<\/link>/, itemXml)),
+  comments: decodeEntities(firstMatch(/<comments>(.*?)<\/comments>/, itemXml)),
 });
 
 // ---- SVG glitch (clipart / emojiglitch) ----
@@ -339,9 +355,6 @@ export async function glitchTwemojiToR2(cp: string, rng: () => number, prefix: s
 
 // ---- Reddit ----
 
-const unescXml = (s: string) =>
-  s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, '"');
-
 const REDDIT_UA = "ding-bot/1.0 (+https://ding.bar; contact: taylor@ding.bar)";
 
 // Reddit throttles aggressively; descriptive UA + single retry on 429 is polite enough.
@@ -365,12 +378,11 @@ async function redditFetch(url: string): Promise<Response> {
 }
 
 const extractRedditImage = (html: string): string | null => {
-  const u = unescXml(html);
-  const raw = u.match(/https:\/\/i\.redd\.it\/[^\s"'<>]+/)?.[0] ??
+  const u = decodeEntities(html);
+  return u.match(/https:\/\/i\.redd\.it\/[^\s"'<>]+/)?.[0] ??
     u.match(/https:\/\/i\.imgur\.com\/[^\s"'<>]+/)?.[0] ??
     u.match(/<img[^>]+src="([^"]+)"/)?.[1] ??
     null;
-  return raw ? unescXml(raw) : null;
 };
 
 type RedditItem = { title: string; link: string; imageUrl: string | null; author: string; published: number };
@@ -378,8 +390,8 @@ type RedditItem = { title: string; link: string; imageUrl: string | null; author
 const parseRedditEntries = (xml: string): RedditItem[] => {
   const items: RedditItem[] = [];
   for (const entry of xml.match(/<entry>[\s\S]*?<\/entry>/g) || []) {
-    const title = unescXml(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "").trim();
-    const link = entry.match(/<link[^>]+href="([^"]+)"/)?.[1] || "";
+    const title = decodeEntities(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "").trim();
+    const link = decodeEntities(entry.match(/<link[^>]+href="([^"]+)"/)?.[1] || "");
     const content = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/)?.[1] || "";
     const author = entry.match(/<author>[\s\S]*?<name>([^<]+)<\/name>/)?.[1]?.trim() || "";
     const pubStr = entry.match(/<published>([^<]+)<\/published>/)?.[1] ??
@@ -479,21 +491,29 @@ export async function rssBot(api: Api, opts: {
     attempted++;
     if (await post(api, it.body, it.tags)) landed++;
   }
-  if (attempted && !landed) {
-    throw new Error(
-      `rssBot: expected at least 1 of ${attempted} POSTs to land for ${opts.feedUrl}, received 0 (source: post() returned false; likely fix: check rate limit and bot credentials)`,
-    );
-  }
+  requireLanded(api, "posts", attempted, landed);
 }
 
 export const post = (api: Api, body: string, tags: string) => api.post(body, { labels: tags });
 
 export const reply = (api: Api, parentCid: number, body: string) => api.post(body, { parentCid });
 
+// A run that attempted work and landed nothing must not beat as finished.
+export const requireLanded = (api: Api, what: string, attempted: number, landed: number) => {
+  if (attempted && !landed) {
+    throw new Error(
+      `@${api.botUsername}: ${attempted} ${what} attempted, none landed; likely fix: check rate limit, bot credentials, and that the parent still exists`,
+    );
+  }
+};
+
+// Reply attempts per run for a bot that answers every candidate. createPost refuses the 11th post in a minute.
+export const MAX_REPLIES = 9;
+
 export type Post = { cid: number; parent_cid: number | null; body: string; created_by: string; created_at: string };
 
 async function fetchPost(api: Api, cid: number): Promise<Post | null> {
-  const items = await getJson<Post[]>(api, `/c/${cid}`).catch(() => [] as Post[]);
+  const items = await getJson<Post[]>(api, `/c/${cid}`);
   return items[0] || null;
 }
 
@@ -518,7 +538,7 @@ export async function extractArticle(
     await res.body?.cancel();
     throw new Error(`expected HTTP 200 with an HTML body, received HTTP ${res.status} ${ct || "with no content-type"}`);
   }
-  // Like fetchPage: the first 1 MB holds the article, and the rest of a page could fill the isolate's memory.
+  // Like fetchPage: the first 1 MB holds the article, and the rest of a page could fill the process's memory.
   const html = new TextDecoder().decode((await readCapped(res.body, 1_000_000)).bytes);
   const doc = parseHTML(html).document as unknown as Document;
   const article = new Readability(doc).parse();
@@ -542,28 +562,14 @@ export function extractImageUrl(body: string): string | null {
   return body.match(/https?:\/\/[^\s]+\.(?:jpe?g|png|gif|webp|svg)(?:\?[^\s]*)?/i)?.[0] ?? null;
 }
 
-// i.ding.bar is a custom domain on the SAME Deno Deploy project — server.tsx's `host(c) === "i"`
-// middleware only proxies `${R2_PUBLIC_URL}/i/<seg>` — and an isolate cannot fetch its own origin
-// (the trap documented on the checkmark sink). Go straight to R2. No R2_PUBLIC_URL
-// means a standalone run (`deno task bot dither`), where i.ding.bar resolves normally.
+// i.ding.bar is served by this same process, which only proxies `${R2_PUBLIC_URL}/i/<seg>`. Reading R2 directly skips the
+// round trip out through cloudflared and back. No R2_PUBLIC_URL means a standalone run (`deno task bot dither`), where
+// i.ding.bar resolves normally.
 const SELF_IMG_PREFIX = "https://i.ding.bar/";
 export function directImageUrl(url: string): string {
   const r2 = Deno.env.get("R2_PUBLIC_URL");
   if (!r2 || !url.startsWith(SELF_IMG_PREFIX)) return url;
   return `${r2}/i/${url.slice(SELF_IMG_PREFIX.length)}`;
-}
-
-async function resolveImageUrl(
-  api: Api,
-  comment: { cid: number; parent_cid: number | null; body: string },
-): Promise<string | null> {
-  const url = extractImageUrl(comment.body);
-  if (url) return url;
-  if (comment.parent_cid) {
-    const parent = await fetchPost(api, comment.parent_cid);
-    if (parent) return extractImageUrl(parent.body);
-  }
-  return null;
 }
 
 export async function resolveTextContent(
@@ -613,58 +619,23 @@ export async function uploadToR2(
     );
   }
 
-  const now = new Date();
-  const dateStamp = now.toISOString().replace(/[-:T]/g, "").slice(0, 8);
-  const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-  const region = "auto";
-  const service = "s3";
-
   const key = `${keyPrefix}${filename}`;
   const url = `${endpoint}/${bucket}/${key}`;
 
-  const payloadHash = await sha256Hex(data);
-
   const headers: Record<string, string> = {
     "content-type": contentType,
-    "host": new URL(endpoint).host,
-    "x-amz-content-sha256": payloadHash,
-    "x-amz-date": amzDate,
+    // Without this header aws4fetch signs s3 requests as UNSIGNED-PAYLOAD.
+    "x-amz-content-sha256": hex(new Uint8Array(await crypto.subtle.digest("SHA-256", data as BufferSource))),
   };
   // R2 conditional write: the PUT fails with 412 if the key already exists. One round trip
   // and atomic, so two uploads racing for the same key can't both win.
   if (noOverwrite) headers["if-none-match"] = "*";
 
-  const signedHeaderKeys = Object.keys(headers).sort();
-  const signedHeaders = signedHeaderKeys.join(";");
+  // Sign only: aws.fetch would retry up to 10 times. allHeaders signs content-type, which aws4fetch leaves out by default.
+  const req = await new AwsClient({ accessKeyId: accessKey, secretAccessKey: secretKey, service: "s3", region: "auto" })
+    .sign(url, { method: "PUT", headers, body: data as BodyInit, aws: { allHeaders: true } });
 
-  const canonicalRequest = [
-    "PUT",
-    `/${bucket}/${key}`,
-    "",
-    ...signedHeaderKeys.map((k) => `${k}:${headers[k]}`),
-    "",
-    signedHeaders,
-    payloadHash,
-  ].join("\n");
-
-  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    amzDate,
-    credentialScope,
-    await sha256Hex(new TextEncoder().encode(canonicalRequest)),
-  ].join("\n");
-
-  const signingKey = await getSignatureKey(secretKey, dateStamp, region, service);
-  const signature = await hmacHex(signingKey, stringToSign);
-
-  headers["authorization"] =
-    `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const res = await fetch(url, {
-    method: "PUT",
-    headers,
-    body: data as unknown as BodyInit,
+  const res = await fetch(req, {
     signal: AbortSignal.timeout(30_000),
   }).catch((err) => {
     throw new Error(
@@ -685,33 +656,6 @@ export async function uploadToR2(
   }
 
   return `${publicUrl}/${key}`;
-}
-
-async function hmacSha256(key: BufferSource, data: string): Promise<ArrayBuffer> {
-  const cryptoKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(data));
-}
-
-async function hmacHex(key: ArrayBuffer, data: string): Promise<string> {
-  return hex(new Uint8Array(await hmacSha256(key, data)));
-}
-
-async function sha256Hex(data: Uint8Array): Promise<string> {
-  const buf = new ArrayBuffer(data.byteLength);
-  new Uint8Array(buf).set(data);
-  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", buf)));
-}
-
-function hex(buf: Uint8Array): string {
-  return Array.from(buf).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function getSignatureKey(key: string, dateStamp: string, region: string, service: string): Promise<ArrayBuffer> {
-  let k = await hmacSha256(new TextEncoder().encode("AWS4" + key), dateStamp);
-  k = await hmacSha256(k, region);
-  k = await hmacSha256(k, service);
-  k = await hmacSha256(k, "aws4_request");
-  return k;
 }
 
 // ---- Syllables ----
@@ -756,16 +700,6 @@ export function todaySeed(): number {
 
 // ---- Candidate picking ----
 
-// Latest top-level posts + comments, merged and deduped by cid.
-export async function fetchFreshPosts<T extends { cid: number } = Post>(api: Api, limit = 50): Promise<T[]> {
-  const [top, comments] = await Promise.all([
-    getJson<T[]>(api, `/c?sort=new&limit=${limit}`),
-    getJson<T[]>(api, `/c?sort=new&comments=1&limit=${limit}`),
-  ]);
-  const seen = new Set<number>();
-  return [...top, ...comments].filter((p) => !seen.has(p.cid) && !!seen.add(p.cid));
-}
-
 type Candidate = {
   cid: number;
   parent_cid: number | null;
@@ -790,9 +724,15 @@ export async function pickCandidates(
     extra?: (p: Candidate) => boolean;
   } = {},
 ): Promise<Candidate[]> {
-  const all = await fetchFreshPosts<Candidate>(api, opts.pool ?? 50);
-  return all
+  const limit = opts.pool ?? 50;
+  const [top, comments] = await Promise.all([
+    getJson<Candidate[]>(api, `/c?sort=new&limit=${limit}`),
+    getJson<Candidate[]>(api, `/c?sort=new&comments=1&limit=${limit}`),
+  ]);
+  const seen = new Set<number>();
+  return [...top, ...comments]
     .filter((p) =>
+      !seen.has(p.cid) && !!seen.add(p.cid) &&
       p.created_by !== api.botUsername &&
       !answered.has(p.cid) &&
       !opts.reacted?.has(p.cid) &&
@@ -837,7 +777,6 @@ export async function verdictBot(api: Api, opts: {
   verdicts: Record<string, (api: Api, p: Post, note?: string) => unknown>;
   maxActions?: number; // keep POSTs-per-verdict × maxActions under POST_RATE_MAX (10/min)
   temperature?: number;
-  minBodyLen?: number;
 }) {
   const since = Date.now() - MAX_AGE_MS;
   const [answered, reacted] = await Promise.all([
@@ -848,7 +787,7 @@ export async function verdictBot(api: Api, opts: {
   // one Haiku call per bot per 5-min tick with no terminating condition.
   const candidates = (await pickCandidates(api, answered, {
     pool: 40,
-    minBodyLen: opts.minBodyLen ?? 20,
+    minBodyLen: 20,
     excludeBots: true,
     reacted,
   })).slice(0, 10);
@@ -898,8 +837,7 @@ export async function verdictBot(api: Api, opts: {
     console.log(`${v.verdict} on cid=${p.cid}`);
   }
   console.log(`Landed ${landed}/${attempted} POSTs (${declined} declined, ${skipped} skipped/unknown)`);
-  if (attempted && !landed)
-    throw new Error(`verdictBot: ${attempted} POSTs attempted, none landed (rate limit? bad creds?)`);
+  requireLanded(api, "verdict posts", attempted, landed);
 }
 
 // A category-carrying link-aggregator RSS feed (lobste.rs, tildes.net): item tags come from
@@ -963,7 +901,7 @@ export async function redditBot(api: Api, opts: {
     }
   };
   const fresh = opts.perFeed === "all"
-    ? (await Promise.all(sample.map((sub) => sweepOne(sub, fetchSub)))).flat().filter((i) => i.published > cutoff)
+    ? (await Promise.all(sample.map(fetchSub))).flat().filter((i) => i.published > cutoff)
     : await sweepFeeds(sample, 4, fetchSub, (i) => i.published, cutoff);
   console.log(`Fetched ${fresh.length} fresh entries`);
   if (failures.length === sample.length) {
@@ -994,7 +932,9 @@ export async function redditBot(api: Api, opts: {
             : (console.warn(`selftext fetch failed for ${it.link}: ${r.status}`), "")
         )
         .catch((err) => (console.warn(`selftext fetch error for ${it.link}: ${err.message}`), ""));
-      if (selftext) lines.push("", selftext);
+      // createPost rejects a body over 4096 code points, so the selftext leaves room for the title, links and credit.
+      const cs = [...selftext];
+      if (cs.length) lines.push("", cs.length > 3000 ? cs.slice(0, 3000).join("") + "…" : selftext);
     }
     lines.push("", it.link);
     if (it.imageUrl) lines.push("", it.imageUrl);
@@ -1004,37 +944,29 @@ export async function redditBot(api: Api, opts: {
     if (await post(api, lines.join("\n"), opts.tags?.(it.sub) ?? `#reddit #${slugTag(it.sub)} #bot`)) landed++;
     else console.error(`Failed to post: ${it.title}`);
   }
-  if (attempted && !landed) {
-    throw new Error(
-      `redditBot: expected at least 1 of ${attempted} POSTs to land, received 0 (source: post() returned false; likely fix: check rate limit and bot credentials)`,
-    );
-  }
+  requireLanded(api, "posts", attempted, landed);
 }
 
 // Scan the fresh public feed and reply where `match` recognises something. The scan/filter/
 // cap/log shell is identical across bots; only the recogniser and the reply copy differ.
 export async function scanBot(
   api: Api,
-  opts: { max?: number; match: (text: string, post: Post) => string | null },
+  opts: { match: (text: string) => string | null },
 ) {
   const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
   console.log(`Already answered ${answered.size} posts in last 4h`);
   const posts = await getJson<Post[]>(api, `/c?sort=new&limit=50`);
   let replies = 0, attempts = 0;
   for (const post of posts) {
-    if (replies >= (opts.max ?? 3)) break;
+    if (replies >= 3) break;
     if (post.created_by.startsWith("bot_") || answered.has(post.cid) || !isFresh(post.created_at)) continue;
-    const body = opts.match(post.body.replace(/https?:\/\/\S+/g, "").replace(/@\S+/g, "").trim(), post);
+    const body = opts.match(post.body.replace(/https?:\/\/\S+/g, "").replace(/@\S+/g, "").trim());
     if (!body) continue;
     console.log(`Replying to cid=${post.cid}`);
     attempts++;
     if (await reply(api, post.cid, body)) replies++;
   }
-  if (attempts && !replies) {
-    throw new Error(
-      `@${api.botUsername}: expected at least 1 of ${attempts} replies to land, received 0 (source: reply() returned false; likely fix: check rate limit and bot credentials)`,
-    );
-  }
+  requireLanded(api, "replies", attempts, replies);
   console.log(`Replied to ${replies} posts`);
 }
 
@@ -1058,12 +990,12 @@ export async function unansweredMentions<T extends Post>(api: Api): Promise<T[]>
 // on every tick for the full MAX_AGE_MS window. Counts successful replies up to max.
 export async function mentionResponderBot(api: Api, opts: {
   max?: number;
-  respond: (post: Post, ctx: Api) => string | null | Promise<string | null>;
+  respond: (post: Post) => string | null | Promise<string | null>;
 }) {
   let replies = 0, attempts = 0;
   for (const p of await unansweredMentions(api)) {
     if (replies >= (opts.max ?? 10)) break;
-    const body = await opts.respond(p, api);
+    const body = await opts.respond(p);
     if (!body) {
       console.log(`cid=${p.cid}: nothing to say, skipping`);
       continue;
@@ -1076,18 +1008,13 @@ export async function mentionResponderBot(api: Api, opts: {
   // Every reply bounced (rate limit, deleted parent, 5xx). `max` bounds successes, not work,
   // so staying quiet here would burn a full run's worth of respond() calls per tick and still
   // report a green run to the fleet.
-  if (attempts && !replies) {
-    throw new Error(
-      `@${api.botUsername}: ${attempts} replies attempted, none landed; likely fix: check rate limit, bot credentials, and that the parent still exists`,
-    );
-  }
+  requireLanded(api, "replies", attempts, replies);
 }
 
 // Answers @mentions that carry (or reply to) an image: fetch the image bytes, run
 // transform, reply with its text — or upload {bytes,ext,contentType} to R2 and reply
 // with the public URL.
 export async function imageMentionBot(api: Api, opts: {
-  max?: number;
   transform: (
     imageBytes: Uint8Array,
     post: Post,
@@ -1095,8 +1022,9 @@ export async function imageMentionBot(api: Api, opts: {
 }) {
   let replies = 0;
   const failures: string[] = [];
-  for (const post of (await unansweredMentions(api)).slice(0, opts.max ?? 5)) {
-    const imageUrl = await resolveImageUrl(api, post);
+  for (const post of (await unansweredMentions(api)).slice(0, 5)) {
+    const imageUrl = extractImageUrl(post.body) ??
+      (post.parent_cid ? extractImageUrl((await fetchPost(api, post.parent_cid))?.body ?? "") : null);
     if (!imageUrl) {
       console.log(`cid=${post.cid}: no image found, skipping`);
       continue;
@@ -1167,7 +1095,7 @@ export async function dailyPostBot(api: Api, opts: {
   if (made == null) return;
   const { body, tags } = typeof made === "string" ? { body: made, tags: opts.tags } : made;
   console.log(`Posting: ${body.split("\n")[0].slice(0, 80)}`);
-  // Throw, never Deno.exit — under the in-server cron an exit would kill the whole isolate.
+  // Throw, never Deno.exit — under the in-server cron an exit would kill the whole process.
   if (!(await post(api, body, tags))) {
     throw new Error(
       `${api.botUsername}: expected POST /c to land, received a rejected post (source: post() returned false; likely fix: check rate limit and bot credentials)`,

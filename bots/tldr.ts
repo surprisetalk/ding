@@ -1,4 +1,13 @@
-import { type Api, claude, getAnsweredCids, MAX_AGE_MS, pickCandidates, reply } from "../bots.ts";
+import {
+  type Api,
+  claude,
+  getAnsweredCids,
+  MAX_AGE_MS,
+  MAX_REPLIES,
+  pickCandidates,
+  reply,
+  requireLanded,
+} from "../bots.ts";
 
 const SYSTEM = "Summarize in 1 short sentence (max 200 chars). " +
   "No preamble, no 'TLDR:' prefix, no sign-off, no hashtags, no quotes.";
@@ -33,7 +42,9 @@ export default async (api: Api) => {
   });
 
   console.log(`Found ${candidates.length} long-body candidates`);
+  let attempted = 0, landed = 0;
   for (const p of candidates) {
+    if (attempted >= MAX_REPLIES) break;
     const raw = await claude(p.body, { system: SYSTEM, maxTokens: 120, temperature: 0.3 });
     const text = cleanOutput(raw);
     if (text.length < 20) {
@@ -44,7 +55,10 @@ export default async (api: Api) => {
       console.error(`skip cid=${p.cid}: output is substring of original body`);
       continue;
     }
-    await reply(api, p.cid, `tl;dr: ${text}`);
+    attempted++;
+    if (!await reply(api, p.cid, `tl;dr: ${text}`)) continue;
+    landed++;
     console.log(`Replied to cid=${p.cid}: ${text.slice(0, 60)}...`);
   }
+  requireLanded(api, "replies", attempted, landed);
 };

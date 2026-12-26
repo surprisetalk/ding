@@ -1,5 +1,7 @@
-import { assertEquals } from "@std/assert";
-import { dnsDingId, githubDingId, parseLink } from "./checkmark.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import type pg from "postgres";
+import { exportJwk, genKey, idOf, pubHexOf, type Row } from "../dht.ts";
+import { dnsDingId, githubDingId, parseLink, runCheckmark } from "./checkmark.ts";
 
 Deno.test("parseLink", () => {
   assertEquals(parseLink("taylor.town"), { host: "taylor.town", handle: "" });
@@ -16,8 +18,11 @@ Deno.test("dnsDingId reads ding_id from a _ding TXT record", async () => {
     assertEquals(await dnsDingId("taylor.town"), id);
     Deno.resolveDns = (() => Promise.resolve([["unrelated"]])) as unknown as typeof Deno.resolveDns;
     assertEquals(await dnsDingId("taylor.town"), null);
-    Deno.resolveDns = (() => Promise.reject(new Error("NXDOMAIN"))) as unknown as typeof Deno.resolveDns;
+    Deno.resolveDns = (() => Promise.reject(new Deno.errors.NotFound())) as unknown as typeof Deno.resolveDns;
     assertEquals(await dnsDingId("taylor.town"), null);
+    // A broken resolver is not "no record".
+    Deno.resolveDns = (() => Promise.reject(new Error("resolver timeout"))) as unknown as typeof Deno.resolveDns;
+    await assertRejects(() => dnsDingId("taylor.town"), Error, "resolver timeout");
   } finally {
     Deno.resolveDns = orig;
   }
@@ -40,4 +45,35 @@ Deno.test("githubDingId matches bio and sanitizes the handle", async () => {
   } finally {
     globalThis.fetch = orig;
   }
+});
+
+Deno.test("runCheckmark: a mark that is still fresh is not proved again", async () => {
+  const kp = await genKey(), pubkey = await pubHexOf(kp), id = await idOf(pubkey);
+  const links = ["fresh.example", "due.example", "github.com/fresh", "github.com/due"];
+  const sql = ((q: TemplateStringsArray) =>
+    Promise.resolve(
+      q[0].includes("select target")
+        ? [{ target: id, claim: "dns:fresh.example" }, { target: id, claim: "github:fresh" }]
+        : q[0].includes("distinct on")
+        ? [{ pubkey, val: { links } }]
+        : [],
+    )) as unknown as ReturnType<typeof pg>;
+  const env: Record<string, string> = { DING_ORG_PK: pubkey, DING_ORG_SK: JSON.stringify(await exportJwk(kp)) };
+  const prev = Object.keys(env).map((k) => [k, Deno.env.get(k)] as const);
+  const { resolveDns } = Deno, { fetch } = globalThis;
+  const proved: string[] = [], marked: Row[] = [];
+  try {
+    for (const [k, v] of Object.entries(env)) Deno.env.set(k, v);
+    Deno.resolveDns = ((
+      name: string,
+    ) => (proved.push(name), Promise.resolve([[`ding_id=${id}`]]))) as unknown as typeof Deno.resolveDns;
+    globalThis.fetch = (url) => (proved.push(String(url)), Promise.resolve(Response.json({ bio: id })));
+    await runCheckmark({ sql, sink: (rows) => (marked.push(...rows), Promise.resolve()) });
+  } finally {
+    Deno.resolveDns = resolveDns;
+    globalThis.fetch = fetch;
+    for (const [k, v] of prev) v === undefined ? Deno.env.delete(k) : Deno.env.set(k, v);
+  }
+  assertEquals(proved, ["_ding.due.example", "https://api.github.com/users/due"]);
+  assertEquals(marked.map((r) => (r.mark as { v: string }).v), ["dns:due.example", "github:due"]);
 });

@@ -5,8 +5,7 @@ export default (api: Api) =>
     feedUrl: "https://bubbles.town/feed",
     itemRe: /<entry[^>]*>[\s\S]*?<\/entry>/g,
     parseItem: (x) => {
-      const { title: rawTitle, link } = atomTitleLink(x);
-      const title = decodeEntities(rawTitle);
+      const { title, link } = atomTitleLink(x);
       if (!title || !link) return null;
       const author = decodeEntities(m(/<author>[\s\S]*?<name>([\s\S]*?)<\/name>/, x)).replace(/\s+/g, " ").trim();
       const permalink = m(/(https:\/\/bubbles\.town\/entry\/\d+)/, x);

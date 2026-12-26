@@ -46,42 +46,27 @@ const ANIMALS: Record<string, string> = {
                ///-._ _ _ _ _ _ _}^ - - - - ~                     ~-- ,.-~`,
 };
 
-function wordWrap(text: string, width: number): string[] {
-  const words = text.split(/\s+/);
-  const lines: string[] = [];
-  let line = "";
-  for (const word of words) {
-    if (line && line.length + 1 + word.length > width) {
-      lines.push(line);
-      line = word;
-    } else {
-      line = line ? line + " " + word : word;
-    }
-  }
-  if (line) lines.push(line);
-  return lines.length ? lines : [""];
-}
+// createPost rejects a body over 4096 code points. 1000 code points wrapped at WIDTH, plus the largest animal, fit.
+const WIDTH = 36, MAX_TEXT = 1000;
+const len = (s: string) => [...s].length;
 
 function cowsay(text: string, animalKey: string): string {
-  const lines = wordWrap(text.replace(/\n/g, " ").trim(), 36);
-  const maxLen = Math.max(...lines.map((l) => l.length));
-  const border = " " + "_".repeat(maxLen + 2);
-  const bottom = " " + "-".repeat(maxLen + 2);
-
-  let bubble: string;
-  if (lines.length === 1)
-    bubble = `${border}\n< ${lines[0].padEnd(maxLen)} >\n${bottom}`;
-  else {
-    const mid = lines.map((l, i) => {
-      const pad = l.padEnd(maxLen);
-      if (i === 0) return `/ ${pad} \\`;
-      if (i === lines.length - 1) return `\\ ${pad} /`;
-      return `| ${pad} |`;
-    });
-    bubble = `${border}\n${mid.join("\n")}\n${bottom}`;
+  const cs = [...text.trim()];
+  const capped = cs.length > MAX_TEXT ? cs.slice(0, MAX_TEXT).join("") + "…" : text;
+  const lines = [""];
+  // Each match is a word, or a WIDTH-long piece of a longer word such as a URL.
+  for (const word of capped.match(new RegExp(`\\S{1,${WIDTH}}`, "gu")) ?? []) {
+    const line = lines[lines.length - 1];
+    if (!line) lines[lines.length - 1] = word;
+    else if (len(line) + 1 + len(word) > WIDTH) lines.push(word);
+    else lines[lines.length - 1] = `${line} ${word}`;
   }
-
-  return bubble + "\n" + ANIMALS[animalKey];
+  const maxLen = Math.max(...lines.map(len));
+  const bubble = lines.map((l, i) => {
+    const [left, right] = lines.length === 1 ? "<>" : i === 0 ? "/\\" : i === lines.length - 1 ? "\\/" : "||";
+    return `${left} ${l}${" ".repeat(maxLen - len(l))} ${right}`;
+  });
+  return [` ${"_".repeat(maxLen + 2)}`, ...bubble, ` ${"-".repeat(maxLen + 2)}`, ANIMALS[animalKey]].join("\n");
 }
 
 const ANIMAL_KEYS = Object.keys(ANIMALS);
@@ -89,5 +74,5 @@ const ANIMAL_KEYS = Object.keys(ANIMALS);
 export default (api: Api) =>
   mentionResponderBot(api, {
     max: 5,
-    respond: async (p, ctx) => cowsay(await resolveTextContent(ctx, p), ANIMAL_KEYS[p.cid % ANIMAL_KEYS.length]),
+    respond: async (p) => cowsay(await resolveTextContent(api, p), ANIMAL_KEYS[p.cid % ANIMAL_KEYS.length]),
   });

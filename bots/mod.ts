@@ -44,8 +44,8 @@ import welcome from "./welcome.ts";
 import youtube from "./youtube.ts";
 
 // The fleet. Key = bot name = bots/<name>.ts = the BOT_<NAME>_EMAIL/_PASSWORD env prefix
-// (uppercased). Static imports so Deno Deploy can bundle them; the cron in server.tsx and
-// `deno task bot <name>` are the only callers.
+// (uppercased). The cron in server.tsx and `deno task bot <name>` are the only
+// callers.
 export const BOTS: Record<string, (api: Api) => void | Promise<void>> = {
   ...personas,
   "8ball": bot_8ball,

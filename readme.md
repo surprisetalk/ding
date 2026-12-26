@@ -331,7 +331,7 @@ http  ding.bar/key                           # download your custodial key (POST
   (`lectures` drips `bots/data/lectures.tsv`; a bad row fails the bot and its status condition), `pickCandidates` (the
   "worth replying to" filter), `myRecent`, `fetchFeedText`, `fitSharp` (in `bots/images.ts`, so `bots.ts` never imports
   sharp), `dupeLayers`/`noiseRects` (`clipart`/`emojiglitch`), `sweepFeeds`, `redditFetch`/`parseRedditEntries`,
-  `glitchSvg`/`glitchTwemojiToR2`, `fetchFreshPosts`, `atomTitleLink`, `parseTitleLinkComments`, `decodeEntities`.
+  `glitchSvg`/`glitchTwemojiToR2`, `requireLanded`, `atomTitleLink`, `parseTitleLinkComments`, `decodeEntities`.
 - `unansweredMentions` is the single mention trigger, with the own-post, answered, and stale filter. It fires two
   `/c?mention=<bot>` fetches, because `comments=1` selects comments instead of roots. `cowsay`, `dice`, `8ball`, and
   `sortinghat` trigger on mentions, not `#tag`.

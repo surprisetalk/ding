@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   type Api,
   claude,
@@ -18,102 +18,61 @@ import {
   uploadToR2,
   verdictBot,
 } from "./bots.ts";
+import arxiv from "./bots/arxiv.ts";
+import blogs from "./bots/blogs.ts";
+import bubbles from "./bots/bubbles.ts";
+import cowsay from "./bots/cowsay.ts";
+import estimation from "./bots/estimation.ts";
+import geometry from "./bots/geometry.ts";
 import grouch from "./bots/grouch.ts";
+import hn from "./bots/hn.ts";
+import ooh from "./bots/ooh.ts";
+import reader from "./bots/reader.ts";
+import remind from "./bots/remind.ts";
+import summoner from "./bots/summoner.ts";
+import tldr from "./bots/tldr.ts";
+import youtube from "./bots/youtube.ts";
 import { toBraille } from "./bots/dither.ts";
 import sharp from "sharp";
 
-Deno.test("isLinkPost: bare url → true", () => {
+Deno.test("isLinkPost: a url with little prose", () => {
   assertEquals(isLinkPost("https://example.com/foo"), true);
-});
-
-Deno.test("isLinkPost: url + short blurb → true", () => {
   assertEquals(isLinkPost("fascinating read: https://example.com/foo"), true);
-});
-
-Deno.test("isLinkPost: no url → false", () => {
+  assertEquals(isLinkPost("https://a.com https://b.com see"), true);
   assertEquals(isLinkPost("just some prose with no links at all here"), false);
-});
-
-Deno.test("isLinkPost: url + long commentary → false", () => {
+  assertEquals(isLinkPost(""), false);
   const body = "Here is a deep analysis of the piece. The author argues " +
     "three distinct points, each worth examining. First, the epistemic frame. " +
     "Second, the causal claim. Third, the implications. See https://example.com/a";
   assertEquals(isLinkPost(body), false);
 });
 
-Deno.test("isLinkPost: empty body → false", () => {
-  assertEquals(isLinkPost(""), false);
-});
-
-Deno.test("isLinkPost: multiple urls, minimal text → true", () => {
-  assertEquals(isLinkPost("https://a.com https://b.com see"), true);
-});
-
-// ---- isFresh ----
-
-Deno.test("isFresh: 1h ago → true", () => {
+Deno.test("isFresh: inside MAX_AGE_MS, tolerates clock skew, throws on a bad timestamp", () => {
   assertEquals(isFresh(Date.now() - 60 * 60_000), true);
-});
-
-Deno.test("isFresh: just past MAX_AGE_MS → false", () => {
   assertEquals(isFresh(Date.now() - MAX_AGE_MS - 1000), false);
-});
-
-Deno.test("isFresh: invalid timestamp → throws", () => {
+  assertEquals(isFresh(Date.now() + 60_000), true);
   assertThrows(() => isFresh("not-a-date"), Error, "invalid timestamp");
 });
 
-Deno.test("isFresh: future timestamp → true (clock skew tolerant)", () => {
-  assertEquals(isFresh(Date.now() + 60_000), true);
-});
-
-// ---- extractPubDate ----
-
-Deno.test("extractPubDate: pubDate", () => {
+Deno.test("extractPubDate: pubDate, published, dc:date, or null", () => {
   assertEquals(
     extractPubDate("<item><pubDate>Wed, 01 Jan 2026 00:00:00 GMT</pubDate></item>"),
     "Wed, 01 Jan 2026 00:00:00 GMT",
   );
-});
-
-Deno.test("extractPubDate: published (atom)", () => {
   assertEquals(
     extractPubDate("<entry><published>2026-01-01T00:00:00Z</published></entry>"),
     "2026-01-01T00:00:00Z",
   );
-});
-
-Deno.test("extractPubDate: dc:date", () => {
   assertEquals(extractPubDate("<item><dc:date>2026-01-01</dc:date></item>"), "2026-01-01");
-});
-
-Deno.test("extractPubDate: missing → null", () => {
   assertEquals(extractPubDate("<item><title>x</title></item>"), null);
 });
 
-// ---- decodeEntities ----
-
-Deno.test("decodeEntities: named", () => {
+Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown and plain text unchanged", () => {
   assertEquals(decodeEntities("Style &amp; Emacs"), "Style & Emacs");
-});
-
-Deno.test("decodeEntities: decimal", () => {
   assertEquals(decodeEntities("Diel&#39;s daydreams"), "Diel's daydreams");
-});
-
-Deno.test("decodeEntities: hex", () => {
   assertEquals(decodeEntities("Diel&#x27;s daydreams"), "Diel's daydreams");
-});
-
-Deno.test("decodeEntities: double-encoded", () => {
   assertEquals(decodeEntities("don&amp;#39;t"), "don't");
-});
-
-Deno.test("decodeEntities: unknown entity left intact", () => {
   assertEquals(decodeEntities("a &bogus; b"), "a &bogus; b");
-});
-
-Deno.test("decodeEntities: plain string unchanged", () => {
   assertEquals(decodeEntities("Bird Stories"), "Bird Stories");
 });
 
@@ -180,8 +139,9 @@ const mentionApi = (opts: {
   mentions: Partial<Post>[];
   answered?: { parent_cid: number; created_at: string }[];
   replyFails?: number[];
+  parent?: () => Promise<Partial<Post>[]>; // answers `/c/<cid>`
 }) => {
-  const replies: number[] = [];
+  const replies: number[] = [], bodies: string[] = [];
   const api: Api = {
     botUsername: "bot_test",
     orgsR: [],
@@ -190,17 +150,18 @@ const mentionApi = (opts: {
     // The real `/c` treats `comments=1` as comments INSTEAD OF roots, so the harness must
     // issue both queries; serving mentions from only the root call proves it does.
     feed: (q) =>
-      Promise.resolve(
+      q.cid && opts.parent ? opts.parent() : Promise.resolve(
         q.mentions?.length ? (q.commentsOnly ? [] : opts.mentions) : (opts.answered ?? []),
       ),
-    post: (_body, o) => {
+    post: (body, o) => {
       const cid = Number(o.parentCid);
       if (opts.replyFails?.includes(cid)) return Promise.resolve(false);
       replies.push(cid);
+      bodies.push(body);
       return Promise.resolve(true);
     },
   };
-  return { api, replies };
+  return { api, replies, bodies };
 };
 
 const mention = (cid: number, over: Partial<Post> = {}): Post => ({
@@ -300,10 +261,48 @@ Deno.test("mentionResponderBot: all-null responds is quiet, not an error", async
   await mentionResponderBot(api, { respond: () => null });
 });
 
+// createPost rejects a body over 4096 code points. Every animal, against prose, one long URL, wide emoji, and the words
+// that waste the most width.
+Deno.test("cowsay: a long parent still fits in one post", async () => {
+  const url = `https://example.com/${"x".repeat(300)}`;
+  for (
+    const parent of [
+      `${"word ".repeat(300)}${url} ${"word ".repeat(400)}`,
+      "😀".repeat(3500),
+      `${"y".repeat(19)} `.repeat(170),
+    ]
+  ) {
+    const { api, bodies } = mentionApi({
+      mentions: [1, 2, 3, 4].map((cid) => mention(cid, { parent_cid: 9, body: "@bot_test" })),
+      parent: () => Promise.resolve([{ body: parent }]),
+    });
+    await cowsay(api);
+    assertEquals(bodies.length, 4);
+    for (const body of bodies) {
+      assertEquals([...body].length <= 4096, true, `reply length ${[...body].length}`);
+      const bubble = body.split("\n").filter((l) => /^[/|\\] .* [/|\\]$/u.test(l) && /word|x{9}|y{9}|😀/u.test(l));
+      assertEquals(bubble.length > 1 && bubble.every((l) => [...l].length <= 40), true, body);
+    }
+  }
+  const { api, bodies } = mentionApi({ mentions: [mention(4, { body: "@bot_test moo to you" })] });
+  await cowsay(api);
+  assertEquals(bodies[0].split("\n").slice(0, 3), [" ____________", "< moo to you >", " ------------"]);
+});
+
+// A database error used to read as "no parent", so the bot answered its own bare mention text.
+Deno.test("cowsay: a failed parent lookup throws instead of answering the mention text", async () => {
+  const { api, replies } = mentionApi({
+    mentions: [mention(1, { parent_cid: 9, body: "@bot_test" })],
+    parent: () => Promise.reject(new Error("database gone")),
+  });
+  await assertRejects(() => Promise.resolve(cowsay(api)), Error, "database gone");
+  assertEquals(replies, []);
+});
+
 // ---- verdictBot ----
 
 // Routes the harness's four GETs: answered walk (`usr&comments=1`), reacted walk
-// (`usr&reactions=1`), and the two fetchFreshPosts feeds. POST /c/<cid> records {cid, body}.
+// (`usr&reactions=1`), and pickCandidates' two feeds. POST /c/<cid> records {cid, body}.
 const verdictApi = (opts: {
   fresh: Post[];
   reacted?: { parent_cid: number; created_at: string }[];
@@ -556,10 +555,10 @@ Deno.test("scanBot: bot authors and stale posts are skipped", async () => {
   assertEquals(replies.map((r) => r.cid), [3]);
 });
 
-Deno.test("scanBot: honours max", async () => {
-  const { api, replies } = scanApi([scanPost(1, "x"), scanPost(2, "x"), scanPost(3, "x")]);
-  await scanBot(api, { max: 2, match: () => "hi" });
-  assertEquals(replies.length, 2);
+Deno.test("scanBot: at most 3 replies per run", async () => {
+  const { api, replies } = scanApi([scanPost(1, "x"), scanPost(2, "x"), scanPost(3, "x"), scanPost(4, "x")]);
+  await scanBot(api, { match: () => "hi" });
+  assertEquals(replies.length, 3);
 });
 
 // ---- pickCandidates ----
@@ -587,6 +586,99 @@ Deno.test("pickCandidates: excludeBots and reacted filter", async () => {
   const { api } = scanApi([scanPost(1, long, { created_by: "bot_x" }), scanPost(2, long), scanPost(3, long)]);
   const got = await pickCandidates(api, new Set(), { excludeBots: true, reacted: new Set([3]) });
   assertEquals(got.map((p) => p.cid), [2]);
+});
+
+// ---- a run that lands nothing ----
+
+const withFetch = async (handler: (url: string) => Response, f: () => Promise<unknown>) => {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (input) => Promise.resolve(handler(String(input)));
+  try {
+    await f();
+  } finally {
+    globalThis.fetch = orig;
+  }
+};
+
+// Every POST is refused, as createPost does past 10 a minute. `/c?usr=` (the bot's own history) is empty unless given.
+const refusingApi = (fresh: unknown[], own: unknown[] = []) => {
+  const posts: string[] = [];
+  const api: Api = {
+    botUsername: "bot_test",
+    orgsR: [],
+    users: () => Promise.resolve([]),
+    posted: () => Promise.resolve(new Set()),
+    feed: (q) => Promise.resolve(q.usrs?.length ? own : fresh),
+    post: (body) => (posts.push(body), Promise.resolve(false)),
+  };
+  return { api, posts };
+};
+
+const cids = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+Deno.test("reader: stops at 9 refused replies, then throws", async () => {
+  const { api, posts } = refusingApi(cids(12).map((cid) => scanPost(cid, `http://93.184.216.34/${cid}`)));
+  const html = `<html><head><title>T</title></head><body><article>${
+    `<p>${"This sentence is long enough to read as an article. ".repeat(6)}</p>`.repeat(4)
+  }</article></body></html>`;
+  await withFetch(
+    () => new Response(html, { headers: { "content-type": "text/html" } }),
+    () => assertRejects(() => reader(api), Error, "@bot_test: 9 replies attempted, none landed"),
+  );
+  assertEquals(posts.length, 9);
+});
+
+Deno.test("tldr: stops calling Claude after 9 refused replies, then throws", async () => {
+  const { api, posts } = refusingApi(cids(12).map((cid) => scanPost(cid, "some long prose ".repeat(50))));
+  const text = "A single sentence that sums up the whole post.";
+  let calls = 0;
+  await withClaude(
+    text,
+    () => assertRejects(() => tldr(api), Error, "@bot_test: 9 replies attempted, none landed"),
+    () => (calls++, Promise.resolve(new Response(JSON.stringify({ content: [{ text }] })))),
+  );
+  assertEquals([posts.length, calls], [9, 9]);
+});
+
+Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
+  // cid 1 is new, so it gets an ack. cid 2 was acked and is due, so it gets its reminder.
+  const due = scanPost(2, "1h tea", { created_at: new Date(Date.now() - 2 * 3_600_000).toISOString() });
+  const r = refusingApi([scanPost(1, "2h check the deploy"), due], [{ parent_cid: 2, body: "Got it, …" }]);
+  await assertRejects(() => remind(r.api), Error, "@bot_test: 2 replies attempted, none landed");
+  assertEquals(r.posts, ["Got it, I'll remind you in 2 hours.", "@alice Reminder: tea"]);
+
+  const s = refusingApi([{ ...scanPost(1, "some words"), child_comments: [] }]);
+  await assertRejects(() => summoner(s.api), Error, "@bot_test: 1 summons attempted, none landed");
+
+  const xml = `<item><title>T</title><link>https://arxiv.org/abs/1</link><pubDate>${
+    new Date().toUTCString()
+  }</pubDate></item>`;
+  await withFetch(
+    () => new Response(xml),
+    () => assertRejects(() => arxiv(refusingApi([]).api), Error, "@bot_test: 1 digests attempted, none landed"),
+  );
+});
+
+// ---- estimation ----
+
+// A one-character reply is a reaction, which child_comments leaves out, so no answer may be a single digit.
+Deno.test("estimation: every revealed answer takes more than one character to guess", async () => {
+  const now = Date.now, answers = new Set<string>();
+  try {
+    for (let day = 20_000; day < 20_050; day++) {
+      const asked = day * 86_400_000;
+      Date.now = () => asked + 86_400_000;
+      await estimation({
+        ...fakeApi([]),
+        feed: () => Promise.resolve([{ cid: 1, created_at: new Date(asked).toISOString(), child_comments: [] }]),
+        post: (body) => (answers.add(body), Promise.resolve(true)),
+      });
+    }
+  } finally {
+    Date.now = now;
+  }
+  assertEquals(answers.has("Answer: 11.8 inches"), true);
+  assertEquals([...answers].filter((a) => !/^Answer: \S{2,} /.test(a)), []);
 });
 
 // ---- dither ----
@@ -666,6 +758,72 @@ Deno.test("uploadToR2: 412 becomes R2Conflict, not a generic upload failure", as
     assertEquals(e instanceof R2Conflict, true);
     assertEquals((e as Error).message.includes("i/a1b2c3d4.png"), true);
   });
+});
+
+Deno.test("geometry: uploads a looping 256px GIF at 100 ms a frame", async () => {
+  await withFakeR2(200, async (reqs) => {
+    await geometry(fakeApi([]));
+    const m = await sharp(new Uint8Array(await reqs[0].arrayBuffer()), { animated: true }).metadata();
+    assertEquals([m.format, m.width, m.pageHeight, m.loop], ["gif", 256, 256, 0]);
+    assertEquals(m.pages! >= 8 && m.pages! <= 16, true, `${m.pages} frames`);
+    assertEquals(m.delay, Array(m.pages!).fill(100));
+  });
+});
+
+// ---- feeds ----
+
+// Records each post; `/c` answers empty.
+const postingApi = () => {
+  const posts: string[] = [];
+  return { posts, api: { ...fakeApi([]), post: (body: string) => (posts.push(body), Promise.resolve(true)) } };
+};
+
+// blogs also covers one dead feed beside a live one: the dead feed skips itself and the run still posts.
+Deno.test("feed bots: titles and links are posted with entities decoded", async () => {
+  const now = new Date().toISOString();
+  const item = `<item><title>Don&#39;t</title><link>https://x.example/?p=1&amp;r=2</link>` +
+    `<comments>https://c.example/?a=1&amp;b=2</comments><pubDate>${now}</pubDate></item>`;
+  const entry = `<entry><title>Don&#39;t</title><link href="https://x.example/?p=1&amp;r=2"/>` +
+    `<published>${now}</published></entry>`;
+  const feedOf = (url: string) =>
+    url.endsWith("blogs.json")
+      ? Response.json([{ title: "A", feed: "https://a.example" }, { title: "B", feed: "https://dead.example" }])
+      : url.includes("dead.example")
+      ? new Response("", { status: 500 })
+      : url.endsWith(".json")
+      ? Response.json([])
+      : new Response(url.includes("reddit") || url.includes("bubbles") ? `<feed>${entry}</feed>` : item);
+  for (const bot of [hn, ooh, blogs, bubbles, (api: Api) => redditBot(api, { subs: ["a"] })]) {
+    const { api, posts } = postingApi();
+    await withFetch(feedOf, () => Promise.resolve(bot(api)));
+    assertEquals(posts.length, 1);
+    assertStringIncludes(posts[0], "Don't\n\nhttps://x.example/?p=1&r=2");
+    assertEquals(posts[0].includes("&amp;"), false, posts[0]);
+  }
+});
+
+Deno.test("youtube: every feed failing throws instead of finishing quietly", async () => {
+  await withFetch(
+    () => new Response("", { status: 404 }),
+    () => assertRejects(() => youtube(postingApi().api), Error, "expected at least 1 of 50 feeds to load, received 0"),
+  );
+});
+
+// createPost rejects a body over 4096 code points, and a rejected post is retried on every run.
+Deno.test("redditBot: a long selftext is cut to fit in one post", async () => {
+  const { api, posts } = postingApi();
+  const entry = `<feed><entry><title>T</title><link href="https://r.example/1"/><published>${
+    new Date().toISOString()
+  }</published></entry></feed>`;
+  await withFetch(
+    (url) =>
+      url.endsWith(".json")
+        ? Response.json([{ data: { children: [{ data: { selftext: "😀".repeat(5000) } }] } }])
+        : new Response(entry),
+    () => redditBot(api, { subs: ["a"] }),
+  );
+  assertEquals(posts[0].split("\n")[2], "😀".repeat(3000) + "…");
+  assertEquals([...posts[0]].length <= 4096, true);
 });
 
 Deno.test("redditBot: every subreddit feed failing throws instead of finishing quietly", async () => {

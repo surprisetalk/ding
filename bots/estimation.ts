@@ -32,7 +32,7 @@ const QUESTIONS: Question[] = [
   { q: "How many emails are sent worldwide per day?", a: 333000000000, unit: "emails" },
   { q: "How many cars are scrapped in the US each year?", a: 12000000, unit: "cars" },
   { q: "How many miles of paved road are there in the US?", a: 4200000, unit: "miles" },
-  { q: "How far does light travel in one nanosecond (in feet)?", a: 1, unit: "foot" },
+  { q: "How far does light travel in one nanosecond (in inches)?", a: 11.8, unit: "inches" },
   { q: "How many soccer balls would it take to fill the Moon?", a: 1.3e24, unit: "soccer balls" },
   { q: "How many trees are there on Earth?", a: 3000000000000, unit: "trees" },
   { q: "How many transistors are in a modern smartphone chip?", a: 15000000000, unit: "transistors" },

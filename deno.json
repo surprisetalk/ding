@@ -25,6 +25,7 @@
     "@std/assert": "jsr:@std/assert@^1.0.19",
     "@std/crypto": "jsr:@std/crypto@^1.1.0",
     "@surprisetalk/pgtemp": "jsr:@surprisetalk/pgtemp@^0.3.1",
+    "aws4fetch": "npm:aws4fetch@^1.0.20",
     "ipaddr.js": "npm:ipaddr.js@^2.5.0",
     "linkedom": "npm:linkedom@^0.18.15",
     "sharp": "npm:sharp@^0.35.6",

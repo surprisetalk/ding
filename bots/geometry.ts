@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { type Api, dailyPostBot, seededRng, todaySeed, uploadToR2 } from "../bots.ts";
 
 const W = 256, H = 256;
@@ -109,119 +110,6 @@ function moire(frame: number, totalFrames: number, rng: () => number): Uint8Arra
 
 const PATTERNS = [concentricCircles, rotatingPolygon, spiral, checkerboard, moire];
 
-function lzwCompress(pixels: Uint8Array, minCodeSize: number): Uint8Array {
-  const clearCode = 1 << minCodeSize;
-  const eoiCode = clearCode + 1;
-  const output: number[] = [];
-
-  let codeSize = minCodeSize + 1;
-  let nextCode = eoiCode + 1;
-  const table = new Map<string, number>();
-
-  function initTable() {
-    table.clear();
-    for (let i = 0; i < clearCode; i++) table.set(String(i), i);
-    codeSize = minCodeSize + 1;
-    nextCode = eoiCode + 1;
-  }
-
-  let bitBuffer = 0;
-  let bitCount = 0;
-  const bytes: number[] = [];
-
-  function writeBits(code: number, size: number) {
-    bitBuffer |= code << bitCount;
-    bitCount += size;
-    while (bitCount >= 8) {
-      bytes.push(bitBuffer & 0xff);
-      bitBuffer >>= 8;
-      bitCount -= 8;
-    }
-  }
-
-  initTable();
-  writeBits(clearCode, codeSize);
-
-  let current = String(pixels[0]);
-  for (let i = 1; i < pixels.length; i++) {
-    const next = current + "," + pixels[i];
-    if (table.has(next))
-      current = next;
-    else {
-      writeBits(table.get(current)!, codeSize);
-      if (nextCode < 4096) {
-        table.set(next, nextCode++);
-        if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++;
-      } else {
-        writeBits(clearCode, codeSize);
-        initTable();
-      }
-      current = String(pixels[i]);
-    }
-  }
-
-  writeBits(table.get(current)!, codeSize);
-  writeBits(eoiCode, codeSize);
-  if (bitCount > 0) bytes.push(bitBuffer & 0xff);
-
-  const subBlocked: number[] = [];
-  for (let i = 0; i < bytes.length; i += 255) {
-    const chunk = bytes.slice(i, i + 255);
-    subBlocked.push(chunk.length, ...chunk);
-  }
-  subBlocked.push(0);
-
-  output.push(minCodeSize, ...subBlocked);
-  return new Uint8Array(output);
-}
-
-function encodeGif(frames: Uint8Array[], palette: number[][], delayCs: number): Uint8Array {
-  const parts: number[] = [];
-
-  parts.push(0x47, 0x49, 0x46, 0x38, 0x39, 0x61); // GIF89a
-
-  // Logical Screen Descriptor
-  parts.push(W & 0xff, W >> 8, H & 0xff, H >> 8);
-  const palBits = Math.ceil(Math.log2(PALETTE_SIZE)) - 1;
-  parts.push(0x80 | (palBits << 4) | palBits); // packed: GCT flag, color res, sort=0, GCT size
-  parts.push(0); // bg color
-  parts.push(0); // pixel aspect
-
-  // Global Color Table
-  for (let i = 0; i < (1 << (palBits + 1)); i++) {
-    const c = palette[i];
-    parts.push(c[0], c[1], c[2]);
-  }
-
-  // NETSCAPE2.0 Application Extension (loop forever)
-  parts.push(0x21, 0xff, 0x0b);
-  const ns = "NETSCAPE2.0";
-  for (let i = 0; i < 11; i++) parts.push(ns.charCodeAt(i));
-  parts.push(0x03, 0x01, 0x00, 0x00, 0x00); // sub-block: loop count = 0
-
-  const minCodeSize = palBits + 1;
-  for (const frame of frames) {
-    // Graphic Control Extension
-    parts.push(0x21, 0xf9, 0x04);
-    parts.push(0x04); // disposal: restore to bg, no transparency
-    parts.push(delayCs & 0xff, (delayCs >> 8) & 0xff); // delay
-    parts.push(0x00); // transparent color index (unused)
-    parts.push(0x00); // block terminator
-
-    // Image Descriptor
-    parts.push(0x2c);
-    parts.push(0, 0, 0, 0); // left, top
-    parts.push(W & 0xff, W >> 8, H & 0xff, H >> 8);
-    parts.push(0x00); // packed: no local color table
-
-    const compressed = lzwCompress(frame, minCodeSize);
-    for (let i = 0; i < compressed.length; i++) parts.push(compressed[i]);
-  }
-
-  parts.push(0x3b); // Trailer
-  return new Uint8Array(parts);
-}
-
 export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#art #geometry #bot",
@@ -232,10 +120,13 @@ export default (api: Api) =>
       const palette = makePalette(rng);
       const frameCount = 8 + Math.floor(rng() * 9);
 
-      const frames: Uint8Array[] = [];
-      for (let f = 0; f < frameCount; f++) frames.push(patternFn(f, frameCount, seededRng(seed)));
-
-      const gif = encodeGif(frames, palette, 10);
+      const rgb = new Uint8Array(W * H * 3 * frameCount);
+      for (let f = 0; f < frameCount; f++) {
+        const frame = patternFn(f, frameCount, seededRng(seed));
+        for (let i = 0; i < W * H; i++) rgb.set(palette[frame[i]], (f * W * H + i) * 3);
+      }
+      const gif = await sharp(rgb, { raw: { width: W, height: H * frameCount, channels: 3, pageHeight: H } })
+        .gif({ delay: Array(frameCount).fill(100), loop: 0 }).toBuffer();
       const date = new Date().toISOString().slice(0, 10);
       return await uploadToR2(gif, `geometry-${date}.gif`, "image/gif");
     },

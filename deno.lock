@@ -29,6 +29,7 @@
     "npm:@mozilla/readability@*": "0.6.0",
     "npm:@mozilla/readability@0.6": "0.6.0",
     "npm:@types/node@*": "18.16.19",
+    "npm:aws4fetch@^1.0.20": "1.0.20",
     "npm:ipaddr.js@^2.5.0": "2.5.0",
     "npm:keychain@1.5.0": "1.5.0",
     "npm:linkedom@~0.18.15": "0.18.15",
@@ -333,6 +334,9 @@
     },
     "@types/node@18.16.19": {
       "integrity": "sha512-IXl7o+R9iti9eBW4Wg2hx1xQDig183jj7YLn8F7udNceyfkbn1ZxmzZXuak20gR40D7pIkIY1kYGx5VIGbaHKA=="
+    },
+    "aws4fetch@1.0.20": {
+      "integrity": "sha512-/djoAN709iY65ETD6LKCtyyEI04XIBP5xVvfmNxsEP0uJB5tyaGBztSryRr4HqMStr9R06PisQE7m9zDTXKu6g=="
     },
     "boolbase@2.0.0": {
       "integrity": "sha512-DkVaaQHymRhpYEYo9x1oo7Q7B0Y6KJUsjm3c9eTyFDby4MHLBTwZ6ZDWBel5zrYxj1WsZgC5oLpiz+93MluXeA=="
@@ -1086,6 +1090,7 @@
       "jsr:@surprisetalk/pgtemp@~0.3.1",
       "npm:@electric-sql/pglite@0.5.16",
       "npm:@mozilla/readability@0.6",
+      "npm:aws4fetch@^1.0.20",
       "npm:ipaddr.js@^2.5.0",
       "npm:linkedom@~0.18.15",
       "npm:postgres@^3.4.5",

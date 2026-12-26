@@ -1,7 +1,7 @@
 // Responds to posts tagged #remind with time-delayed reminders.
 // Usage: tag a post #remind with body like "2h check the deploy".
 
-import { type Api, getJson, isFresh, reply } from "../bots.ts";
+import { type Api, getJson, isFresh, reply, requireLanded } from "../bots.ts";
 
 const DURATION_RE = /(\d+)\s*(m|min|h|hr|hour|d|day|w|week)s?\b/i;
 const MAX_MS = 7 * 86_400_000;
@@ -44,7 +44,7 @@ export default async (api: Api) => {
   );
 
   const now = Date.now();
-  let acks = 0, deliveries = 0;
+  let attempted = 0, acks = 0, deliveries = 0;
 
   for (const post of posts) {
     if (post.created_by === api.botUsername) continue;
@@ -62,15 +62,18 @@ export default async (api: Api) => {
         continue;
       }
       console.log(`Acking cid=${post.cid}: ${parsed.label}`);
+      attempted++;
       if (await reply(api, post.cid, `Got it, I'll remind you in ${parsed.label}.`)) acks++;
       continue;
     }
 
     if (!hasReminder && elapsed >= parsed.ms) {
       console.log(`Delivering reminder for cid=${post.cid}`);
+      attempted++;
       if (await reply(api, post.cid, `@${post.created_by} Reminder: ${parsed.message}`)) deliveries++;
     }
   }
 
   console.log(`Acked ${acks}, delivered ${deliveries} reminders`);
+  requireLanded(api, "replies", attempted, acks + deliveries);
 };

@@ -1,10 +1,12 @@
 import {
   type Api,
   atomTitleLink,
+  decodeEntities,
   fetchFeedText,
   firstMatch as m,
   getPostedUrls,
   post,
+  requireLanded,
   shuffle,
   slugTag,
   sweepFeeds,
@@ -25,9 +27,10 @@ const LOW_SIGNAL_TITLE = /^(mastodon post|note|micropost|untitled)\b|^\d{4}-\d{2
 const parseItems = (xml: string, b: Blog): Item[] => {
   const out: Item[] = [];
   for (const c of xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || []) {
-    const title = (m(/<title>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, c) ||
-      m(/<title>([\s\S]*?)<\/title>/, c)).trim();
-    const link = m(/<link>([\s\S]*?)<\/link>/, c).trim();
+    const title = decodeEntities(
+      m(/<title>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, c) || m(/<title>([\s\S]*?)<\/title>/, c),
+    ).trim();
+    const link = decodeEntities(m(/<link>([\s\S]*?)<\/link>/, c)).trim();
     const pub = m(/<pubDate>([\s\S]*?)<\/pubDate>/, c) ||
       m(/<dc:date>([\s\S]*?)<\/dc:date>/, c);
     if (!title || !link || !pub) continue;
@@ -54,7 +57,7 @@ const fetchFeed = async (b: Blog): Promise<Item[]> => {
     "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.5",
     FETCH_TIMEOUT_MS,
   );
-  return xml ? parseItems(xml, b) : [];
+  return parseItems(xml, b);
 };
 
 export default async (api: Api) => {
@@ -87,9 +90,5 @@ export default async (api: Api) => {
     console.log(`Posting: ${body.slice(0, 80)}`);
     if (await post(api, body, tags)) landed++;
   }
-  if (batch.length && !landed) {
-    throw new Error(
-      `blogs: expected at least 1 of ${batch.length} POSTs to land, received 0 (source: post() returned false; likely fix: check rate limit and bot credentials)`,
-    );
-  }
+  requireLanded(api, "posts", batch.length, landed);
 };

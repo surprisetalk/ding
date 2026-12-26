@@ -1,4 +1,4 @@
-import { type Api, isFresh, MAX_AGE_MS, paginate, post } from "../bots.ts";
+import { type Api, isFresh, MAX_AGE_MS, paginate, post, requireLanded } from "../bots.ts";
 
 const MAX_PER_RUN = 10;
 
@@ -30,6 +30,5 @@ export default async (api: Api) => {
     if (ok) landed++;
     console.log(`${ok ? "welcomed" : "FAILED"} @${u.name}`);
   }
-  // A run where every welcome bounced must not beat as finished.
-  if (todo.length && !landed) throw new Error(`welcome: ${todo.length} welcomes attempted, none landed`);
+  requireLanded(api, "welcomes", todo.length, landed);
 };

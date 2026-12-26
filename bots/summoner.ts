@@ -9,6 +9,7 @@ import {
   pick,
   type Post as BotPost,
   reply,
+  requireLanded,
 } from "../bots.ts";
 
 const IMAGE_BOTS = ["@bot_lowpoly", "@bot_pixelsort", "@bot_dither"];
@@ -36,17 +37,20 @@ export default async (api: Api) => {
   const imagePosts = eligible.filter((p) => extractImageUrl(p.body));
   const textPosts = eligible.filter((p) => !extractImageUrl(p.body));
 
-  let summoned = 0;
+  let attempted = 0, summoned = 0;
   if (imagePosts.length) {
     const p = pick(imagePosts), bot = pick(IMAGE_BOTS);
     console.log(`Summoning ${bot} on cid=${p.cid}`);
+    attempted++;
     if (await reply(api, p.cid, bot)) summoned++;
   }
   if (textPosts.length) {
     const p = pick(textPosts), bot = pick(TEXT_BOTS);
     console.log(`Summoning ${bot} on cid=${p.cid}`);
+    attempted++;
     if (await reply(api, p.cid, bot)) summoned++;
   }
 
   console.log(`Summoned ${summoned} bots`);
+  requireLanded(api, "summons", attempted, summoned);
 };
