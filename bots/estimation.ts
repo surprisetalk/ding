@@ -64,12 +64,22 @@ const QUESTIONS: Question[] = [
 function parseNumber(s: string): number | null {
   const cleaned = s.replace(/,/g, "").trim();
   const sci = cleaned.match(/^([\d.]+)\s*[xX×]\s*10\s*\^\s*(\d+)$/);
-  const suf = cleaned.match(/^([\d.]+)\s*([kmbt])$/i);
-  const mult: Record<string, number> = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 };
+  // A lone letter counts only at the end, so the unit in "3 miles" or "5 trees" is not a multiplier.
+  const suf = cleaned.match(/^([\d.]+)\s*(?:(thousand|million|billion|trillion)\b|([kmbt])$)/i);
+  const mult: Record<string, number> = {
+    k: 1e3,
+    thousand: 1e3,
+    m: 1e6,
+    million: 1e6,
+    b: 1e9,
+    billion: 1e9,
+    t: 1e12,
+    trillion: 1e12,
+  };
   const n = sci
     ? parseFloat(sci[1]) * Math.pow(10, +sci[2])
     : suf
-    ? parseFloat(suf[1]) * mult[suf[2].toLowerCase()]
+    ? parseFloat(suf[1]) * mult[(suf[2] ?? suf[3]).toLowerCase()]
     : parseFloat(cleaned);
   return Number.isFinite(n) && n > 0 ? n : null;
 }

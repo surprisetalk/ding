@@ -1,13 +1,4 @@
-import {
-  type Api,
-  claude,
-  getAnsweredCids,
-  MAX_AGE_MS,
-  MAX_REPLIES,
-  pickCandidates,
-  reply,
-  requireLanded,
-} from "../bots.ts";
+import { type Api, claude, getAnsweredCids, MAX_REPLIES, pickCandidates, reply, requireLanded } from "../bots.ts";
 
 const SYSTEM = "Summarize in 1 short sentence (max 200 chars). " +
   "No preamble, no 'TLDR:' prefix, no sign-off, no hashtags, no quotes.";
@@ -33,7 +24,7 @@ const cleanOutput = (s: string) => {
 };
 
 export default async (api: Api) => {
-  const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
+  const answered = await getAnsweredCids(api);
 
   const candidates = await pickCandidates(api, answered, {
     minBodyLen: MIN_BODY_LEN,

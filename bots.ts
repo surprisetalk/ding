@@ -240,10 +240,12 @@ export async function sweepFeeds<F, T>(
 // Feeds double-encode (&amp;#39;), so decode to a fixpoint rather than once.
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 export const decodeEntities = (s: string) => {
+  // fromCodePoint throws past U+10FFFF, so such an entity stays as it was.
+  const char = (entity: string, code: number) => code <= 0x10FFFF ? String.fromCodePoint(code) : entity;
   for (let i = 0; i < 3; i++) {
     const next = s
-      .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-      .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+      .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => char(m, parseInt(h, 16)))
+      .replace(/&#(\d+);/g, (m, d) => char(m, parseInt(d, 10)))
       .replace(/&([a-zA-Z]+);/g, (m, n) => ENTITIES[n] ?? m);
     if (next === s) return s;
     s = next;
@@ -404,31 +406,32 @@ const parseRedditEntries = (xml: string): RedditItem[] => {
 
 // ---- API helpers ----
 
-// How far back dedup looks. Every feed these bots read is a "recent items" feed and the item
+// How far back URL dedup looks. Every feed these bots read is a "recent items" feed and the item
 // freshness cutoff is 4–24h, so 30 days is a wide margin against a URL resurfacing.
 const DEDUP_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
-// My own recent rows, newest-first, back to `since`. filter selects the kind:
+// My own rows of the last MAX_AGE_MS, newest-first. filter selects the kind:
 // "&comments=1" -> char_length(body) > 1, "&reactions=1" -> single-grapheme votes, "" -> all.
-const myRecent = <T>(api: Api, filter: string, since: number) =>
-  paginate<T & { created_at: string }>(
+// The window is enough because each caller acts only on posts or users that pass isFresh, and a reply is newer than its
+// parent. At 10 posts a minute (POST_RATE_MAX) it holds at most 2,400 rows, under paginate's 5,000.
+export const myRecent = <T>(api: Api, filter: string) => {
+  const since = Date.now() - MAX_AGE_MS;
+  return paginate<T & { created_at: string }>(
     api,
     (p) => `/c?usr=${api.botUsername}${filter}&sort=new&limit=100&p=${p}`,
     { until: (r) => new Date(r.created_at).getTime() < since },
   );
+};
 
-const cidsOf = async (api: Api, filter: string, since?: number) =>
-  new Set(
-    (await myRecent<{ parent_cid: number }>(api, filter, since ?? Date.now() - DEDUP_WINDOW_MS))
-      .map((r) => r.parent_cid),
-  );
+const cidsOf = async (api: Api, filter: string) =>
+  new Set((await myRecent<{ parent_cid: number }>(api, filter)).map((r) => r.parent_cid));
 
-export const getAnsweredCids = (api: Api, opts: { since?: number } = {}) => cidsOf(api, "&comments=1", opts.since);
+export const getAnsweredCids = (api: Api) => cidsOf(api, "&comments=1");
 
 // Dedup for voting bots. `comments=1` filters char_length(body) > 1, so single-grapheme
 // votes are invisible to getAnsweredCids — a voter that only checks it re-judges the same
 // posts every tick and toggles its own votes off (the bug that plagued bot_critic).
-const getReactedCids = (api: Api, opts: { since?: number } = {}) => cidsOf(api, "&reactions=1", opts.since);
+const getReactedCids = (api: Api) => cidsOf(api, "&reactions=1");
 
 export async function getLastPostAge(api: Api, opts: { replies?: boolean } = {}): Promise<number> {
   const qs = opts.replies ? "&comments=1" : "";
@@ -778,11 +781,7 @@ export async function verdictBot(api: Api, opts: {
   maxActions?: number; // keep POSTs-per-verdict × maxActions under POST_RATE_MAX (10/min)
   temperature?: number;
 }) {
-  const since = Date.now() - MAX_AGE_MS;
-  const [answered, reacted] = await Promise.all([
-    getAnsweredCids(api, { since }),
-    getReactedCids(api, { since }),
-  ]);
+  const [answered, reacted] = await Promise.all([getAnsweredCids(api), getReactedCids(api)]);
   // bot_% authors excluded: verdict bots reacting to each other's replies would chain
   // one Haiku call per bot per 5-min tick with no terminating condition.
   const candidates = (await pickCandidates(api, answered, {
@@ -876,7 +875,6 @@ export async function redditBot(api: Api, opts: {
   freshnessMs?: number;
   perFeed?: "newest" | "all";
   selftext?: boolean;
-  tags?: (sub: string) => string;
 }) {
   const TIMEOUT = 15_000;
   const sample = shuffle([...opts.subs]).slice(0, opts.sample ?? opts.subs.length);
@@ -941,7 +939,7 @@ export async function redditBot(api: Api, opts: {
     lines.push("", `via ${it.author} on r/${it.sub}`);
     console.log(`Posting: ${it.title.slice(0, 60)}... (r/${it.sub})`);
     attempted++;
-    if (await post(api, lines.join("\n"), opts.tags?.(it.sub) ?? `#reddit #${slugTag(it.sub)} #bot`)) landed++;
+    if (await post(api, lines.join("\n"), `#reddit #${slugTag(it.sub)} #bot`)) landed++;
     else console.error(`Failed to post: ${it.title}`);
   }
   requireLanded(api, "posts", attempted, landed);
@@ -953,7 +951,7 @@ export async function scanBot(
   api: Api,
   opts: { match: (text: string) => string | null },
 ) {
-  const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
+  const answered = await getAnsweredCids(api);
   console.log(`Already answered ${answered.size} posts in last 4h`);
   const posts = await getJson<Post[]>(api, `/c?sort=new&limit=50`);
   let replies = 0, attempts = 0;
@@ -976,7 +974,7 @@ export async function scanBot(
 // comments INSTEAD OF roots, not in addition to them. One query can't see both, and a bot
 // summoned from a brand-new post is the common case.
 export async function unansweredMentions<T extends Post>(api: Api): Promise<T[]> {
-  const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
+  const answered = await getAnsweredCids(api);
   console.log(`Already answered ${answered.size} posts in last 4h`);
   const q = `/c?mention=${api.botUsername}&sort=new&limit=20`;
   const posts = (await Promise.all([getJson<T[]>(api, q), getJson<T[]>(api, `${q}&comments=1`)])).flat();

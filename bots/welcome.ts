@@ -1,4 +1,4 @@
-import { type Api, isFresh, MAX_AGE_MS, paginate, post, requireLanded } from "../bots.ts";
+import { type Api, isFresh, myRecent, post, requireLanded } from "../bots.ts";
 
 const MAX_PER_RUN = 10;
 
@@ -10,14 +10,8 @@ export default async (api: Api) => {
     return;
   }
 
-  const since = Date.now() - MAX_AGE_MS;
-  const mine = await paginate<{ body: string; created_at: string }>(
-    api,
-    (p) => `/c?usr=${api.botUsername}&sort=new&limit=100&p=${p}`,
-    { until: (r) => new Date(r.created_at).getTime() < since },
-  );
   const welcomed = new Set<string>();
-  for (const p of mine)
+  for (const p of await myRecent<{ body: string }>(api, ""))
     for (const m of (p.body ?? "").matchAll(/@(\w+)/g)) welcomed.add(m[1].toLowerCase());
 
   const todo = fresh.filter((u) => !welcomed.has(u.name.toLowerCase())).slice(0, MAX_PER_RUN);

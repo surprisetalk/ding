@@ -5,7 +5,6 @@ import {
   getJson,
   getLastPostAge,
   isFresh,
-  MAX_AGE_MS,
   pick,
   type Post as BotPost,
   reply,
@@ -28,7 +27,7 @@ export default async (api: Api) => {
   }
 
   const posts = await getJson<Post[]>(api, `/c?sort=new&limit=50`);
-  const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
+  const answered = await getAnsweredCids(api);
 
   const eligible = posts.filter((p) =>
     p.created_by !== api.botUsername && !answered.has(p.cid) && isFresh(p.created_at) && !hasBotMention(p)

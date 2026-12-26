@@ -3,7 +3,8 @@
 
 import { type Api, getJson, isFresh, reply, requireLanded } from "../bots.ts";
 
-const DURATION_RE = /(\d+)\s*(m|min|h|hr|hour|d|day|w|week)s?\b/i;
+// Not \d*\.?\d+: it matches the same text, but a post of 4,096 digits backtracks for over a minute.
+const DURATION_RE = /(\d+(?:\.\d+)?|\.\d+)\s*(m|min|h|hr|hour|d|day|w|week)s?\b/i;
 const MAX_MS = 7 * 86_400_000;
 const UNIT_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 const UNIT_NAME: Record<string, string> = { m: "minute", h: "hour", d: "day", w: "week" };
@@ -11,17 +12,19 @@ const UNIT_NAME: Record<string, string> = { m: "minute", h: "hour", d: "day", w:
 function parseDuration(body: string): { ms: number; message: string; label: string } | null {
   const match = body.match(DURATION_RE);
   if (!match) return null;
-  const n = parseInt(match[1]);
+  const n = parseFloat(match[1]);
   const unit = match[2][0].toLowerCase();
   const raw = n * UNIT_MS[unit];
   const clamped = raw > MAX_MS;
   const ms = Math.min(raw, MAX_MS);
   const after = body.slice((match.index || 0) + match[0].length).trim();
   const before = body.slice(0, match.index || 0).trim();
+  // createPost rejects a body over 4096 code points, and the delivery adds "@user Reminder: ".
+  const cs = [...(after || before || "reminder")];
   return {
     ms,
-    message: after || before || "reminder",
-    label: clamped ? "7 days (maximum)" : `${n} ${UNIT_NAME[unit]}${n > 1 ? "s" : ""}`,
+    message: cs.length > 1000 ? cs.slice(0, 1000).join("") + "…" : cs.join(""),
+    label: clamped ? "7 days (maximum)" : `${n} ${UNIT_NAME[unit]}${n !== 1 ? "s" : ""}`,
   };
 }
 

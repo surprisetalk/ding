@@ -4,7 +4,6 @@ import {
   extractImageUrl,
   firstLink,
   getAnsweredCids,
-  MAX_AGE_MS,
   MAX_REPLIES,
   pickCandidates,
   reply,
@@ -44,7 +43,7 @@ const smartTruncate = (text: string, max: number) => {
 };
 
 export default async (api: Api) => {
-  const answered = await getAnsweredCids(api, { since: Date.now() - MAX_AGE_MS });
+  const answered = await getAnsweredCids(api);
 
   const candidates = await pickCandidates(api, answered, {
     minBodyLen: 0,
@@ -85,7 +84,10 @@ export default async (api: Api) => {
 
     const truncated = smartTruncate(text, MAX_CHARS);
     const header = article.title ? `# [${article.title}](${url})\n\n` : `[${url}](${url})\n\n`;
-    const body = (header + truncated).split("\n").map((l) => l ? `> ${l}` : ">").join("\n");
+    const quoted = (header + truncated).split("\n").map((l) => l ? `> ${l}` : ">").join("\n");
+    // createPost rejects a body over 4096 code points, and the quote marks come on top of MAX_CHARS.
+    const cs = [...quoted];
+    const body = cs.length > 4096 ? cs.slice(0, 4095).join("") + "…" : quoted;
     attempted++;
     if (!await reply(api, p.cid, body)) continue;
     landed++;

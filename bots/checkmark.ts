@@ -96,18 +96,27 @@ export const runCheckmark = async (opts: { sql?: Sql; sink?: (rows: Row[]) => Pr
       const reg
         of await sql`select distinct on (pubkey) pubkey, val from dht where kind = 'usr' order by pubkey, ts desc`
     ) {
-      const id = await idOf(reg.pubkey);
-      for (const link of (reg.val.links ?? []) as string[]) {
-        const p = parseLink(link);
-        if (!p) continue;
-        const claim = p.host === "github.com" ? `github:${p.handle}` : `dns:${p.host}`;
-        if (fresh.has(`${id}:${claim}`)) continue; // before the proof: GitHub allows 60 unauthenticated requests an hour
-        try { // one flaky domain/handle must not abort the whole run
-          const proven = p.host === "github.com" ? await githubDingId(p.handle, id) : await dnsDingId(p.host) === id;
-          if (proven) await mark(id, claim, now + DAY);
-        } catch (e) {
-          console.error(`checkmark: ${link} proof failed: ${e instanceof Error ? e.message : e}`);
+      try { // one bad stored register must not abort the whole run
+        const id = await idOf(reg.pubkey), links = reg.val.links ?? [];
+        if (!Array.isArray(links)) throw new Error("expected links to be an array of strings");
+        for (const link of links as string[]) {
+          const p = parseLink(link);
+          if (!p) continue;
+          const claim = p.host === "github.com" ? `github:${p.handle}` : `dns:${p.host}`;
+          if (fresh.has(`${id}:${claim}`)) continue; // before the proof: GitHub allows 60 unauthenticated requests an hour
+          try { // one flaky domain/handle must not abort the whole run
+            const proven = p.host === "github.com" ? await githubDingId(p.handle, id) : await dnsDingId(p.host) === id;
+            if (proven) await mark(id, claim, now + DAY);
+          } catch (e) {
+            console.error(`checkmark: ${link} proof failed: ${e instanceof Error ? e.message : e}`);
+          }
         }
+      } catch (e) {
+        console.error(
+          `checkmark: skipped the usr register of ${reg.pubkey}: ${e instanceof Error ? e.message : e}, received ${
+            JSON.stringify(reg.val?.links)
+          }. fix: the key's owner signs a new register.`,
+        );
       }
     }
 

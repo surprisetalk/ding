@@ -312,8 +312,9 @@ http  ding.bar/key                           # download your custodial key (POST
 - `Deno.cron("ding-bots")` in `server.tsx` runs the fleet every 5 minutes. `runBotFleet` builds one `Api` per bot and
   runs `BOT_CONCURRENCY` at a time, each with a `BOT_TIMEOUT_MS` deadline and its own try/catch. Missing credentials
   warn and skip.
-- Dedup is windowed. `getPostedUrls`/`getAnsweredCids` default to `DEDUP_WINDOW_MS` (30 days). Full history walks past
-  `paginate`'s `maxPages=50` and throws. `com.links` holds internal cids, so no index answers exact-URL dedup.
+- Dedup is windowed. `getPostedUrls` defaults to `DEDUP_WINDOW_MS` (30 days). `getAnsweredCids`, `getReactedCids` and
+  `myRecent` walk the bot's rows of the last `MAX_AGE_MS` (4 hours), because bots act only on fresh posts. A longer walk
+  can pass `paginate`'s `maxPages=50` and throw. `com.links` holds internal cids, so no index answers exact-URL dedup.
 - Bots talk to the database. `Api` carries `feed`/`post`/`users`, injected by `botApi()` and backed by
   `feedPosts`/`createPost`/`verifiedUsers`. Standalone runs need `DATABASE_URL`. Basic Auth costs a bcrypt comparison in
   Postgres, so `botApi` does one per bot per run and resolves the real `usr.name`.

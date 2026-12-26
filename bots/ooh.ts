@@ -18,7 +18,7 @@ export default (api: Api) =>
       ).trim();
       const link = decodeEntities(m(/<link>([\s\S]*?)<\/link>/, x)).trim();
       if (!title || !link) return null;
-      const tagline = m(/<q>([\s\S]*?)<\/q>/, x).replace(/\s+/g, " ").trim();
+      const tagline = decodeEntities(m(/<q>([\s\S]*?)<\/q>/, x)).replace(/\s+/g, " ").trim();
       const body = tagline ? `${title}\n\n${link}\n\n“${tagline}”` : `${title}\n\n${link}`;
       const cats = extractCategoryTags(x).map((s) => `#${s}`).join(" ");
       return { link, body, tags: `#blog #ooh ${cats} #bot`.replace(/\s+/g, " ").trim() };

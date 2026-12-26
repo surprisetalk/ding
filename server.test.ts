@@ -3577,6 +3577,38 @@ Deno.test(
       assertEquals(d.val.links, ["taylor.town", "github.com/surprisetalk"]);
     });
 
+    await t.step("a stored register with a non-array links value does not stop the checkmark cron", async () => {
+      const { priv, pub, id } = await mkKey();
+      const good = await signRow("usr", nowSec(), { name: "good", bio: "", links: ["good.example"] }, priv, pub);
+      assertEquals((await (await postDb([good])).json()).ok, 1);
+      // ingestMsg refuses these rows, so SQL stands in for the rows stored before it did. They sort before every key.
+      const broken = [["0".repeat(64), 7], ["0".repeat(63) + "1", "text.example"]] as const;
+      for (const [pubkey, links] of broken) {
+        await sql`insert into dht (k, kind, pubkey, ts, sig, val)
+          values (${"bad" + links}, 'usr', ${pubkey}, 1, ${"0".repeat(128)}, ${sql.json({ links })})`;
+      }
+      const { resolveDns } = Deno, { fetch } = globalThis, { error } = console;
+      const proved: string[] = [], logged: string[] = [];
+      try {
+        Deno.resolveDns = ((name: string) => (proved.push(name), Promise.resolve([[`ding_id=${id}`]]))) as never;
+        globalThis.fetch = () => Promise.resolve(Response.json({ bio: "" }));
+        console.error = (...a: unknown[]) => void logged.push(a.join(" "));
+        await CRONS.find((c) => c.name === "ding-checkmark")!.run();
+      } finally {
+        Deno.resolveDns = resolveDns;
+        globalThis.fetch = fetch;
+        console.error = error;
+        await sql`delete from dht where k like 'bad%'`;
+      }
+      const marks = await sql`select val->'mark'->>'v' as v from dht where kind = 'mark' and target = ${id}`;
+      assertEquals(marks.map((r) => r.v), ["dns:good.example"]);
+      assertEquals(proved.filter((n) => n.length < "_ding.x.example".length), []); // no lookup per letter of a string
+      for (const [pubkey, links] of broken) {
+        const line = logged.find((l) => l.includes(pubkey)) ?? "";
+        assertStringIncludes(line, `received ${JSON.stringify(links)}`);
+      }
+    });
+
     await t.step("GET /db sets a resumable seq cursor and ?after= never re-fetches", async () => {
       const r1 = await app.request("http://db.ding.bar/?q=$msg");
       const cur = r1.headers.get("x-ding-cursor") ?? "";

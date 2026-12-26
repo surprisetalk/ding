@@ -9,5 +9,4 @@ export default (api: Api) =>
     freshnessMs: MAX_AGE_MS,
     selftext: false,
     perFeed: "all",
-    tags: () => "#hmmm #reddit #bot",
   });

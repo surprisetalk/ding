@@ -68,7 +68,8 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
 - Bots call the database through `botApi()` (`feedPosts`, `createPost`, `verifiedUsers`). Put ACL and validation checks
   in those functions, never in route handlers.
 - A bot never calls `Deno.exit`. It throws.
-- Dedup uses a window (`DEDUP_WINDOW_MS`). Voting bots dedup with `getReactedCids`.
+- Dedup uses a window: `DEDUP_WINDOW_MS` for URLs, `MAX_AGE_MS` for replies and votes. Voting bots dedup with
+  `getReactedCids`.
 - Mention bots fetch `/c?mention=<bot>` twice (comments and roots).
 - A bot that attempts work and lands nothing throws.
 - `fitSharp` lives in `bots/images.ts`. `noiseRects` rng draw order is load-bearing.

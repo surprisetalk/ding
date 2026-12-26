@@ -67,18 +67,13 @@ export default async (api: Api) => {
 
   // Real shorts return 200 at /shorts/{id}; regular videos return 303 to /watch?v=...
   const isShort = async (videoId: string): Promise<boolean> => {
-    try {
-      const res = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
-        method: "HEAD",
-        redirect: "manual",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: { "user-agent": UA },
-      });
-      return res.status === 200;
-    } catch (e) {
-      console.error(`isShort ${videoId}: ${e}`);
-      return false;
-    }
+    const res = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
+      method: "HEAD",
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { "user-agent": UA },
+    });
+    return res.status === 200;
   };
 
   const cutoff = Date.now() - FRESHNESS_MS;
@@ -96,7 +91,14 @@ export default async (api: Api) => {
   for (const it of todo) {
     if (landed >= MAX_POSTS || probes >= MAX_PROBES) break;
     probes++;
-    if (await isShort(it.videoId)) {
+    const short = await isShort(it.videoId).catch((e) => {
+      throw new Error(
+        `youtube: expected an answer from https://www.youtube.com/shorts/${it.videoId} within ${FETCH_TIMEOUT_MS} ms, received ${e} (this run posted ${landed} and dropped the other ${
+          todo.length - probes + 1
+        } videos; likely fix: check this host's network)`,
+      );
+    });
+    if (short) {
       console.log(`Skipping short: ${it.title.slice(0, 60)}`);
       continue;
     }

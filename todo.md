@@ -19,13 +19,6 @@
      it in one place.
   5. Test: a root post whose link has no og:image and no readable article still renders a card (favicon + no excerpt) —
      a column must never collapse.
-- [ ] A bot with more than 5,000 replies or votes in 30 days still finishes its run. `getAnsweredCids` and
-      `getReactedCids` (bots.ts) walk every recent row through `paginate` and throw at `maxPages=50`, as `getPostedUrls`
-      did for bot_blogs.
-  1. Give `Api` a lookup like `posted`: the subset of candidate cids this bot replied to (or reacted to) since a time.
-     Callers pass the cids of the posts they consider.
-  2. Delete `myRecent` and `cidsOf` once no caller remains.
-  3. Test in server.test.ts with the real `botApi`: 6,000 replies in the window, and the lookup answers.
 
 - [ ] You drop a room link into a post and talk to whoever is in it, and busy rooms climb the feed. Decision: real
       WebRTC, spartan — audio only, mesh, no SFU, no recording, no TURN. ~10% of peers behind symmetric NAT will fail to

@@ -29,6 +29,7 @@ import hn from "./bots/hn.ts";
 import ooh from "./bots/ooh.ts";
 import reader from "./bots/reader.ts";
 import remind from "./bots/remind.ts";
+import smallweb from "./bots/smallweb.ts";
 import summoner from "./bots/summoner.ts";
 import tldr from "./bots/tldr.ts";
 import youtube from "./bots/youtube.ts";
@@ -67,12 +68,13 @@ Deno.test("extractPubDate: pubDate, published, dc:date, or null", () => {
   assertEquals(extractPubDate("<item><title>x</title></item>"), null);
 });
 
-Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown and plain text unchanged", () => {
+Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown, out of range and plain text unchanged", () => {
   assertEquals(decodeEntities("Style &amp; Emacs"), "Style & Emacs");
   assertEquals(decodeEntities("Diel&#39;s daydreams"), "Diel's daydreams");
   assertEquals(decodeEntities("Diel&#x27;s daydreams"), "Diel's daydreams");
   assertEquals(decodeEntities("don&amp;#39;t"), "don't");
   assertEquals(decodeEntities("a &bogus; b"), "a &bogus; b");
+  assertEquals(decodeEntities("&#x10FFFF;&#x110000;&#1114112;"), "\u{10FFFF}&#x110000;&#1114112;");
   assertEquals(decodeEntities("Bird Stories"), "Bird Stories");
 });
 
@@ -628,6 +630,19 @@ Deno.test("reader: stops at 9 refused replies, then throws", async () => {
   assertEquals(posts.length, 9);
 });
 
+// Each line gains a "> " after the cut to MAX_CHARS, so many short lines grow past what createPost takes.
+Deno.test("reader: an article of many short lines is cut to fit in one post", async () => {
+  const { api, posts } = refusingApi([scanPost(1, "http://93.184.216.34/1")]);
+  const html = `<html><head><title>T</title></head><body><article><p>${
+    "This sentence is long enough to read as an article. ".repeat(6)
+  }</p><ul>${"<li>socks</li>".repeat(900)}</ul></article></body></html>`;
+  await withFetch(
+    () => new Response(html, { headers: { "content-type": "text/html" } }),
+    () => assertRejects(() => reader(api), Error, "none landed"),
+  );
+  assertEquals([[...posts[0]].length, posts[0].at(-1)], [4096, "…"]);
+});
+
 Deno.test("tldr: stops calling Claude after 9 refused replies, then throws", async () => {
   const { api, posts } = refusingApi(cids(12).map((cid) => scanPost(cid, "some long prose ".repeat(50))));
   const text = "A single sentence that sums up the whole post.";
@@ -659,6 +674,30 @@ Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
   );
 });
 
+Deno.test("remind: reads decimal durations and cuts a long message to fit in one post", async () => {
+  const due = scanPost(4, "1h " + "😀".repeat(4090), {
+    created_at: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+  });
+  const { api, posts } = refusingApi(
+    // The digits go last: a pattern that backtracks over them in cubic time never finishes.
+    [
+      scanPost(1, "1.5h check the oven"),
+      scanPost(2, ".5 hours tea"),
+      scanPost(3, "1 day"),
+      due,
+      scanPost(5, "1".repeat(4096)),
+    ],
+    [{ parent_cid: 4, body: "Got it, …" }],
+  );
+  await assertRejects(() => remind(api), Error, "4 replies attempted, none landed");
+  assertEquals(posts, [
+    "Got it, I'll remind you in 1.5 hours.",
+    "Got it, I'll remind you in 0.5 hours.",
+    "Got it, I'll remind you in 1 day.",
+    `@alice Reminder: ${"😀".repeat(1000)}…`,
+  ]);
+});
+
 // ---- estimation ----
 
 // A one-character reply is a reaction, which child_comments leaves out, so no answer may be a single digit.
@@ -679,6 +718,32 @@ Deno.test("estimation: every revealed answer takes more than one character to gu
   }
   assertEquals(answers.has("Answer: 11.8 inches"), true);
   assertEquals([...answers].filter((a) => !/^Answer: \S{2,} /.test(a)), []);
+});
+
+Deno.test("estimation: a guess reads a written magnitude, and a unit is not one", async () => {
+  const created_at = new Date(Date.now() - 86_400_000).toISOString();
+  for (
+    const [body, guess] of [
+      ["2 million", 2e6],
+      ["2 million golf balls", 2e6],
+      ["1.5 Billion", 1.5e9],
+      ["3 thousand", 3e3],
+      ["4 trillion trees", 4e12],
+      ["10k", 1e4],
+      ["2m", 2e6],
+      ["3 miles", 3],
+      ["5 trees", 5],
+      ["7 beats", 7],
+      ["250 kg", 250],
+      ["1.3e24", 1.3e24],
+      ["1.3 x 10^24", 1.3e24],
+    ] as const
+  ) {
+    const { api, posts } = postingApi();
+    const child_comments = [{ cid: 2, body, created_by: "alice" }];
+    await estimation({ ...api, feed: () => Promise.resolve([{ cid: 1, created_at, child_comments }]) });
+    assertStringIncludes(posts[0], `@alice with ${guess.toLocaleString()} (`, body);
+  }
 });
 
 // ---- dither ----
@@ -782,7 +847,7 @@ const postingApi = () => {
 Deno.test("feed bots: titles and links are posted with entities decoded", async () => {
   const now = new Date().toISOString();
   const item = `<item><title>Don&#39;t</title><link>https://x.example/?p=1&amp;r=2</link>` +
-    `<comments>https://c.example/?a=1&amp;b=2</comments><pubDate>${now}</pubDate></item>`;
+    `<comments>https://c.example/?a=1&amp;b=2</comments><q>Britain&#x27;s</q><pubDate>${now}</pubDate></item>`;
   const entry = `<entry><title>Don&#39;t</title><link href="https://x.example/?p=1&amp;r=2"/>` +
     `<published>${now}</published></entry>`;
   const feedOf = (url: string) =>
@@ -792,13 +857,14 @@ Deno.test("feed bots: titles and links are posted with entities decoded", async 
       ? new Response("", { status: 500 })
       : url.endsWith(".json")
       ? Response.json([])
-      : new Response(url.includes("reddit") || url.includes("bubbles") ? `<feed>${entry}</feed>` : item);
-  for (const bot of [hn, ooh, blogs, bubbles, (api: Api) => redditBot(api, { subs: ["a"] })]) {
+      : new Response(/reddit|bubbles|kagi/.test(url) ? `<feed>${entry}</feed>` : item);
+  for (const bot of [hn, ooh, blogs, bubbles, smallweb, (api: Api) => redditBot(api, { subs: ["a"] })]) {
     const { api, posts } = postingApi();
     await withFetch(feedOf, () => Promise.resolve(bot(api)));
     assertEquals(posts.length, 1);
     assertStringIncludes(posts[0], "Don't\n\nhttps://x.example/?p=1&r=2");
     assertEquals(posts[0].includes("&amp;"), false, posts[0]);
+    if (bot === ooh) assertStringIncludes(posts[0], "“Britain's”");
   }
 });
 
@@ -807,6 +873,31 @@ Deno.test("youtube: every feed failing throws instead of finishing quietly", asy
     () => new Response("", { status: 404 }),
     () => assertRejects(() => youtube(postingApi().api), Error, "expected at least 1 of 50 feeds to load, received 0"),
   );
+});
+
+Deno.test("youtube: a failed shorts probe throws, and says what the run posted and dropped", async () => {
+  const { api, posts } = postingApi();
+  let probes = 0;
+  await withFetch(
+    (url) => {
+      if (url.includes("/shorts/")) {
+        if (++probes === 1) return new Response(null, { status: 303 });
+        throw new DOMException("Signal timed out.", "TimeoutError");
+      }
+      const id = url.split("channel_id=")[1];
+      return new Response(
+        `<feed><entry><title>T</title><link href="https://www.youtube.com/watch?v=${id}"/><yt:videoId>${id}</yt:videoId>` +
+          `<published>${new Date().toISOString()}</published></entry></feed>`,
+      );
+    },
+    () =>
+      assertRejects(
+        () => youtube(api),
+        Error,
+        "received TimeoutError: Signal timed out. (this run posted 1 and dropped the other 49 videos",
+      ),
+  );
+  assertEquals([posts.length, probes], [1, 2]);
 });
 
 // createPost rejects a body over 4096 code points, and a rejected post is retried on every run.
