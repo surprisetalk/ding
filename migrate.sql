@@ -80,3 +80,6 @@ create or replace function refresh_score(cids int[]) returns void language sql a
 $$;
 
 drop view if exists stat_usr;
+
+-- One reaction per signing key: a foreign author has a null created_by, which com_reaction_once never matches.
+create unique index concurrently if not exists com_reaction_once_key on com (parent_cid, author_id, body) where char_length(body) = 1;

@@ -84,7 +84,7 @@ A pref is a label plus a vote. Table `pref(uid, kind, val, vote)`, PK `(uid, kin
   data-modifying `del` CTE does it.
 - Post reactions differ. ▲ and ▼ toggle independently. `com_reaction_once` (partial unique index on
   `(parent_cid, created_by, body)` where `char_length(body) = 1`) counts each once. `createPost` uses
-  `on conflict do nothing`.
+  `on conflict do nothing`. `com_reaction_once_key` does the same per signing key, for authors with no local user.
 - `pref` is invisible to `refresh_score` and to `stat_tag`/`stat_domain`. Personalization is a separate ranking stage.
 - Only a `usr` pref that inserts is validated. `pref.val` has no FK. A deleted account leaves its row, and removal must
   still work.
@@ -292,9 +292,10 @@ http  ding.bar/key                           # download your custodial key (POST
   `BOOTSTRAP` may be on a private address.
 - WebSocket live-tail: `ws://…/db?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
-  NOTIFY'd row once and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll `replicate`
-  stays the default. When a NOTIFY'd row cannot be read, the server closes every subscriber with 1011, and each
-  reconnects from its last cursor. The tests stub `sql.listen`, because the test database has no LISTEN/NOTIFY.
+  NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows
+  only. Short-poll `replicate` stays the default. When a NOTIFY'd row cannot be read, the server closes every subscriber
+  with 1011, and each reconnects from its last cursor. The tests stub `sql.listen`, because the test database has no
+  LISTEN/NOTIFY.
 - `POST /db` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory. `ingestMsg`
   takes a post-verify `gate(pubkey)` hook.
 - Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after

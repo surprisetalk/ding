@@ -93,6 +93,8 @@ create index com_parent_created_idx on com (parent_cid, created_at desc);
 -- A user's reaction counts once per post. createPost checks for the row before it inserts, so without this two
 -- concurrent clicks both pass the check and both insert.
 create unique index com_reaction_once on com (parent_cid, created_by, body) where char_length(body) = 1;
+-- The same rule per signing key: a foreign author has a null created_by, which com_reaction_once never matches.
+create unique index com_reaction_once_key on com (parent_cid, author_id, body) where char_length(body) = 1;
 create index com_by_created_idx on com (created_by, created_at desc);
 create index com_created_at_idx on com (created_at desc);
 create index com_score_idx on com (score desc);

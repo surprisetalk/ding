@@ -692,28 +692,32 @@ export const matchesQ = (r: Pick<DhtFull, "kind" | "tags" | "orgs" | "usrs">, qs
 
 let listenerHandle: { unlisten: () => Promise<void> } | null = null;
 let listenerStarting: Promise<{ unlisten: () => Promise<void> }> | null = null;
+// One NOTIFY at a time, so rows go out in commit order. A row that overtook a slow read would move a client's cursor
+// past the slow row. statement_timeout bounds each read, and a failed read drops every subscriber, so the queue empties.
+let dhtTurn: Promise<void> = Promise.resolve();
 const startDhtListener = async () => {
   if (listenerHandle) return;
   if (!listenerStarting) {
-    listenerStarting = sql.listen("dht", async (k: string) => {
-      if (wsSubs.size === 0) return;
-      try {
-        const [r] = await sql`
-          select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
-          where k = ${k} and orgs = '{}' and usrs = '{}'` as unknown as DhtFull[];
-        if (!r) return; // private/missing → never fans out over WS
-        for (const sub of wsSubs) if (matchesQ(r, sub.qs)) sub.onRow(r);
-      } catch (e) {
-        console.error(`ws live-tail: row ${k} not delivered:`, e); // postgres.js does not catch this callback
-        // The next row would move each client's cursor past this one, so every client must reconnect from its last cursor.
-        for (const sub of wsSubs) sub.fail();
-      }
-      // A rejected promise must not be cached — otherwise one DB blip kills live-tail for
-      // the whole isolate, since listenerHandle never becomes truthy to clear it.
-    }).catch((e) => {
-      listenerStarting = null;
-      throw e;
-    });
+    // A rejected promise must not be cached — otherwise one DB blip kills live-tail for
+    // the whole isolate, since listenerHandle never becomes truthy to clear it.
+    listenerStarting = sql.listen("dht", (k: string) =>
+      dhtTurn = dhtTurn.then(async () => {
+        if (wsSubs.size === 0) return;
+        try {
+          const [r] = await sql`
+            select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
+            where k = ${k} and orgs = '{}' and usrs = '{}'` as unknown as DhtFull[];
+          if (!r) return; // private/missing → never fans out over WS
+          for (const sub of wsSubs) if (matchesQ(r, sub.qs)) sub.onRow(r);
+        } catch (e) {
+          console.error(`ws live-tail: row ${k} not delivered:`, e); // postgres.js does not catch this callback
+          // The next row would move each client's cursor past this one, so every client must reconnect from its last cursor.
+          for (const sub of wsSubs) sub.fail();
+        }
+      })).catch((e) => {
+        listenerStarting = null;
+        throw e;
+      });
   }
   listenerHandle = await listenerStarting;
 };
@@ -933,11 +937,13 @@ const hasMailExchange = async (domain: string): Promise<boolean> => {
   return false;
 };
 
-// Signup email gate: reject known disposable domains and domains that can't receive mail.
+// Signup email gate: reject a length db.sql refuses, known disposable domains, and domains that can't receive mail.
 // Returns a user-facing reason when the email should be rejected, else null.
 export const badSignupEmail = async (email: string): Promise<string | null> => {
   const domain = email.split("@")[1]?.toLowerCase();
   if (!domain) return "that email address looks malformed.";
+  const len = [...email].length; // code points, as usr_email_check counts them
+  if (len < 4 || len > 64) return `expected an email of 4 to 64 characters, received ${len}.`;
   if (disposableDomains.has(domain)) return "please sign up with a different email provider.";
   if (!(await hasMailExchange(domain))) return "that email domain can't receive mail.";
   return null;
@@ -1422,7 +1428,8 @@ const form = async <K extends string = never>(
     });
   }
   const f: Record<string, string> = Object.fromEntries(
-    [...(await c.req.formData()).entries()].map(([k, v]) => [k, v.toString()]),
+    // Browsers send each textarea newline as CRLF, but maxlength counts it as one character.
+    [...(await c.req.formData()).entries()].map(([k, v]) => [k, v.toString().replace(/\r\n/g, "\n")]),
   );
   // Postgres text cannot hold a NUL; the driver would raise and the caller would get an opaque 500.
   const nul = Object.keys(f).find((k) => f[k].includes("\0"));
@@ -1442,6 +1449,10 @@ const form = async <K extends string = never>(
   }
   return f as Record<K, string> & Partial<Record<string, string>>;
 };
+// True for a path that a redirect keeps on this site. Browsers read `//host` and `/\host` as protocol-relative, and they
+// strip tabs and newlines first, so `/\t/host` is one too.
+// deno-lint-ignore no-control-regex
+const isLocalPath = (p: string) => /^\/(?![\/\\])[^\x00-\x1f]*$/.test(p);
 const host = (c: Context) => {
   const src = c.req.header("host") ?? new URL(c.req.url).host;
   const h = src.match(/^(?:www\.)?([^\/]+)\.([^\/]+)\./)?.[1];
@@ -2047,11 +2058,12 @@ const aggPairs = (a: string, me: string) =>
       'user_reactions', ${aggUserReactions(a, me)}`;
 
 // True when the trust root signed an unexpired mark for the row's author.
+// A scalar subquery, because Postgres can hash an exists() into a subplan that reads every org mark on each GET /.
 const checkedCol = (a: string) =>
   DING_ORG_PK
-    ? sql`exists(select 1 from dht m where m.kind='mark' and m.target = ${
+    ? sql`coalesce((select true from dht m where m.kind='mark' and m.target = ${
       sql(a)
-    }.author_id and m.pubkey = ${DING_ORG_PK} and m.val->'mark'->>'v' in ('email','payment','human') and (m.val->'mark'->>'exp')::bigint > extract(epoch from now()))`
+    }.author_id and m.pubkey = ${DING_ORG_PK} and m.val->'mark'->>'v' in ('email','payment','human') and (m.val->'mark'->>'exp')::bigint > extract(epoch from now()) limit 1), false)`
     : sql`false`;
 
 // What a user is known for, ranked by upvotes received. Profiles are world-readable, so
@@ -2544,8 +2556,7 @@ app.post("/login", async (c) => {
   }
   await setSignedCookie(c, "name", u.name, cookieSecret, cookieOpts);
   if (resendFailed) return c.redirect("/u?error=verify_resend_failed");
-  // Browsers read `//host` and `/\host` as protocol-relative, so only a single leading slash stays on-site.
-  return c.redirect(next && /^\/(?![\/\\])/.test(next) ? next : "/u");
+  return c.redirect(next && isLocalPath(next) ? next : "/u");
 });
 
 app.post("/logout", (c) => (deleteCookie(c, "name"), ok(c)));
@@ -2666,14 +2677,6 @@ app.post("/invite", authed, async (c) => {
   const e = (await form(c, "email")).email,
     n = Math.random().toString(36).slice(2),
     me = c.get("name")!;
-  // Code points, as usr_email_check counts them.
-  const len = [...e].length;
-  if (len < 4 || len > 64) {
-    throw new HTTPException(400, {
-      message:
-        `expected an email of 4 to 64 characters, received ${len}. source: the invite form. fix: check the address.`,
-    });
-  }
   const why = await badSignupEmail(e);
   if (why) throw new HTTPException(400, { message: `cannot invite ${JSON.stringify(e)}: ${why}` });
   // The lock serializes one inviter's requests, so concurrent POSTs cannot all pass the count and exceed the cap.
@@ -3218,6 +3221,11 @@ app.get("/o/new", authed, (c) =>
     { title: "new org" },
   ));
 
+// NOTE: A cancelled org's name is retired while its posts exist, even for its former owner, because visibleTo would show
+// them to the next buyer. Alternative: record the past owner and let them buy it back. It needs new state.
+// The match is case-sensitive, as in visibleTo.
+const orgHasPosts = (name: string) => sql`exists(select 1 from com where orgs && array[${name}]::text[])`;
+
 app.post("/o/new", authed, async (c) => {
   const { name } = await form(c, "name");
   if (!NAME_RE.test(name)) {
@@ -3227,8 +3235,9 @@ app.post("/o/new", authed, async (c) => {
     });
   }
 
-  const [existing] = await sql`select name from org where name = ${name}`;
-  if (existing) {
+  const [{ taken }] = await sql`
+    select exists(select 1 from org where name = ${name}) or ${orgHasPosts(name)} as taken`;
+  if (taken) {
     throw new HTTPException(409, {
       message: `Org name "${name}" is already taken.`,
     });
@@ -3276,18 +3285,22 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
   // the retry's idempotent branch below would never grant it.
   return await sql.begin(async (sql) => {
     const inserted = await sql`
-    insert into org ${sql({ name: orgName, created_by: creatorName, stripe_sub_id: subId })}
+    insert into org (name, created_by, stripe_sub_id)
+    select ${orgName}, ${creatorName}, ${subId} where not ${orgHasPosts(orgName)}
     on conflict (name) do nothing
     returning name
   `;
     if (!inserted.length) {
       const [existing] = await sql`select created_by, stripe_sub_id from org where name = ${orgName}`;
       if (existing?.stripe_sub_id === subId) return orgName; // idempotent retry, already created
+      const why = existing ? "already exists" : "still has posts from a cancelled org";
       console.error(
-        `createOrg collision: wanted "${orgName}" for ${creatorName} (sub=${subId}) but exists for ${existing?.created_by} (sub=${existing?.stripe_sub_id}). Manual reconciliation required.`,
+        `createOrg collision: wanted "${orgName}" for ${creatorName} (sub=${subId}) but it ${why}: ${
+          JSON.stringify(existing ?? null)
+        }. Manual reconciliation required.`,
       );
       throw new HTTPException(409, {
-        message: `Org "${orgName}" already exists. Your subscription ${subId} needs manual reconciliation.`,
+        message: `Org "${orgName}" ${why}. Your subscription ${subId} needs manual reconciliation.`,
       });
     }
     await sql`
@@ -3316,10 +3329,9 @@ app.get("/o/success", authed, async (c) => {
 });
 
 app.get("/o/:name", async (c) => {
-  const [org, members] = await Promise.all([
-    getOrg(c),
-    sql<{ name: string }[]>`select name from usr where ${c.req.param("name") ?? ""} = any(orgs_r)`,
-  ]);
+  const org = await getOrg(c);
+  // The stored spelling: org.name is citext, and orgs_r is text.
+  const members = await sql<{ name: string }[]>`select name from usr where ${org.name} = any(orgs_r)`;
   const viewer = c.get("name") ?? "";
   if (!members.some((m) => m.name === viewer)) throw new HTTPException(403, { message: "Access denied" });
 
@@ -3511,10 +3523,23 @@ app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
 });
 
 app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
+  // One statement: `for update` makes a second delete of the same reaction read the blank body, so it subtracts nothing.
+  // The row stays, because it can have replies. It locks the reaction, then its parent, in the order un-react does.
   const [cm] = await sql`
-    update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
-    where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!} returning parent_cid`;
+    with old as (
+      select cid, parent_cid, body from com
+      where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!} for update
+    ), blank as (
+      update com set body = '', thumb = null, links = '{}', mentions = '{}', domains = '{}'
+      from old where com.cid = old.cid
+    ), uncount as (
+      update com p set c_reactions = p.c_reactions
+        || hstore(old.body, greatest(coalesce((p.c_reactions->old.body)::int, 0) - 1, 0)::text)
+      from old where p.cid = old.parent_cid and char_length(old.body) = 1
+    )
+    select parent_cid from old`;
   if (!cm) return notFound();
+  if (cm.parent_cid) await refreshScores(cm.parent_cid);
   return c.redirect(cm.parent_cid ? `/c/${cm.parent_cid}` : "/");
 });
 
@@ -3538,16 +3563,15 @@ const POST_RATE_MAX = 10,
   POST_RATE_MS = 60_000;
 
 // Where a form POST sends the browser back to. Same-host only — an attacker-supplied
-// Referer must not turn our 302 into an open redirect. A leading `//` is rejected too:
-// `https://ding.bar//evil.com` passes the host check but its pathname is a
-// protocol-relative URL, and browsers follow that off-site.
+// Referer must not turn our 302 into an open redirect. `https://ding.bar//evil.com` passes
+// the host check, but its pathname is a protocol-relative URL, so isLocalPath refuses it.
 const refBack = (c: Context): string | null => {
   const ref = c.req.header("referer");
   if (!ref) return null;
   try {
     const u = new URL(ref);
-    if (u.host !== c.req.header("host") || u.pathname.startsWith("//")) return null;
-    return u.pathname + u.search;
+    const path = u.pathname + u.search;
+    return u.host === c.req.header("host") && isLocalPath(path) ? path : null;
   } catch {
     return null;
   }
@@ -3638,8 +3662,8 @@ const createPost = async (
         await sql`select cid from com where parent_cid = ${pid} and created_by = ${author} and body = ${body} and char_length(body) = 1 limit 1`;
       if (existing) {
         // One statement: the decrement runs only if this request deleted the reaction, so a double-click un-react
-        // cannot subtract twice.
-        await sql`with del as (delete from com where cid = ${existing.cid} returning 1)
+        // cannot subtract twice. The body test skips a row that /c/:cid/delete blanked and subtracted meanwhile.
+        await sql`with del as (delete from com where cid = ${existing.cid} and body = ${body} returning 1)
           update com set c_reactions = c_reactions || hstore(${body}, greatest(coalesce((c_reactions->${body})::int,0)-1, 0)::text)
           where cid = ${pid} and exists (select 1 from del)`;
         await refreshScores(pid);
@@ -3656,12 +3680,21 @@ const createPost = async (
           }. fix: add a #tag.`,
       });
     }
-    const badOrg = l.org.find((t) => !usr.orgs_w.includes(t));
-    if (badOrg) throw new HTTPException(403, { message: `you cannot write to org *${badOrg}` });
     tags = l.tag;
-    orgs = l.org;
+    // parseLabels lowercases *org, and visibleTo compares the stored spelling.
+    orgs = l.org.map((t) => {
+      const org = usr.orgs_w.find((w: string) => w.toLowerCase() === t);
+      if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
+      return org;
+    });
     usrs = l.usr;
   }
+
+  // A row that ingestMsg refuses is this author's input, e.g. a #tag too long to index.
+  const ingest = (...args: Parameters<typeof ingestMsg>) =>
+    ingestMsg(...args).catch((e) => {
+      throw e instanceof DhtReject ? new HTTPException(400, { message: e.message }) : e;
+    });
 
   if (pid && prm && body === "flag") {
     if (prm.created_by === author)
@@ -3669,7 +3702,7 @@ const createPost = async (
     if (prm.prm_hash) {
       // signed post -> sign a flag row; ingestMsg recomputes c_flags from distinct flaggers
       const key = await ensureKey(author);
-      await ingestMsg(await signRow("flag", nowSec(), { target: prm.prm_hash }, key.priv, key.pub));
+      await ingest(await signRow("flag", nowSec(), { target: prm.prm_hash }, key.priv, key.pub));
     } else {
       // One statement, so two concurrent flags by one user cannot both pass the "not yet a flagger" test.
       await sql`update com set c_flags = c_flags + 1, flaggers = array_append(flaggers, ${author}::citext)
@@ -3687,7 +3720,7 @@ const createPost = async (
     const key = await ensureKey(author);
     const payload = buildMsg({ parent: parentHash ?? undefined, tags, orgs, usrs, body });
     const row = await signRow("msg", nowSec(), payload, key.priv, key.pub);
-    const { cid } = await ingestMsg(row, { parentCid: pid ? +pid : null, comTags: tags });
+    const { cid } = await ingest(row, { parentCid: pid ? +pid : null, comTags: tags });
     if (cid == null) throw new HTTPException(500, { message: "post was logged but its com projection is missing." });
     cm = { cid };
   } else {

@@ -400,7 +400,12 @@ Deno.test(
         const body = fd({ email: "john@example.com", password: "password1!" });
         return app.request(`/login?next=${encodeURIComponent(next)}`, { method: "post", body });
       };
-      for (const [next, location] of [["/c/1", "/c/1"], ["//evil.example", "/u"], ["/\\evil.example", "/u"]]) {
+      for (
+        const [next, location] of [["/c/1", "/c/1"], ["//evil.example", "/u"], ["/\\evil.example", "/u"], [
+          "/\t/evil.example",
+          "/u",
+        ]]
+      ) {
         const res = await login(next);
         assertEquals([next, res.status, res.headers.get("location")], [next, 302, location]);
       }
@@ -739,16 +744,15 @@ Deno.test(
       assertEquals(count, 0);
     });
 
-    await t.step("POST /signup domain with no MX/A → ?error=bad_email, no account created", async () => {
-      const body = fd({
-        name: "nomx_user",
-        email: "someone@nxdomain.invalid", // fakeResolveDns throws NotFound for .invalid
-      });
-      const res = await app.request("/signup", { method: "POST", body });
-      assertEquals(res.status, 302);
-      assertStringIncludes(res.headers.get("location") ?? "", "/signup?error=bad_email");
-      const [{ count }] = await sql`select count(*)::int as count from usr where name = 'nomx_user'`;
-      assertEquals(count, 0);
+    await t.step("POST /signup no MX/A or over 64 characters → ?error=bad_email, no account created", async () => {
+      // fakeResolveDns throws NotFound for .invalid
+      for (const email of ["someone@nxdomain.invalid", "x".repeat(53) + "@example.com"]) {
+        const res = await app.request("/signup", { method: "POST", body: fd({ name: "bad_email_user", email }) });
+        assertEquals([email, res.status], [email, 302]);
+        assertStringIncludes(res.headers.get("location") ?? "", "/signup?error=bad_email");
+        const [{ count }] = await sql`select count(*)::int as count from usr where name = 'bad_email_user'`;
+        assertEquals(count, 0);
+      }
     });
 
     await t.step("badSignupEmail fails OPEN on a transient resolver error", async () => {
@@ -1496,6 +1500,45 @@ Deno.test(
       assertEquals(stripeCreateCalls.length, 0);
       mStripe.checkout.sessions.create = origCreate;
     });
+
+    await t.step("a mixed-case org takes posts at any case, and its name is retired while they exist", async () => {
+      const hook = async (type: string, object: unknown) => {
+        const body = JSON.stringify({ type, data: { object } });
+        const headers = { "stripe-signature": "valid" };
+        return (await app.request("/api/stripe-webhook", { method: "POST", body, headers })).status;
+      };
+      const buy = (subscription: string, creatorName: string) =>
+        hook("checkout.session.completed", { subscription, metadata: { orgName: "CapsOrg", creatorName } });
+      assertEquals(await buy("sub_caps", "john_doe"), 200);
+      const post = await app.request("/c", {
+        method: "POST",
+        body: fd({ body: "caps secret", tags: "#x *CapsOrg" }),
+        headers: authHeaders,
+      });
+      assertEquals(post.status, 302);
+      const cid = cidFromLocation(post.headers.get("location")!);
+      assertEquals((await sql`select orgs from com where cid = ${cid}`)[0].orgs, ["CapsOrg"]);
+      const cookie = await loginCookie("john@example.com");
+      for (const path of ["/o/CapsOrg", "/o/capsorg"])
+        assertEquals([path, (await app.request(path, { headers: { cookie } })).status], [path, 200]);
+
+      assertEquals(await buy("sub_caps", "john_doe"), 200); // Stripe's retry still answers 200 after the org has posts
+      assertEquals(await hook("customer.subscription.deleted", { id: "sub_caps" }), 200);
+      const jane = basic("jane@example.com", "password1!");
+      const again = await app.request("/o/new", { method: "POST", body: fd({ name: "CapsOrg" }), headers: jane });
+      assertEquals(again.status, 409);
+      const { error } = console, logs: string[] = [];
+      console.error = (...a: unknown[]) => void logs.push(a.join(" "));
+      try {
+        assertEquals(await buy("sub_jane", "jane_doe"), 409); // a checkout that began before the first post
+      } finally {
+        console.error = error;
+      }
+      assertStringIncludes(logs.join("\n"), "still has posts from a cancelled org");
+      assertEquals((await sql`select 1 from org where name = 'CapsOrg'`).length, 0);
+      assertEquals((await sql`select orgs_r from usr where name = 'jane_doe'`)[0].orgs_r.includes("CapsOrg"), false);
+      assertEquals((await app.request(`/c/${cid}`, { headers: jane })).status, 404);
+    });
   }),
 );
 
@@ -1814,7 +1857,7 @@ Deno.test(
       assertEquals(canary.email_verified_at, null);
     });
 
-    await t.step("POST /c/:p reaction toggle removes on second click", async () => {
+    await t.step("POST /c/:p reaction toggle removes on second click, and a delete uncounts it too", async () => {
       const [seed] =
         await sql`insert into com (created_by, body, tags) values ('BugHunter42', 'toggle test', '{humor}') returning cid`;
       const res1 = await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "👍" }), headers: janeAuth });
@@ -1828,6 +1871,23 @@ Deno.test(
       const [gone] =
         await sql`select count(*)::int as c from com where parent_cid = ${seed.cid} and body = '👍' and created_by = 'jane_doe'`;
       assertEquals(gone.c, 0);
+
+      // A delete of the reaction row, twice, subtracts it once, so the next reaction counts from 0 again.
+      const react = () =>
+        app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "👍" }), headers: janeAuth });
+      const count = async () => (await sql`select c_reactions->'👍' as r from com where cid = ${seed.cid}`)[0].r;
+      assertEquals((await react()).status, 302);
+      const [mine] = await sql`select cid from com where parent_cid = ${seed.cid} and body = '👍'`;
+      for (let i = 0; i < 2; i++) {
+        const del = await app.request(`/c/${mine.cid}/delete`, {
+          method: "POST",
+          body: new FormData(),
+          headers: janeAuth,
+        });
+        assertEquals([del.status, del.headers.get("location"), await count()], [302, `/c/${seed.cid}`, "0"]);
+      }
+      assertEquals((await react()).status, 302);
+      assertEquals(await count(), "1");
     });
 
     await t.step("POST /c/:p self-reaction blocked with error feedback", async () => {
@@ -3186,6 +3246,17 @@ Deno.test(
       assertEquals(html.includes(`/c/${cid}/delete`), false);
     });
 
+    await t.step("one key's ▲ counts once per post, whatever its ts", async () => {
+      const { priv, pub } = await mkKey();
+      const ts = nowSec();
+      const up = (ts: number) => signRow("msg", ts, buildMsg({ parent: GOLDEN_K, body: "▲" }), priv, pub);
+      const { ok, bad, errors } = await (await postDb([await up(ts - 1), await up(ts)])).json();
+      assertEquals([ok, bad], [1, 1]);
+      assertStringIncludes(errors[0], "com_reaction_once_key");
+      const [{ ups }] = await sql`select c_reactions->'▲' as ups from com where hash = ${GOLDEN_K}`;
+      assertEquals(ups, "1");
+    });
+
     await t.step("GET /db refuses a malformed ?t= instead of draining everything", async () => {
       for (const t of ["2026-11-18", "", "20261399000000", "20260230000000", "00000101000000"]) {
         const res = await app.request(`http://db.ding.bar/?q=$msg&t=${encodeURIComponent(t)}`);
@@ -3243,20 +3314,31 @@ Deno.test(
       assertEquals(count, 0);
     });
 
-    await t.step("custodial web post signs into the dht log (com.hash + dht row)", async () => {
-      const f = fd({ body: "custodial hello", tags: "#cust" });
+    await t.step("custodial web post signs into the dht log (com.hash + dht row), with CRLF as LF", async () => {
       const res = await app.request("/c", {
         method: "POST",
-        body: f,
-        headers: basic("carol@x.com", "carolpass"),
+        body: "tags=%23cust&body=" + "x%0D%0A".repeat(2047) + "xy", // 4096 characters with LF, 6143 with CRLF
+        headers: { ...basic("carol@x.com", "carolpass"), "content-type": "application/x-www-form-urlencoded" },
       });
       assertEquals(res.status, 302);
       const cid = cidFromLocation(res.headers.get("location")!);
-      const [com] = await sql`select hash, author_id, created_by from com where cid = ${cid}`;
+      const [com] = await sql`select hash, author_id, created_by, body from com where cid = ${cid}`;
       assertExists(com.hash);
       assertEquals(com.created_by, "carol");
-      const [d] = await sql`select k from dht where k = ${com.hash}`;
-      assertExists(d);
+      const [d] = await sql`select val->>'body' as body from dht where k = ${com.hash}`;
+      const lf = "x\n".repeat(2047) + "xy";
+      assertEquals([com.body, d.body], [lf, lf]);
+    });
+
+    await t.step("a web post whose #tag is too long to index answers 400 with the reason, not a 500", async () => {
+      const tags = "#" + hex(crypto.getRandomValues(new Uint8Array(8000))); // random, because Postgres compresses repeats
+      const res = await app.request("/c", {
+        method: "POST",
+        body: fd({ body: "long tag", tags }),
+        headers: basic("carol@x.com", "carolpass"),
+      });
+      assertEquals(res.status, 400);
+      assertStringIncludes(await res.text(), "index row");
     });
 
     await t.step("private @user DM stays OFF the public log (unsigned com, no dht row)", async () => {
@@ -3407,15 +3489,15 @@ Deno.test(
       }
     });
 
-    await t.step("a live row that cannot be read closes every subscriber, so none skips it", async () => {
+    await t.step("live rows go out in commit order, and one that cannot be read closes every subscriber", async () => {
       const { priv, pub } = await mkKey();
-      const [lost, next] = await Promise.all(
-        ["lost once", "the next row"].map((body) =>
+      const [lost, slow, next] = await Promise.all(
+        ["lost once", "a slow read", "the next row"].map((body) =>
           signRow("msg", nowSec(), buildMsg({ tags: ["tail"], body }), priv, pub)
         ),
       );
       let notify = (_k: string): Promise<void> => Promise.reject(new Error("no listener"));
-      let failing = false;
+      let failing = false, hold: Promise<void> | undefined;
       // PGlite holds one connection, so a stub stands in for LISTEN and the test sends each NOTIFY.
       setSql(
         new Proxy(sql, {
@@ -3426,7 +3508,11 @@ Deno.test(
                 return Promise.resolve({ unlisten: () => Promise.resolve() });
               }
               : Reflect.get(t, p),
-          apply: (t, _this, a) => failing ? Promise.reject(new Error("db blip")) : Reflect.apply(t, undefined, a),
+          apply: (t, _this, a) => {
+            const run = () => Reflect.apply(t, undefined, a), held = hold;
+            hold = undefined; // only the next query waits
+            return failing ? Promise.reject(new Error("db blip")) : held ? held.then(run) : run();
+          },
         }) as never,
       );
       const { error } = console, logs: string[] = [];
@@ -3463,12 +3549,18 @@ Deno.test(
         assertEquals(subs.map((x) => x.got), [[], []]);
         const again = await open(seq); // the same cursor drains the lost row, and the tail still works
         assertEquals(again.got, [lost.k]);
-        assertEquals((await (await postDb([next])).json()).ok, 1);
-        await notify(next.k);
+        assertEquals((await (await postDb([slow, next])).json()).ok, 2);
+        const read = Promise.withResolvers<void>();
+        hold = read.promise;
+        const sends = [slow.k, next.k].map((k) => notify(k));
+        await Promise.race([sends[1], new Promise((r) => setTimeout(r, 100))]);
+        assertEquals(again.got, [lost.k]); // the second row waits for the first
+        read.resolve();
+        await Promise.all(sends);
         failing = true;
         await notify(next.k); // the server closes after it sends the row, so the row arrives first
         await again.closed;
-        assertEquals(again.got, [lost.k, next.k]);
+        assertEquals(again.got, [lost.k, slow.k, next.k]);
       } finally {
         console.error = error;
         await server.shutdown();
@@ -5337,13 +5429,13 @@ Deno.test(
           return app.request("/c", { method: "POST", body: f, headers });
         };
         tagger.reply = "coding";
-        // A form body carries CRLF line breaks, as a browser sends them.
+        // A form body carries CRLF line breaks, as a browser sends them. form() turns them into LF.
         const text = `Worth a read & more\r\n${origin}/page`;
         const res = await post(text);
         // Compose comes straight back from the POST: the text never travels in a URL.
         assertEquals([res.status, res.headers.get("location")], [200, null]);
         const html = await res.text();
-        assertEquals(textarea(html), text);
+        assertEquals(textarea(html), `Worth a read & more\n${origin}/page`);
         assertEquals(labels(html), "#coding");
         assertStringIncludes(html, note);
         assertEquals(html.includes("could not read the page"), false);
