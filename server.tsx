@@ -19,6 +19,7 @@ export const resend = new Resend(Deno.env.get("RESEND_API_KEY") || "re_missing")
 import Stripe from "stripe";
 import { parseHTML } from "linkedom";
 import { Readability } from "@mozilla/readability";
+import ipaddr from "ipaddr.js";
 import { timingSafeEqual } from "@std/crypto/timing-safe-equal";
 import { type Api, claude, extractImageUrl, fetchPublic, R2Conflict, readCapped, uploadToR2 } from "./bots.ts";
 import { BOTS } from "./bots/mod.ts";
@@ -145,12 +146,18 @@ const extractMentions = (b: string) => [
 const normHost = (h: string) => h.trim().toLowerCase().replace(/^www\./, "");
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
+// Captures the host of each URL: an IPv6 address, or letters, digits, emoji, and joiners such as "-". In
+// "https://x.org](https://y.org)" new URL would read the markup as part of the host. The rest of the URL is consumed, so a
+// URL in its path or query is no second host, but a URL after a joiner such as "," or "](" is.
+const URL_HOST_RE =
+  /https?:\/\/(?:[^\s<>"\/\\?#\[\]()]*@)?(\[[0-9a-fA-F:.]+\]|[\p{L}\p{M}\p{N}\p{Extended_Pictographic}\u200c\u200d·・._%-]+)(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
+
 export const extractDomains = (b: string): string[] => {
   const out = new Set<string>();
-  for (const m of b.matchAll(/https?:\/\/[^\s<>"]+/g)) {
+  for (const [, name] of b.matchAll(URL_HOST_RE)) {
     try {
       // A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
-      const host = normHost(new URL(trimUrl(m[0])).hostname.replace(/[^a-z0-9\]]+$/, ""));
+      const host = normHost(new URL(`https://${name}`).hostname.replace(/[^a-z0-9\]]+$/, ""));
       if (host) out.add(host);
     } catch {
       /**/
@@ -450,8 +457,8 @@ const asReject = (e: unknown, source: string): unknown =>
     )
     : e;
 
-// discoverPeers reads at most PEER_READ_MAX bytes of peer rows in all, so a few large rows would stop gossip. This bound
-// fits about 512 of the largest ones. A node.tsx row with one origin takes about 400 bytes.
+// discoverPeers reads at most PEER_READ_MAX bytes of peer rows in all, so a few large rows would hide the rest. This
+// bound fits about 512 of the largest ones. A node.tsx row with one origin takes about 400 bytes.
 const PEER_READ_MAX = 1024 * 1024;
 const PEER_ROW_MAX = PEER_READ_MAX / 512;
 
@@ -861,7 +868,8 @@ export const replicate = async (
 // Gossip discovery: read peer rows from a node to learn other nodes' dialable origins, newest first.
 // NOTE: The drain is oldest first, and a live peer announces hourly, so its row is among the newest. node.tsx mirrors
 // the first few. Alternative: keep the drain order. It resists new keys that grab a slot, but dead peers hold every slot.
-// One page of the drain holds 10,000 rows, so past that many keys these are the newest of the oldest 10,000.
+// One page of the drain holds 10,000 rows, and this reads its first PEER_READ_MAX bytes. Past either bound the oldest rows
+// win: a live peer moves to the end each hour, so a flood of free keys hides it. The bootstrap is still mirrored.
 export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[]; serves: string[] }[]> => {
   const res = await fetch(`${bootstrap}/?q=$peer`, { signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {
@@ -871,7 +879,19 @@ export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[];
   }
   const src = `discoverPeers: GET ${bootstrap}/?q=$peer`;
   const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
-  return (await readPeerBody(res, PEER_READ_MAX, src)).split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+  if (!res.body) throw new Error(`${src}: expected a response body, received none`);
+  const { bytes, whole } = await readCapped(res.body, PEER_READ_MAX);
+  const text = new TextDecoder().decode(bytes);
+  // A cut body can end inside a row, so only the lines that a newline ends count.
+  const lines = (whole ? text : text.slice(0, text.lastIndexOf("\n") + 1)).split("\n").map((l) => l.trim()).filter(
+    Boolean,
+  );
+  if (!whole) {
+    console.warn(
+      `${src}: expected at most ${PEER_READ_MAX} bytes of peer rows, received more. using the first ${lines.length} rows.`,
+    );
+  }
+  return lines.map((l) => {
     let r: { ips?: unknown; serves?: unknown };
     try {
       r = JSON.parse(l);
@@ -1345,7 +1365,7 @@ const Meta = (
   labelHref?: (l: string) => string,
   votesOnly?: boolean,
 ) => {
-  const lh = labelHref ?? ((l: string) => `/c?${PFX[l[0]] ?? "tag"}=${l.slice(1)}`);
+  const lh = labelHref ?? ((l: string) => `/c?${PFX[l[0]] ?? "tag"}=${encodeURIComponent(l.slice(1))}`);
   return (
     <div class="meta">
       {c.created_at && (
@@ -1464,7 +1484,6 @@ const cookieOpts = { maxAge: 60 * 60 * 24 * 365, path: "/", httpOnly: true, same
 const notFound = () => {
   throw new HTTPException(404, { message: "Not found." });
 };
-// Each name in `required` must be present, so its field types as string; every other field may be undefined.
 const formData = (c: Context): Promise<FormData> =>
   c.req.formData().catch((e) => {
     throw new HTTPException(400, {
@@ -1472,6 +1491,7 @@ const formData = (c: Context): Promise<FormData> =>
     });
   });
 
+// Each name in `required` must be present, so its field types as string; every other field may be undefined.
 const form = async <K extends string = never>(
   c: Context,
   ...required: K[]
@@ -1661,10 +1681,15 @@ app.use("*", async (c, next) => {
 
 // Trusted-ish client IP: Cloudflare's CF-Connecting-IP first (unspoofable behind CF), else the
 // first x-forwarded-for hop, else a shared "unknown" bucket. Used by every per-IP rate limiter.
-const clientIp = (c: Context): string =>
-  c.req.header("cf-connecting-ip")?.trim() ||
-  (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim() ||
-  "unknown";
+// One subscriber holds a whole IPv6 /64 and can send each request from a new address in it, so the /64 is the key.
+const clientIp = (c: Context): string => {
+  const ip = c.req.header("cf-connecting-ip")?.trim() || (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim();
+  if (!ipaddr.isValid(ip)) return ip || "unknown";
+  const addr = ipaddr.process(ip); // an IPv4-mapped address becomes its IPv4
+  return addr instanceof ipaddr.IPv6
+    ? new ipaddr.IPv6([...addr.parts.slice(0, 4), 0, 0, 0, 0]) + "/64"
+    : addr.toString();
+};
 
 // Sliding-window limiter over a Map of timestamps. Returns false when `k` is already at `max`
 // within `windowMs` (caller rejects); otherwise records the hit and returns true.
@@ -2027,14 +2052,22 @@ app.use("*", async (c, next) => {
 // Every route below reads its whole body into memory. The cap counts bytes as they stream, because a chunked body
 // declares no content-length.
 const capBody = (max: number): MiddlewareHandler => async (c, next) => {
-  const { body } = c.req.raw;
-  if (!body) return next();
-  const declared = +(c.req.header("content-length") ?? 0);
-  if (declared > max) {
-    throw new HTTPException(413, {
-      message: `upload is ${(declared / MB).toFixed(1)} MB — the limit is ${Math.floor(max / MB)} MB.`,
+  const { url, method, headers, body } = c.req.raw;
+  // The fetch spec forbids these methods, so the new Request below would throw.
+  if (/^(TRACE|TRACK|CONNECT)$/i.test(method)) {
+    throw new HTTPException(405, {
+      message: `expected a method such as GET or POST, received ${method}. fix: send GET.`,
     });
   }
+  if (!body) return next();
+  const tooBig = (received: string) =>
+    new HTTPException(413, {
+      message: `expected at most ${
+        Math.floor(max / MB)
+      } MB of body, received ${received}. fix: send a smaller file or body.`,
+    });
+  const declared = +(c.req.header("content-length") ?? 0);
+  if (declared > max) throw tooBig(`${(declared / MB).toFixed(1)} MB`);
   // A client that goes away mid-upload (closed tab, dropped mobile connection, a proxy timing out) is a client-side
   // truncation, so name it and return 400, not a bare 500.
   const { bytes, whole } = await readCapped(body, max).catch((e) => {
@@ -2043,13 +2076,8 @@ const capBody = (max: number): MiddlewareHandler => async (c, next) => {
         `upload did not finish — the connection dropped before the whole body arrived (${e.message}). nothing was saved; try again.`,
     });
   });
-  if (!whole) {
-    throw new HTTPException(413, {
-      message: `expected a body of at most ${Math.floor(max / MB)} MB, received more. fix: send a smaller file.`,
-    });
-  }
+  if (!whole) throw tooBig("more");
   // Not new Request(c.req.raw, …): that reads its signal, and Deno then logs a deprecation notice.
-  const { url, method, headers } = c.req.raw;
   c.req.raw = new Request(url, { method, headers, body: bytes });
   await next();
 };
@@ -2234,7 +2262,7 @@ type FeedQuery = {
   shallow?: boolean; // no child_comments
 };
 
-export const feedPosts = (o: FeedQuery) => {
+const feedPosts = (o: FeedQuery) => {
   const me = o.viewer ?? "",
     rT = o.orgsR ?? [],
     tags = o.tags ?? [],
@@ -2243,10 +2271,14 @@ export const feedPosts = (o: FeedQuery) => {
     mens = o.mentions ?? [],
     www = (o.www ?? []).map(normHost);
   // A reply, not a reaction. A blank row (a deleted comment, or an un-reacted reaction) stays as a marker while this
-  // viewer can read a reply to it. Inside the exists, the unqualified columns of visibleTo are those of r.
-  const shown = (x: Frag) =>
-    sql`(char_length(${x}.body) > 1 or (${x}.body = '' and exists (
-      select 1 from com r where r.parent_cid = ${x}.cid and char_length(r.body) > 1 and ${visibleTo(rT, me)})))`;
+  // viewer can read a reply at most `depth` levels below it, through markers only. Inside the exists, the unqualified columns
+  // of visibleTo are those of the innermost com.
+  const shown = (a: string, depth: number): Frag =>
+    depth === 0
+      ? sql`char_length(${sql(a)}.body) > 1`
+      : sql`(char_length(${sql(a)}.body) > 1 or (${sql(a)}.body = '' and exists (
+      select 1 from com ${sql("r" + depth)} where ${sql("r" + depth)}.parent_cid = ${sql(a)}.cid
+        and ${shown("r" + depth, depth - 1)} and ${visibleTo(rT, me)})))`;
   // The later null overwrites the flaggers of c.*: who flagged a post stays out of the JSON.
   return sql<Com[]>`
     select c.*, null as flaggers, ${checkedCol("c")} as checked,
@@ -2260,10 +2292,10 @@ export const feedPosts = (o: FeedQuery) => {
       checkedCol("gc")
     },
           ${aggPairs("gc", me)}
-        ) from com gc where gc.parent_cid = ch.cid and ${shown(sql`gc`)} and ${
+        ) from com gc where gc.parent_cid = ch.cid and ${shown("gc", 1)} and ${
       visibleTo(rT, me)
     } order by gc.created_at desc)
-      ) from com ch where ch.parent_cid = c.cid and ${shown(sql`ch`)} and ${
+      ) from com ch where ch.parent_cid = c.cid and ${shown("ch", 2)} and ${
       visibleTo(rT, me)
     } order by ch.created_at desc) as child_comments`
   }
@@ -2635,11 +2667,7 @@ const home = async (
                 {presets.map((t: { tag: string }) => (
                   <a
                     key={t.tag}
-                    href={buildAdditiveLink(
-                      cur,
-                      t.tag[0] === "*" ? "org" : t.tag[0] === "@" ? "usr" : "tag",
-                      t.tag.slice(1),
-                    )}
+                    href={buildAdditiveLink(cur, PFX[t.tag[0]], t.tag.slice(1))}
                     class="tag-preset"
                   >
                     {t.tag}
@@ -3450,11 +3478,11 @@ app.get("/o/success", authed, async (c) => {
   return c.redirect(`/o/${await createOrg(session, "GET /o/success")}`);
 });
 
-app.get("/o/:name", async (c) => {
+app.get("/o/:name", authed, async (c) => {
   const org = await getOrg(c);
   // The stored spelling: org.name is citext, and orgs_r is text.
   const members = await sql<{ name: string }[]>`select name from usr where ${org.name} = any(orgs_r)`;
-  const viewer = c.get("name") ?? "";
+  const viewer = c.get("name")!;
   if (!members.some((m) => m.name === viewer)) throw new HTTPException(403, { message: "Access denied" });
 
   return c.render(
@@ -3634,12 +3662,15 @@ app.post("/api/stripe-webhook", async (c) => {
 });
 
 app.get("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
-  const [cm] = await sql`select body from com where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!}`;
+  // A signed DM has a hash too, but the drain serves it only to its recipients.
+  const [cm] = await sql`select body, hash is not null and orgs = '{}' and usrs = '{}' as public_log
+    from com where cid = ${c.req.param("cid")} and created_by = ${c.get("name")!}`;
   if (!cm) return notFound();
   return c.render(
     <section>
       <h2>Delete?</h2>
       <pre>{cm.body.slice(0, 200)}</pre>
+      {cm.public_log && <p>this post is signed and public: delete hides it here, but copies in the public log stay.</p>}
       <form method="post">
         <button type="submit">confirm</button> <a href={`/c/${c.req.param("cid")}`}>cancel</a>
       </form>
@@ -4019,16 +4050,23 @@ app.post("/p", async (c) => {
     });
   }
 
-  if (kind === "usr") {
-    // LabelVote is never rendered on your own profile, so reaching here means a hand-made
-    // request. Say so plainly rather than redirecting to a page that renders no error.
-    if (val.toLowerCase() === n.toLowerCase())
-      throw new HTTPException(400, { message: `you cannot follow or mute yourself (@${n}).` });
-    // Only validate when this will INSERT. pref.val has no FK (a partial one isn't
-    // expressible), so a followed account that is later deleted leaves the row behind —
-    // and rejecting the removal too would strand it on /u forever.
-    const [have] = await sql`select 1 from pref where uid = ${n} and kind = 'usr' and val = ${val}`;
-    if (!have) {
+  // LabelVote is never rendered on your own profile, so reaching here means a hand-made
+  // request. Say so plainly rather than redirecting to a page that renders no error.
+  if (kind === "usr" && val.toLowerCase() === n.toLowerCase())
+    throw new HTTPException(400, { message: `you cannot follow or mute yourself (@${n}).` });
+  // Only validate when this will INSERT. pref.val has no FK (a partial one isn't
+  // expressible), so a followed account that is later deleted leaves the row behind —
+  // and rejecting the removal too would strand it on /u forever. An older row can hold a longer label, too.
+  const [have] = await sql`select 1 from pref where uid = ${n} and kind = ${kind} and val = ${val}`;
+  if (!have) {
+    // The indexes of pref refuse a row over about 2,700 bytes. 253 is the longest DNS name, and 100 is createPost's #tag.
+    const max = kind === "www" ? 253 : 100, chars = [...val].length;
+    if (chars > max) {
+      throw new HTTPException(400, {
+        message: `POST /p label: expected at most ${max} characters, received ${chars}. fix: shorten it.`,
+      });
+    }
+    if (kind === "usr") {
       const [u] = await sql<{ name: string }[]>`select name from usr where name = ${val}`;
       if (!u) throw new HTTPException(404, { message: `no user named @${val}.` });
       val = u.name; // store the canonical casing, not whatever the form carried
@@ -4159,7 +4197,9 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
       : null;
     const userMatches = q.q
       ? await sql<{ name: string }[]>`select name from usr
-                   where name ilike ${"%" + q.q + "%"} or bio ilike ${"%" + q.q + "%"}
+                   where email_verified_at is not null and (name ilike ${"%" + q.q + "%"} or bio ilike ${
+        "%" + q.q + "%"
+      })
                    order by (name ilike ${q.q + "%"}) desc, length(name) asc
                    limit 5`
       : [];
@@ -4318,6 +4358,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
                 email
                 <input type="email" name="email" required />
               </label>
+              <input type="text" name="url" tabindex={-1} autocomplete="off" class="hp" aria-hidden="true" />
               <button type="submit">create account</button>
               <p class="note-sm">
                 already have one?{" "}
@@ -4435,7 +4476,7 @@ app.get("/embed", async (c) => {
     where c.parent_cid is null and c.orgs = '{}' and c.usrs = '{}' and char_length(c.body) > 1
       and c.domains @> ${[domain]}::text[]
       and exists(select 1 from unnest((string_to_array(c.body, ${url}))[2:]) rest
-        where rest !~ '^/*([[:alnum:]%=&~+-]|[_.,;:!?]+[[:alnum:]%=&~+/(-])')
+        where rest !~ '^/*([[:alnum:]%=&~+@$-]|[_.,;:!?]+[[:alnum:]%=&~+/(-])|^/+[(*'']+[[:alnum:]]')
     order by c.created_at asc limit 5
   `;
   return c.html(page(
@@ -4519,6 +4560,14 @@ app.post("/i", authed, capBody(MAX_UPLOAD_BYTES + MB / 16), async (c) => {
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new HTTPException(413, {
       message: `${file.name || id} is ${(file.size / MB).toFixed(1)} MB — the limit is ${MAX_UPLOAD_BYTES / MB} MB.`,
+    });
+  }
+  // A username cannot hold a colon, so this key never meets the user's bucket for posts.
+  // NOTE: 30 uploads a minute per user bounds the rate, not the stored bytes. Alternative: a byte budget per account. It
+  // bounds the R2 bill, but it needs a stored counter.
+  if (!rateHit(postRate, `i:${c.get("name")}`, 30, POST_RATE_MS)) {
+    throw new HTTPException(429, {
+      message: "too many uploads. expected: at most 30 a minute. received: more. fix: wait a minute.",
     });
   }
   const ext = m[2].toLowerCase();
@@ -4882,13 +4931,14 @@ export const CRONS: { name: string; schedule: string; periodS: number; run: () =
     // Unverified self-signups have no password, so they wrote no com row. A DM may still name one (com.usrs has no foreign
     // key), and visibleTo grants it by name: a named account stays, or the next holder of its name reads the DM.
     // `invited_by = name` limits it to self-signups (pending real invites stay). An org member stays too: Stripe bills
-    // the seat until the owner removes it.
+    // the seat until the owner removes it. A peer's signed DM can keep an old spelling of the name, so the names compare as
+    // citext. No index serves that, but Postgres scans com once per run, not once per account, and the run is daily.
     run: async () => {
       const gone = await sql`
         delete from usr
         where email_verified_at is null and invited_by = name and orgs_r = '{}'
           and created_at < now() - interval '7 days'
-          and not exists (select 1 from com where usrs @> array[name::text])
+          and not exists (select 1 from com, unnest(usrs) u where u::citext = name)
         returning name
       `;
       if (gone.length) console.log(`pruned ${gone.length} stale unverified signups`);

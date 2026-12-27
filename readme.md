@@ -57,8 +57,8 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - Honeypot: a hidden `url` input (`.hp`). A filled input gets a fake success (`redirect /signup?ok`) and creates
   nothing.
 - Per-IP throttle: `signupRate` (in-memory sliding window, `perHour`/`windowMs`), keyed by `clientIp(c)`
-  (`cf-connecting-ip`, then first `x-forwarded-for` hop, then `"unknown"`). `signupThrottle(c)` returns 429. It also
-  guards `/signup/resend` and `/forgot`.
+  (`cf-connecting-ip`, then first `x-forwarded-for` hop, then `"unknown"`; an IPv6 address counts as its /64).
+  `signupThrottle(c)` returns 429. It also guards `/signup/resend` and `/forgot`.
 - `badSignupEmail(email)`: rejects throwaway domains (`disposable-domains.txt`) and domains with no MX/A record
   (`hasMailExchange`, `Deno.resolveDns`). It fails open on non-`NotFound` resolver errors.
 - Posting needs a verified email. `GET /us` lists verified accounts only. The `ding-prune-unverified` cron deletes
@@ -90,8 +90,8 @@ A pref is a label plus a vote. Table `pref(uid, kind, val, vote)`, PK `(uid, kin
   `(parent_cid, created_by, body)` where `char_length(body) = 1`) counts each once. `createPost` uses
   `on conflict do nothing`. `com_reaction_once_key` does the same per signing key, for authors with no local user.
 - `pref` is invisible to `refresh_score` and to `stat_tag`/`stat_domain`. Personalization is a separate ranking stage.
-- Only a `usr` pref that inserts is validated. `pref.val` has no FK. A deleted account leaves its row, and removal must
-  still work.
+- Only a pref that inserts is validated: the length of its label, and for `usr` that the account exists. `pref.val` has
+  no FK. A deleted account leaves its row, and removal must still work.
 - Personalization applies to `GET /` on the default `hot` sort only. A logged-in `hot` feed runs a `mine`/`cand`/`pick`
   CTE chain. `cand` takes `PREF_WINDOW` (300) rows by `score desc, cid desc`. `pick` re-sorts them by score plus pref
   boost. `aggCols` applies above the window. A viewer with no prefs gets the global order. `feedWhere` defines what the
@@ -143,6 +143,7 @@ Supported: `_italic_`, `**bold**`, `` `code` ``, `[text](https://...)`, `# headi
 - `capBody` caps every request body at 1 MB, and `POST /i` at 25 MB plus framing once the user is known (`db.ding.bar`
   has its own cap). It refuses an over-cap `content-length` unread, and counts the bytes of a chunked body as they
   stream: both are a 413. A client that drops mid-upload gets a 400.
+- `POST /i` takes 30 file uploads a minute per user, in a bucket apart from posts.
 - The upload id comes from the client. `POST /i` uploads with `noOverwrite` (R2 `If-None-Match: *`) and maps the 412 to
   409. `uploadToR2` overwrites by default, because bots reuse keys (`clipart-<date>.svg`).
 - Bare or linked `.mp4`/`.webm` URLs render as muted looping autoplay `<video class="pre-img">` above the link. No
@@ -240,7 +241,8 @@ continues into a longer URL does not match. Headers: `Content-Security-Policy: f
   ones. Public signed posts and their flags are also projected into `com`. `usr`, `org`, reactions, private posts from
   the web and replies to legacy posts are not rebuilt from it, and no code rebuilds any table from `dht`, so back up the
   whole database. `seq` (local arrival order) is the replication cursor and the drain order. `seen_at` (local arrival
-  time) serves the `?t=` filter and the status check's dht age. Neither is the signed `ts`.
+  time) serves the `?t=` filter and the status check's dht age. Neither is the signed `ts`. Deleting a post blanks its
+  `com` row only: a signed public post stays in `dht` and in every replica.
 
 ## dht (decentralization)
 
@@ -295,11 +297,11 @@ http  ding.bar/key                           # download your custodial key (POST
   `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
   rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
-- Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them, newest first.
-  `publishPeer` announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts
-  hourly. Each node keeps only the newest `peer` row of a key, and rejects one without string arrays `ips` and `serves`
-  or over `PEER_ROW_MAX` bytes. `node.tsx` fetches a discovered peer through `fetchPublic`, so only `BOOTSTRAP` may be
-  on a private address.
+- Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them, newest first,
+  from the first 1 MB of the drain. `publishPeer` announces. `node.tsx` mirrors the bootstrap (trust anchor) and N
+  discovered peers, and re-broadcasts hourly. Each node keeps only the newest `peer` row of a key, and rejects one
+  without string arrays `ips` and `serves` or over `PEER_ROW_MAX` bytes. `node.tsx` fetches a discovered peer through
+  `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
 - WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows

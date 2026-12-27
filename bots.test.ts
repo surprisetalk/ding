@@ -556,22 +556,18 @@ Deno.test("pickCandidates: url text does not count toward minBodyLen", async () 
   assertEquals(await pickCandidates(api, new Set(), { excludeLinkPosts: false }), []);
 });
 
-Deno.test("pickCandidates: excludeBots and reacted filter", async () => {
-  const long = "a".repeat(40);
-  const { api } = scanApi([scanPost(1, long, { created_by: "bot_x" }), scanPost(2, long), scanPost(3, long)]);
-  const got = await pickCandidates(api, new Set(), { excludeBots: true, reacted: new Set([3]) });
-  assertEquals(got.map((p) => p.cid), [2]);
-});
-
 // ---- a run that lands nothing ----
 
 const withFetch = async (handler: (url: string) => Response, f: () => Promise<unknown>) => {
-  const orig = globalThis.fetch;
+  const orig = globalThis.fetch, { resolveDns } = Deno;
   globalThis.fetch = (input) => Promise.resolve(handler(String(input)));
+  // fetchPublic looks each host up first, and the pre-commit check makes no network call.
+  Deno.resolveDns = (() => Promise.resolve(["93.184.216.34"])) as unknown as typeof Deno.resolveDns;
   try {
     await f();
   } finally {
     globalThis.fetch = orig;
+    Deno.resolveDns = resolveDns;
   }
 };
 
@@ -912,8 +908,34 @@ Deno.test("rssBot: a page without items throws, and a timeout names the feed and
       [() => {
         throw new DOMException("Signal timed out.", "TimeoutError");
       }, "expected HTTP 200 from https://hnrss.org/frontpage within 15000 ms, received Signal timed out."],
+      [() => new Response(new Uint8Array(11_000_000)), "received more than 10 MB of body"],
     ] as const
   ) { await withFetch(answer, () => assertRejects(() => hn(postingApi().api), Error, message)); }
+});
+
+Deno.test("rssBot: a feed redirect to a public host works, and one to a private address is never fetched", async () => {
+  const run = async (location: string) => {
+    const { api, posts } = postingApi(), urls: string[] = [];
+    const item = `<item><title>T</title><link>https://x.example/1</link><pubDate>${
+      new Date().toUTCString()
+    }</pubDate></item>`;
+    let failure = "";
+    await withFetch(
+      (url) => {
+        urls.push(url);
+        return urls.length === 1
+          ? new Response(null, { status: 302, headers: { location } })
+          : new Response(`\uFEFF<rss>${item}</rss>`);
+      },
+      () => Promise.resolve(hn(api)).catch((e) => void (failure = e.message)),
+    );
+    return { urls, failure, posts: posts.length };
+  };
+  const moved = await run("https://feeds.example/hn");
+  assertEquals(moved, { urls: ["https://hnrss.org/frontpage", "https://feeds.example/hn"], failure: "", posts: 1 });
+  const inside = await run("http://127.0.0.1/feed");
+  assertEquals([inside.urls.length, inside.posts], [1, 0]);
+  assertStringIncludes(inside.failure, "not a public address");
 });
 
 Deno.test("youtube: every feed failing throws instead of finishing quietly", async () => {

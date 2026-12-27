@@ -167,12 +167,15 @@ export const dayNumber = () => Math.floor(Date.now() / 86_400_000) - 20818; // d
 // Fetch a syndication feed as text. Throws on a network error, a timeout, a body that stalls, or a non-2xx.
 export const fetchFeedText = async (url: string, ua: string, accept: string, timeoutMs: number) => {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": ua, accept } });
+    const init = { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": ua, accept } };
+    const res = await fetchPublic(url, init);
     if (!res.ok) {
       await res.body?.cancel();
       throw new Error(`HTTP ${res.status}`);
     }
-    return await res.text();
+    const { bytes, whole } = await readCapped(res.body!, 10_000_000);
+    if (!whole) throw new Error("more than 10 MB of body");
+    return new TextDecoder().decode(bytes);
   } catch (e) {
     throw new Error(`expected HTTP 200 from ${url} within ${timeoutMs} ms, received ${(e as Error).message}`);
   }
@@ -1081,9 +1084,7 @@ export async function imageMentionBot(api: Api, opts: {
 export async function dailyPostBot(api: Api, opts: {
   tags: string;
   minGapMs?: number;
-  make: (
-    ctx: Api,
-  ) => string | { body: string; tags: string } | null | Promise<string | { body: string; tags: string } | null>;
+  make: () => string | { body: string; tags: string } | null | Promise<string | { body: string; tags: string } | null>;
 }) {
   const ageMs = await getLastPostAge(api);
   console.log(`Last post was ${(ageMs / 3_600_000).toFixed(1)}h ago`);
@@ -1091,7 +1092,7 @@ export async function dailyPostBot(api: Api, opts: {
     console.log("Too soon, skipping");
     return;
   }
-  const made = await opts.make(api);
+  const made = await opts.make();
   if (made == null) return;
   const { body, tags } = typeof made === "string" ? { body: made, tags: opts.tags } : made;
   console.log(`Posting: ${body.split("\n")[0].slice(0, 80)}`);

@@ -74,7 +74,7 @@ create table com (
   -- Denormalized counts for hot ranking (maintained by server)
   c_comments int not null default 0,    -- count of non-reaction replies
   c_reactions hstore not null default ''::hstore,  -- reaction counts (e.g., '▲=>5,👍=>3')
-  c_flags int not null default 0,       -- count of 'flag' replies
+  c_flags int not null default 0,       -- distinct flaggers: dht flag keys for a signed post, the flaggers array for a legacy post
   flaggers citext[] not null default '{}',
   domains text[] not null default '{}',  -- synthetic ~host tags, one per distinct URL host in body
   score timestamptz not null default current_timestamp,  -- ranking key, maintained by refresh_score

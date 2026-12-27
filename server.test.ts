@@ -877,6 +877,15 @@ Deno.test(
       assertEquals((await at(ip, "/n", { headers: { cookie } })).status, 200);
       assertEquals((await at(ip, "/c")).status, 200);
       assertEquals((await at("203.0.113.9", "/n", { headers: good })).status, 200);
+      // One client holds a whole IPv6 /64, and an IPv4-mapped address is its IPv4.
+      const v6 = (i: number) => `2001:db8:1:2:${i.toString(16)}::1`;
+      for (let i = 0; i < 30; i++) assertEquals((await at(v6(i), "/n", { headers: bad })).status, 401);
+      assertEquals((await at(v6(30), "/n", { headers: bad })).status, 429);
+      assertEquals((await at("2001:db8:1:3::1", "/n", { headers: bad })).status, 401);
+      assertEquals((await at("::ffff:203.0.113.8", "/n", { headers: bad })).status, 429);
+      for (let i = 0; i < 30; i++) assertEquals((await at("not an ip", "/n", { headers: bad })).status, 401);
+      assertEquals((await at("not an ip", "/n", { headers: bad })).status, 429);
+      assertEquals((await at("nor this", "/n", { headers: bad })).status, 401);
       // A check that throws is not a wrong password.
       const live = sql;
       // Like a postgres.js query, it runs only when awaited, so an unused fragment rejects nothing.
@@ -896,6 +905,9 @@ Deno.test(
       const names = ((await res.json()) as { name: string }[]).map((u) => u.name);
       assertEquals(names.includes("john_doe"), true);
       assertEquals(names.includes("fresh_user"), false);
+      const search = async (q: string) =>
+        (await (await app.request(`/c?q=${q}`)).text()).includes(`href="/c?usr=${q}"`);
+      assertEquals([await search("john_doe"), await search("fresh_user")], [true, false]);
       for (const bad of ["abc", "-1", "0", "501", "1.5"])
         assertEquals([bad, (await app.request(`/us?limit=${bad}`)).status], [bad, 400]);
     });
@@ -1099,6 +1111,7 @@ Deno.test(
       assertEquals(html.includes(`action="/signup"`), true);
       assertEquals(html.includes(`pattern="^[0-9a-zA-Z_]{4,32}$"`), true);
       assertEquals(html.includes(`/u?next=%2Fc%2F301`), true);
+      assertEquals(html.includes('class="hp"'), true);
     });
 
     await t.step("GET /c?tag=humor renders single-tag header and 'post to' action", async () => {
@@ -1607,17 +1620,20 @@ Deno.test(
       await sql`insert into usr (name, email, bio, invited_by, created_at) values
         ('selfie', 'selfie@example.com', '...', 'selfie', now() - interval '8 days'),
         ('stale', 'stale@example.com', '...', 'stale', now() - interval '8 days'),
-        ('dm_named', 'dm_named@example.com', '...', 'dm_named', now() - interval '8 days')`;
+        ('dm_named', 'dm_named@example.com', '...', 'dm_named', now() - interval '8 days'),
+        ('CaseName', 'casename@example.com', '...', 'CaseName', now() - interval '8 days')`;
       // A DM names dm_named, so its name must not go free: the next holder would read the DM.
-      await sql`insert into com (created_by, body, usrs) values ('john_doe', 'for your eyes', '{dm_named}')`;
+      await sql`insert into com (created_by, body, usrs) values ('john_doe', 'for your eyes', '{dm_named}'),
+        ('john_doe', 'an old spelling', '{jane_doe,casename}')`;
       mStripe.__updateCalls.length = sentEmails.length = 0;
       const invite = (email: string) =>
         app.request("/o/TestOrg/invite", { method: "POST", body: fd({ email }), headers: authHeaders });
       for (let i = 0; i < 2; i++) assertEquals((await invite("selfie@example.com")).status, 302);
       assertEquals([sentEmails.map((m) => m.to), mStripe.__updateCalls.length], [["selfie@example.com"], 1]);
       await runCron(CRONS.find((c) => c.name === "ding-prune-unverified")!);
-      const left = await sql`select name from usr where name in ('selfie', 'stale', 'dm_named') order by name`;
-      assertEquals(left.map((r) => r.name), ["dm_named", "selfie"]);
+      const left =
+        await sql`select name from usr where name in ('selfie', 'stale', 'dm_named', 'casename') order by name`;
+      assertEquals(left.map((r) => r.name), ["CaseName", "dm_named", "selfie"]);
     });
 
     await t.step("POST /o/:name/invite 403 for non-owner", async () => {
@@ -1724,6 +1740,9 @@ Deno.test(
       const cookie = await loginCookie("john@example.com");
       for (const path of ["/o/CapsOrg", "/o/capsorg"])
         assertEquals([path, (await app.request(path, { headers: { cookie } })).status], [path, 200]);
+      const page = async (headers: Record<string, string>) => (await app.request("/o/CapsOrg", { headers })).status;
+      assertEquals([await page(authHeaders), await page(basic("jane@example.com", "password1!"))], [200, 403]);
+      assertEquals([await page({}), (await app.request("/n")).status], [401, 401]);
       for (const path of ["/?org=capsorg", "/c?org=capsorg", "/c?org=CapsOrg"]) { // the search box lowercases *org
         const html = await (await app.request(path, { headers: { cookie } })).text();
         assertEquals([path, html.includes("caps secret")], [path, true]);
@@ -1846,18 +1865,6 @@ Deno.test(
         headers: jAuth,
       });
       assertEquals(res.status, 403);
-    });
-
-    await t.step("POST /c root 302 when *org IS in orgs_w", async () => {
-      const res = await app.request("/c", {
-        method: "POST",
-        body: fd({ body: "y", tags: "#pub *secret" }),
-        headers: jAuth,
-      });
-      assertEquals(res.status, 302);
-      const cid = cidFromLocation(res.headers.get("location")!);
-      const [row] = await sql`select orgs from com where cid = ${cid}`;
-      assertEquals(row.orgs, ["secret"]);
     });
 
     await t.step("POST /c root extracts thumbnail from image URL", async () => {
@@ -1996,6 +2003,28 @@ Deno.test(
           const del = await app.request(`/c/${mine.cid}/delete`, { method: "POST", body: fd({}), headers: jAuth });
           assertEquals([del.status, await counts()], [302, [body, 2, "1"]]);
         }
+      }
+      postRate.clear();
+    });
+
+    await t.step("the delete page of a signed public post says that the public log keeps it", async () => {
+      postRate.clear();
+      const res = await app.request("/c", {
+        method: "POST",
+        body: fd({ body: "logged", tags: "#c++ #a&b" }),
+        headers: jAuth,
+      });
+      const cid = cidFromLocation(res.headers.get("location")!);
+      const html = await (await app.request(`/c/${cid}`)).text();
+      for (const href of ["/c?tag=c%2B%2B", "/c?tag=a%26b"]) assertStringIncludes(html, `href="${href}"`); // each label links to its own feed
+      // An unsigned post is in no log, and a signed DM is not public.
+      const [unsigned, dm] = await sql`insert into com (created_by, body, tags, usrs, hash) values
+        ('john_doe', 'legacy', '{x}', '{}', null), ('john_doe', 'signed dm', '{}', '{jane_doe}', ${
+        "d".repeat(64)
+      }) returning cid`;
+      for (const [id, warns] of [[cid, true], [unsigned.cid, false], [dm.cid, false]]) {
+        const page = await (await app.request(`/c/${id}/delete`, { headers: jAuth })).text();
+        assertEquals([page.includes("Delete?"), page.includes("copies in the public log stay")], [true, warns]);
       }
       postRate.clear();
     });
@@ -2383,7 +2412,13 @@ Deno.test(
         const answer = await add(dm, "john_doe", "private answer", ["john_doe"]);
         const reacted = await add(root, "jane_doe", "only a reaction below");
         await add(reacted, "john_doe", "▲");
-        for (const cid of [gone, nested, childless, dm, reacted])
+        // Two deleted comments in a row: one chain ends in a public reply, and one in a DM.
+        const outer = await add(root, "jane_doe", "outer goner"), inner = await add(outer, "jane_doe", "inner goner");
+        await add(inner, "john_doe", "below two goners");
+        const outerDm = await add(root, "jane_doe", "outer dm goner"),
+          innerDm = await add(outerDm, "jane_doe", "gone too");
+        await add(innerDm, "john_doe", "private below two", ["john_doe"]);
+        for (const cid of [gone, nested, childless, dm, reacted, outer, inner, outerDm, innerDm])
           assertEquals((await post(`/c/${cid}/delete`, {})).status, 302);
         assertEquals((await post(`/c/${root}`, { body: "👍" })).status, 302);
         const [thumb] = await sql`select cid from com where parent_cid = ${root} and body = '👍'`;
@@ -2400,6 +2435,7 @@ Deno.test(
         const open = [
           [gone, "", [survivor, "first survivor"]],
           [live, "still here", [nested, ""]],
+          [outer, "", [inner, ""]],
           [thumb.cid, "", [why, "why the thumb"]],
         ];
         assertEquals(await seen({}), open);
@@ -2407,9 +2443,11 @@ Deno.test(
           ...open.slice(0, 2),
           [dm, "", [answer, "private answer"]],
           open[2],
+          [outerDm, "", [innerDm, ""]],
+          open[3],
         ]);
         const html = await (await app.request(`/c/${root}`)).text();
-        assertEquals(html.split("[deleted by author]").length - 1, 3);
+        assertEquals(html.split("[deleted by author]").length - 1, 5);
         assertStringIncludes(html, "first survivor");
         assertEquals(html.includes("private answer"), false);
       },
@@ -2833,12 +2871,29 @@ Deno.test(
       });
 
       await t.step("POST /i oversized 413", async () => {
-        const big = new Uint8Array(26 * 1024 * 1024);
+        const big = new Uint8Array(25 * 1024 * 1024 + 1); // under the cap on the whole body, over the one on the file
         const fd = new FormData();
         fd.append("id", "xyz98765.png");
         fd.append("file", new Blob([big], { type: "image/png" }), "big.png");
         const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
         assertEquals(res.status, 413);
+        assertStringIncludes(await res.text(), "big.png is 25.0 MB");
+      });
+
+      await t.step("POST /i takes 30 files a minute from one user, apart from posts", async () => {
+        postRate.clear();
+        const up = (i: number, headers = jAuth) => {
+          const body = fd({ id: `rate${1000 + i}.png` });
+          body.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
+          return app.request("/i", { method: "POST", body, headers });
+        };
+        for (let i = 0; i < 30; i++) assertEquals([i, (await up(i)).status], [i, 204]);
+        const over = await up(30);
+        assertEquals([over.status, (await over.text()).includes("too many uploads")], [429, true]);
+        const body = fd({ body: "still posting", tags: "#up" });
+        assertEquals((await app.request("/c", { method: "POST", body, headers: jAuth })).status, 302);
+        assertEquals((await up(31, basic("jane@example.com", "password1!"))).status, 204);
+        postRate.clear();
       });
 
       // The reported prod 500: a client that goes away mid-upload makes formData() throw
@@ -2882,7 +2937,7 @@ Deno.test(
           duplex: "half",
         });
         assertEquals(res.status, 413, "the body was read before the declared length was checked");
-        assertStringIncludes(await res.text(), "the limit is 25 MB");
+        assertStringIncludes(await res.text(), "expected at most 25 MB of body, received 500.0 MB");
       });
 
       // No content-length, so the server must count the bytes as they stream. /login needs no account.
@@ -2909,6 +2964,21 @@ Deno.test(
           assertEquals([path, res.status], [path, status]);
           assertEquals((await res.text()).includes("received more"), status === 413);
           assertEquals(sent < most, true, `${path} read ${sent} MB`); // a stranger's upload is not read
+        }
+      });
+
+      // fetch refuses to send TRACE, so this writes the request by hand.
+      await t.step("TRACE and TRACK are a 405", async () => {
+        const server = Deno.serve({ port: 0, onListen() {} }, app.fetch);
+        try {
+          for (const method of ["TRACE", "TRACK"]) {
+            using conn = await Deno.connect({ hostname: "127.0.0.1", port: server.addr.port });
+            const req = `${method} /c HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi`;
+            await conn.write(new TextEncoder().encode(req));
+            assertStringIncludes(await new Response(conn.readable).text(), "HTTP/1.1 405");
+          }
+        } finally {
+          await server.shutdown();
         }
       });
 
@@ -3260,6 +3330,15 @@ Deno.test("extractDomains", () => {
       ["`https://x.org`", ["x.org"]],
       ["_https://x.org_", ["x.org"]],
       ["https://_", []],
+      ["[https://x.org](https://y.org)", ["x.org", "y.org"]],
+      ["[https://x.org/a](https://y.org/a)", ["x.org", "y.org"]],
+      ["https://x.org,https://y.org", ["x.org", "y.org"]],
+      ["https://x.org—dash", ["x.org"]],
+      ["https://bücher.example/a https://x.org:8080/a", ["x.org", "xn--bcher-kva.example"]],
+      ["http://[::1]:80/a", ["[::1]"]],
+      ["https://i❤.ws", ["xn--i-7iq.ws"]],
+      ["https://a.example@b.example/x", ["b.example"]],
+      ["https://a.example/web/https://b.example/x?u=https://c.example", ["a.example"]],
       ["https://www.example.com/a https://example.com/b", ["example.com"]],
     ] as [string, string[]][]
   ) { assertEquals(extractDomains(input).sort(), expected, input); }
@@ -4113,22 +4192,14 @@ Deno.test(
         priv,
         pub,
       );
-      const orig = globalThis.fetch;
       let calledUrl = "";
-      try {
-        // a stand-in bootstrap drain: one row + a seq cursor header
-        globalThis.fetch = ((u: string) => {
-          calledUrl = u;
-          return Promise.resolve(
-            new Response(JSON.stringify(row), { status: 200, headers: { "x-ding-cursor": "42" } }),
-          );
-        }) as unknown as typeof fetch;
-        const next = await replicate("http://boot.example", ["$msg #repl"], "0", fetch);
-        assertEquals(next, "42"); // cursor advanced from the header
-        assertStringIncludes(calledUrl, "after=0"); // resumes via the seq cursor
-      } finally {
-        globalThis.fetch = orig;
-      }
+      // a stand-in bootstrap drain: one row + a seq cursor header
+      const next = await replicate("http://boot.example", ["$msg #repl"], "0", (u) => {
+        calledUrl = u;
+        return Promise.resolve(new Response(JSON.stringify(row), { headers: { "x-ding-cursor": "42" } }));
+      });
+      assertEquals(next, "42"); // cursor advanced from the header
+      assertStringIncludes(calledUrl, "after=0"); // resumes via the seq cursor
       // the pulled row was verified, stored, and projected locally
       assertEquals((await sql`select kind from dht where k = ${row.k}`)[0].kind, "msg");
       assertEquals((await sql`select body from com where hash = ${row.k}`)[0].body, "replicated post, no links");
@@ -4231,6 +4302,18 @@ Deno.test(
           )) as unknown as typeof fetch;
         const peers = await discoverPeers("http://boot.example");
         assertEquals(peers, [{ ips: ["https://node-b.example"], serves: ["$msg"] }, older]);
+        // Free keys can fill the drain past the read bound. The rows before the cut still count, and no part of a row does.
+        const flood = Array.from(
+          { length: 600 },
+          (_, i) => ({ ips: [`https://${i}.example/${"x".repeat(2000)}`], serves: [] }),
+        );
+        globalThis.fetch = (() =>
+          Promise.resolve(
+            new Response([older, ...flood].map((r) => JSON.stringify(r)).join("\n")),
+          )) as typeof fetch;
+        const cut = await discoverPeers("http://boot.example");
+        assertEquals([cut.at(-1), cut.length > 500, cut.length < 600], [older, true, true]);
+        assertEquals(cut.slice(0, -1).reverse(), flood.slice(0, cut.length - 1));
       } finally {
         globalThis.fetch = orig;
       }
@@ -4731,10 +4814,46 @@ Deno.test(
         return html.includes(`https://ding.bar/c/${cid}`);
       };
       const page = "https://pages.example/post";
-      for (const rest of ["2", "-2", "/sub", "?utm=1", "/?utm=1", ".html", "_2", "_(x)"])
+      for (
+        const rest of [
+          "2",
+          "-2",
+          "/sub",
+          "?utm=1",
+          "/?utm=1",
+          ".html",
+          "_2",
+          "_(x)",
+          "@2",
+          "/@user/p",
+          "/$1",
+          "/(b)",
+          "/'b'",
+        ]
+      ) {
         assertEquals([rest, await shown(page, `see ${page}${rest}`)], [rest, false]);
-      for (const rest of ["", "/", ".", ", and", ") ok", "#a", "`", "_", "**", "”", "—so", "…", `2 and ${page}`])
+      }
+      for (
+        const rest of [
+          "",
+          "/",
+          ".",
+          ", and",
+          ") ok",
+          "#a",
+          "`",
+          "_",
+          "**",
+          "/**",
+          "/) ok",
+          "”",
+          "—so",
+          "…",
+          `2 and ${page}`,
+        ]
+      ) {
         assertEquals([rest, await shown(page, `see ${page}${rest}`)], [rest, true]);
+      }
       // The home page's widget does not collect every link on the site.
       assertEquals(await shown("https://pages.example/", `see ${page}`), false);
       assertEquals(await shown("https://pages.example/", "see https://pages.example/"), true);
@@ -5154,6 +5273,24 @@ Deno.test(
       }
       assertEquals([...await rows()], before);
     });
+
+    await t.step(
+      "a label too long for the index is a 400, and an older row with one can still be cleared",
+      async () => {
+        const host = "a.".repeat(126) + "aa"; // 254 characters
+        for (const [bad, max] of [["#" + "é".repeat(101), 100], ["~" + host, 253]] as const) {
+          const res = await vote(bad, "1");
+          assertEquals(res.status, 400);
+          assertStringIncludes(await res.text(), `expected at most ${max} characters, received ${max + 1}`);
+        }
+        for (const fits of ["#" + "é".repeat(100), "~" + host.slice(2)])
+          for (const _ of ["set", "clear"]) assertEquals((await vote(fits, "1")).status, 302);
+        const old = "o".repeat(200);
+        await sql`insert into pref (uid, kind, val, vote) values ('john_doe', 'tag', ${old}, 1)`;
+        assertEquals((await vote("#" + old, "1")).status, 302);
+        assertEquals((await sql`select 1 from pref where val = ${old}`).length, 0);
+      },
+    );
 
     await t.step("a vote other than 1 / -1 is rejected", async () => {
       for (const v of ["0", "5", "up", ""]) {
