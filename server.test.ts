@@ -1232,6 +1232,45 @@ Deno.test(
       },
     );
 
+    await t.step("GET /c?search= redirects to the filters that the box names", async () => {
+      const go = async (search: string, base = "", headers: Record<string, string> = {}) => {
+        const res = await app.request(`${base}/c?${new URLSearchParams({ search })}`, { headers });
+        await res.body?.cancel();
+        return { status: res.status, to: res.headers.get("location"), cache: res.headers.get("cache-control") };
+      };
+      assertEquals(await go("#humor cats"), { status: 302, to: "/c?tag=humor&q=cats", cache: null });
+      // The feed page fills the box, and the box leads back to the same filters.
+      for (
+        const filters of [
+          "tag=humor&tag=c%23&org=secret&usr=BugHunter42&www=taylor.town&mention=BugHunter42&mention=jane_doe" +
+          "&replies_to=John_Doe&reactions=1&comments=1&q=two+words",
+          "tag=c%2B%2B&tag=100%25&tag=a%26b",
+          "www=not/a?host",
+          "q=c%23+100%25+a%2Bb+x%26y%3D1+caf%C3%A9+%2500",
+          "q=https://x.org/?a=1%23b+key:value+//evil.example",
+        ]
+      ) {
+        const page = await app.request(`/c?${filters}`);
+        assertEquals([filters, page.status], [filters, 200]);
+        const box = parseHTML(await page.text()).document.querySelector("input[name=search]")!.getAttribute("value")!;
+        assertEquals(box, decodeLabels(new URLSearchParams(filters)));
+        const { status, to } = await go(box);
+        assertEquals([status, to?.startsWith("/c?")], [302, true], box);
+        const pairs = (query: string) => [...new URLSearchParams(query)].map((kv) => kv.join("=")).sort();
+        assertEquals(pairs(to!.slice(3)), pairs(filters));
+      }
+      // A search that names nothing is the whole feed, which does not redirect again.
+      for (const empty of ["", "  ", "# @ ** ~"]) assertEquals((await go(empty)).to, "/c", JSON.stringify(empty));
+      assertEquals((await app.request("/c")).status, 200);
+      // The filter caps grade the redirect target.
+      const many = await go(Array.from({ length: 11 }, (_, i) => `@user${i}`).join(" "));
+      assertEquals([many.status, (await app.request(many.to!)).status], [302, 400]);
+      assertEquals((await go("cats", "", { "user-agent": "Googlebot/2.1" })).status, 403);
+      for (const sub of ["api", "rss"]) assertEquals((await go("cats", `http://${sub}.ding.bar`)).status, 200, sub);
+      const [{ cid }] = await sql`select min(cid) as cid from com where parent_cid is null and tags @> '{humor}'`;
+      assertEquals((await app.request(`/c/${cid}?search=cats`)).status, 200);
+    });
+
     await t.step("a feed card shows its real vote counts, and no emoji reactions", async () => {
       const [{ cid }] = await sql`insert into com (created_by, body, tags) values ('jane_doe', 'votable', '{votable}')
         returning cid`;
@@ -3958,22 +3997,33 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
   assertEquals(load().ta.value, "look");
 });
 
-Deno.test("client.js: a refused unread poll is reported in the console", async () => {
+Deno.test("client.js: a refused unread poll is reported in the console, and Chromium on Android does not poll", async () => {
   const js = await Deno.readTextFile(new URL("./public/client.js", import.meta.url));
-  const Notification = { permission: "granted" };
+  const Notification = { permission: "default" };
   const warned: string[] = [];
-  let poll = () => {};
-  new Function("document", "globalThis", "Notification", "fetch", "setInterval", "console", js)(
-    parseHTML(`<html><body data-unread="0"></body></html>`).document,
-    { Notification },
-    Notification,
-    () => Promise.resolve(new Response("", { status: 401 })),
-    (f: () => void) => poll = f,
-    { warn: (...args: unknown[]) => warned.push(args.join(" ")) },
-  );
-  poll();
+  const load = (userAgent: string) => {
+    const { document } = parseHTML(`<html><body data-unread="0"></body></html>`);
+    const polls: (() => void)[] = [];
+    new Function("document", "globalThis", "Notification", "fetch", "setInterval", "console", "navigator", js)(
+      document,
+      { Notification },
+      Notification,
+      () => Promise.resolve(new Response("", { status: 401 })),
+      (f: () => void) => polls.push(f),
+      { warn: (...args: unknown[]) => warned.push(args.join(" ")) },
+      { userAgent },
+    );
+    return { polls, buttons: document.querySelectorAll("button.notify-enable").length };
+  };
+  const { polls, buttons } = load("Mozilla/5.0 (Android 15; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0");
+  assertEquals([polls.length, buttons], [1, 1]);
+  polls[0]();
   await new Promise((r) => setTimeout(r));
   assertEquals(warned, ["unread poll failed: Error: /n/unread answered HTTP 401"]);
+  const android = load(
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36",
+  );
+  assertEquals([android.polls.length, android.buttons], [0, 0]);
 });
 
 //// DHT ////////////////////////////////////////////////////////////////////////
@@ -6997,6 +7047,57 @@ Deno.test(
         assertEquals(textarea((await share(`${origin}/huge`)).html)!.length < 400, true);
         assertEquals(textarea((await share(`${origin}/uni?a b`)).html), `uni\n${origin}/uni?a%20b`);
         assertEquals(textarea((await share(`  ${origin}/uni`)).html), `uni\n${origin}/uni`);
+      });
+
+      await t.step("/img bounds the headers at 5 s, and the whole image at 60 s", async () => {
+        const send = Promise.withResolvers<void>(), cut = Promise.withResolvers<void>();
+        const slow = Deno.serve({ port: 0, onListen() {} }, async (req) => {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/silent") await cut.promise;
+          return new Response(
+            new ReadableStream({
+              async start(ctl) {
+                ctl.enqueue(new TextEncoder().encode("first "));
+                await (pathname === "/slow" ? send : cut).promise;
+                try {
+                  ctl.enqueue(new TextEncoder().encode("last"));
+                  ctl.close();
+                } catch { /* the reader is gone */ }
+              },
+            }),
+            { headers: { "content-type": "image/png" } },
+          );
+        });
+        const img = (path: string) =>
+          app.request(`/img?url=${encodeURIComponent(`http://127.0.0.1:${slow.addr.port}${path}`)}`);
+        const { timeout } = AbortSignal, { setTimeout: later } = globalThis;
+        let bounds: { ms: number; ctl: AbortController }[] = [];
+        const pass = (ms: number) => bounds.filter((b) => b.ms <= ms).forEach((b) => b.ctl.abort(new Error("bound")));
+        AbortSignal.timeout = (ms) => {
+          const ctl = new AbortController();
+          bounds.push({ ms, ctl });
+          return ctl.signal;
+        };
+        try {
+          const whole = await img("/slow");
+          pass(5000);
+          send.resolve();
+          assertEquals(await whole.text().catch((e) => `cut: ${e.message}`), "first last");
+          bounds = [];
+          const endless = await img("/endless");
+          pass(60_000);
+          assertEquals(await endless.text().catch((e) => `cut: ${e.message}`), "cut: bound");
+          // The 5 s header timer fires at once.
+          globalThis.setTimeout = ((f: () => void, ms?: number) => later(f, ms === 5000 ? 0 : ms)) as typeof setTimeout;
+          const lines = await logged(async () => assertEquals((await img("/silent")).status, 502));
+          assertStringIncludes(lines, "expected headers within 5000 ms");
+        } finally {
+          globalThis.setTimeout = later;
+          AbortSignal.timeout = timeout;
+          send.resolve();
+          cut.resolve();
+          await slow.shutdown();
+        }
       });
 
       await t.step("/img sandboxes what it relays, and refuses a body with no image type", async () => {

@@ -135,7 +135,8 @@ create index dht_kind_ts_idx on dht (kind, pubkey, ts desc);
 create index dht_tags_idx on dht using gin (tags);
 create index dht_target_idx on dht (target);
 
--- single-use drain-auth challenge nonces (so a captured Authorization header can't be replayed)
+-- Spent single-use values: drain-auth challenge nonces, and password reset tokens as 'pw:<token>'. The drain's
+-- GET /challenge deletes expired rows.
 create table used_nonce (
   nonce text primary key,
   exp   bigint not null

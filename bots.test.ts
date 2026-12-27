@@ -364,7 +364,7 @@ const withClaude = async (
 Deno.test("claude: a call past its timeout names the bound", () =>
   withClaude(
     "",
-    () => assertRejects(() => claude("hi", { timeoutMs: 20 }), Error, "Claude API: no answer in 20ms"),
+    () => assertRejects(() => claude("hi", { maxTokens: 1, timeoutMs: 20 }), Error, "Claude API: no answer in 20ms"),
     // Never answers: rejects only when the caller's signal fires, as a stalled API does.
     (init) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))),
   ));

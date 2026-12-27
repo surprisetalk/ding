@@ -2162,7 +2162,7 @@ app.use("*", async (c, next) => {
                   </button>
                   <button type="button" data-size="8">●</button>
                   <button type="button" data-clear>clear</button>
-                  <span class="spacer"></span>
+                  <span class="grow"></span>
                   <button type="button" data-cancel>cancel</button>
                   <button type="button" data-insert>insert</button>
                 </div>
@@ -4287,8 +4287,22 @@ app.post("/p", async (c) => {
 
 app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   const q = c.req.query(),
-    cid = c.req.param("cid"),
-    n = await viewer(c),
+    cid = c.req.param("cid");
+  // decodeLabels writes the filters into the search box: a sigil for each label, and key:value for these four.
+  if (!cid && q.search !== undefined && host(c) !== "api" && host(c) !== "rss") {
+    const to = new URLSearchParams(), rest: string[] = [];
+    q.search.split(/\s+/).forEach((t) => {
+      const [, key, val] = /^(mention|replies_to|reactions|comments):(.+)$/.exec(t) ?? [];
+      if (key === "mention") to.append(key, val);
+      else if (key) to.set(key, val);
+      else rest.push(t);
+    });
+    const l = parseLabels(rest.join(" "));
+    (["tag", "org", "usr", "www"] as const).forEach((k) => l[k].forEach((v) => to.append(k, v)));
+    if (l.text) to.set("q", l.text);
+    return c.redirect(to.size ? `/c?${to}` : "/c");
+  }
+  const n = await viewer(c),
     s = q.sort === "new" || q.sort === "top" ? q.sort : "hot",
     lim = Math.min(100, Math.max(1, Math.trunc(+(q.limit || 25)) || 25)),
     p = pageParam(q.p, lim);
@@ -4404,7 +4418,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
     return c.render(
       <>
         <section>
-          <form id="search-form" method="get" action="/c" class="search-form">
+          <form method="get" action="/c" class="search-form">
             <input
               name="search"
               aria-label="search"
@@ -4607,8 +4621,18 @@ app.get("/img", async (c) => {
       message: "could not fetch that image. expected: a public http or https image. fix: check the link.",
     });
   };
-  const res = await fetchPublic(url, { headers: { "User-Agent": "ding/1.0" }, signal: AbortSignal.timeout(5000) })
-    .catch((e) => refuse(e instanceof Error ? e.message : e));
+  // The body streams to the client, so only DNS, redirects, and headers get the short bound.
+  const head = new AbortController();
+  const timer = setTimeout(
+    () => head.abort(new Error("GET /img: expected headers within 5000 ms, received none")),
+    5000,
+  );
+  const res = await fetchPublic(url, {
+    headers: { "User-Agent": "ding/1.0" },
+    signal: AbortSignal.any([head.signal, AbortSignal.timeout(60_000)]),
+  })
+    .catch((e) => refuse(e instanceof Error ? e.message : e))
+    .finally(() => clearTimeout(timer));
   if (!res.ok) {
     await res.body?.cancel();
     refuse(`HTTP ${res.status}`);

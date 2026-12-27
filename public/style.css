@@ -899,18 +899,8 @@ body.dropping::after {
   align-items: center;
 }
 
-.draw-toolbar .spacer {
-  flex: 1;
-}
-
 .draw-toolbar button {
-  font-family: inherit;
-  font-size: var(--text-sm);
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  cursor: pointer;
   min-height: 1.75rem;
 }
 

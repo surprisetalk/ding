@@ -1,4 +1,4 @@
-import { type Api, BOT_UA, dailyPostBot, fetchFeedText } from "../bots.ts";
+import { type Api, BOT_UA, dailyPostBot, fetchFeedText, todaySeed } from "../bots.ts";
 
 export default (api: Api) =>
   dailyPostBot(api, {
@@ -18,7 +18,7 @@ export default (api: Api) =>
           ?.categorymembers;
       if (!members?.length) throw new Error("No files found in category");
 
-      const title = members[Math.floor(Date.now() / 86_400_000) % members.length].title as string;
+      const title = members[todaySeed() % members.length].title as string;
       const pages = (await query(`titles=${encodeURIComponent(title)}&prop=imageinfo&iiprop=url`))?.pages;
       if (!pages) {
         throw new Error(

@@ -1,4 +1,4 @@
-import { type Api, dailyPostBot } from "../bots.ts";
+import { type Api, dailyPostBot, todaySeed } from "../bots.ts";
 
 // Every mbid answers 307 on coverartarchive.org front-500 (checked against MusicBrainz search). Re-run that check before adding one.
 const ALBUMS: { title: string; artist: string; year: number; mbid: string }[] = [
@@ -132,7 +132,7 @@ export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#music #album #bot",
     make: async () => {
-      const album = ALBUMS[Math.floor(Date.now() / 86_400_000) % ALBUMS.length];
+      const album = ALBUMS[todaySeed() % ALBUMS.length];
       const url = `https://coverartarchive.org/release-group/${album.mbid}/front-500`;
       try {
         const r = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000) });

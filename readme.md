@@ -73,9 +73,12 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - `*org`: org label (access by `orgs_r`/`orgs_w`).
 - `@user` label: direct message (`usrs` array); only the author and the recipients see it. An `@name` in the body is a
   public mention (`mentions` array).
-- `~domain`: synthetic label from every URL host in the body (`domains` array, GIN indexed).
+- `~domain`: synthetic label from the host of each link that `formatBody` renders (`domains` array, GIN indexed).
 
 Exports: `parseLabels()`, `decodeLabels()`, `formatLabels()`.
+
+`decodeLabels()` fills the search box from the filters. `GET /c?search=` parses the box and redirects to the filters. It
+needs no client JS. The api and rss hosts ignore `search`.
 
 ### label prefs (per-viewer ▲/▼)
 
@@ -189,7 +192,8 @@ prefills the bare link and says that it could not read the page. The reason goes
 - Compose previews (`public/client.js`): a row under each `textarea[name=body]` shows each image the post renders, with
   an × that removes its URL. `imagesIn` copies `BARE_URL`, `trimUrl`, and `isImageUrl`. Change them together. Code that
   sets a textarea value goes through `setValue`, which fires `input`. An upload previews its local file (`localSrc`).
-- `GET /img` answers with `Content-Security-Policy: sandbox` and `nosniff`.
+- `GET /img` answers with `Content-Security-Policy: sandbox` and `nosniff`. The headers must arrive within 5 s, and the
+  whole image within 60 s.
 - A thumbnail click copies the image. `client.js` POSTs `url` to `POST /i`. The server fetches through `fetchPublic`,
   takes the extension from `content-type`, draws the id, uploads with `noOverwrite`, and answers the `i.ding.bar` URL.
   On refusal (SVG, over 25 MB, dead or private host) the client adds the original link. Refusals answer one generic

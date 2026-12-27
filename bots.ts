@@ -162,7 +162,7 @@ export const shuffle = <T>(arr: T[]): T[] => { // in-place Fisher-Yates; returns
   return arr;
 };
 
-export const dayNumber = () => Math.floor(Date.now() / 86_400_000) - 20818; // daily-challenge day counter
+export const dayNumber = () => todaySeed() - 20818; // daily-challenge day counter
 
 export const BOT_UA = "ding-bot/1.0 (+https://ding.bar)";
 
@@ -779,7 +779,6 @@ export async function pickCandidates(
       !opts.reacted?.has(p.cid) &&
       !(opts.excludeBots && p.created_by?.startsWith("bot_")) &&
       isFresh(p.created_at) &&
-      p.body.length > 1 &&
       p.body.replace(/https?:\S+/g, "").trim().length >= (opts.minBodyLen ?? 30) &&
       (opts.excludeLinkPosts === false || !isLinkPost(p.body)) &&
       (opts.extra?.(p) ?? true)
@@ -835,7 +834,7 @@ export async function verdictBot(api: Api, opts: {
   console.log(`Judging ${candidates.length} candidates`);
   if (!candidates.length) return;
   const prompt = candidates.map((p) => `cid=${p.cid}\n${p.body.slice(0, 500)}\n---`).join("\n");
-  const raw = await claude(prompt, { system: opts.system, temperature: opts.temperature ?? 1, maxTokens: 800 });
+  const raw = await claude(prompt, { system: opts.system, temperature: opts.temperature, maxTokens: 800 });
   const m = raw.match(/\[[\s\S]*\]/);
   if (!m) throw new Error(`verdictBot: non-JSON verdicts: ${raw.slice(0, 200)}`);
   let verdicts: { cid: number | string; verdict: string; note?: string }[];
@@ -1153,7 +1152,7 @@ const CLAUDE_MODEL = "claude-haiku-4-5";
 
 export async function claude(
   prompt: string,
-  opts: { system?: string; maxTokens?: number; temperature?: number; timeoutMs?: number } = {},
+  opts: { system?: string; maxTokens: number; temperature?: number; timeoutMs?: number },
 ): Promise<string> {
   const key = Deno.env.get("ANTHROPIC_API_KEY");
   if (!key) {
@@ -1175,7 +1174,7 @@ export async function claude(
       },
       body: JSON.stringify({
         model: CLAUDE_MODEL,
-        max_tokens: opts.maxTokens ?? 250,
+        max_tokens: opts.maxTokens,
         temperature: opts.temperature ?? 1,
         system: opts.system,
         messages: [{ role: "user", content: prompt }],
