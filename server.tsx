@@ -477,6 +477,10 @@ const ingestMsg = async (
       throw e instanceof DhtReject ? e : new DhtReject(e instanceof Error ? e.message : String(e));
     }
   }
+  // Anyone can replay a public row, so a stored one returns before it uses up its signer's rate limit or fetches a page.
+  const [stored] = await sql<{ cid: number | null }[]>`
+    select (select cid from com where hash = dht.k) as cid from dht where k = ${row.k}`;
+  if (stored) return { cid: stored.cid, isNew: false };
   opts.gate?.(row.pubkey); // post-verify policy hook (rate-limit); throws DhtReject to drop the row
   const { k, kind, pubkey, ts, sig, ...payload } = row;
   // JSON.stringify below overflows the stack on a payload that is deep enough. That is no DhtReject, so one signed row
@@ -2086,6 +2090,11 @@ app.use("*", async (c, next) => {
       c.res.headers.set("cache-control", "public, max-age=31536000, immutable");
     return;
   }
+  // NOTE: A post can hold ![a page of ding.bar] as an image, such as https://ding.bar/n?.png, and the reader's cookie goes
+  // with it: it marked their inbox read. So no page answers a media element. Alternative: drop such URLs when a body
+  // renders. It misses an image on another host that redirects here.
+  if (/^(image|video|audio)$/.test(c.req.header("sec-fetch-dest") ?? "") && c.req.path !== "/img")
+    return c.text("Forbidden", 403);
   // Training scrapers are refused everywhere, matching what robots.txt asks of them.
   if (aiBotRe.test(ua)) return c.text("Forbidden", 403);
   if (url.searchParams.getAll("tag").length > 3)
@@ -4853,7 +4862,11 @@ export const botApi = async (envPrefix: string): Promise<Api | null> => {
       // Bots were written against JSON responses, so hand them JSON-shaped rows: postgres.js
       // returns Date objects where the wire returned ISO strings, and a bot comparing those
       // as text would silently stop matching.
-      return JSON.parse(JSON.stringify(rows));
+      // A bot reposts what it reads, so it reads a flagged post as a visitor does. Its own rows stay whole: welcome reads
+      // the names of those it has greeted from them.
+      return JSON.parse(
+        JSON.stringify(rows.map((r) => r.created_by === usr.name ? r : { ...r, body: shownBody(r) })),
+      );
     },
     post: async (body, o) => {
       try {

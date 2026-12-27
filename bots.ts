@@ -231,7 +231,7 @@ export const decodeEntities = (s: string) => {
     const next = s
       .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => char(m, parseInt(h, 16)))
       .replace(/&#(\d+);/g, (m, d) => char(m, parseInt(d, 10)))
-      .replace(/&([a-zA-Z]+);/g, (m, n) => ENTITIES[n] ?? m);
+      .replace(/&([a-zA-Z]+);/g, (m, n) => Object.hasOwn(ENTITIES, n) ? ENTITIES[n] : m);
     if (next === s) return s;
     s = next;
   }

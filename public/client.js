@@ -274,7 +274,11 @@ const uploading = new Set();
   };
   dlg.addEventListener("click", (e) => {
     const t = e.target;
-    if (t === dlg) return dlg.close();
+    if (t === dlg) { // the backdrop, or the dialog's own padding, where a stroke can start
+      const r = dlg.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dlg.close();
+      return;
+    }
     if (!(t instanceof HTMLElement)) return;
     if (t.dataset.tool) tool = t.dataset.tool, setPressed("data-tool", t);
     else if (t.dataset.size) size = +t.dataset.size, setPressed("data-size", t);

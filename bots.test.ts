@@ -106,6 +106,7 @@ Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown, out of 
   assertEquals(decodeEntities("Diel&#x27;s daydreams"), "Diel's daydreams");
   assertEquals(decodeEntities("don&amp;#39;t"), "don't");
   assertEquals(decodeEntities("a &bogus; b"), "a &bogus; b");
+  assertEquals(decodeEntities("a &constructor; b"), "a &constructor; b"); // a name that every object inherits
   assertEquals(decodeEntities("&#x10FFFF;&#x110000;&#1114112;"), "\u{10FFFF}&#x110000;&#1114112;");
   assertEquals(decodeEntities("Bird Stories"), "Bird Stories");
 });

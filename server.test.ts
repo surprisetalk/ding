@@ -2797,6 +2797,17 @@ Deno.test(
       assertEquals(mention?.unread, false);
     });
 
+    await t.step("a page address in an <img> or <video> does nothing as the reader", async () => {
+      const seen = async () => (await _sql`select last_seen_at::text from usr where name = 'john_doe'`)[0].last_seen_at;
+      const before = await seen();
+      for (const dest of ["image", "video"]) {
+        const res = await app.request("/n?.png", { headers: { ...jAuth, "sec-fetch-dest": dest } });
+        assertEquals([res.status, await seen()], [403, before]);
+      }
+      const img = await app.request("/img?url=nope", { headers: { ...jAuth, "sec-fetch-dest": "image" } });
+      assertEquals(img.status, 400);
+    });
+
     await t.step("reply to john's post shows up in /n", async () => {
       // john posts
       const r1 = await app.request("/c", {
@@ -4856,6 +4867,15 @@ Deno.test(
         assertEquals(res.ok, 2);
         assertEquals(res.bad, 1);
         assertStringIncludes(res.errors[0], "rate limit");
+        // Anyone can replay a public row, so a replay must not use up the budget of the key that signed it.
+        const signer = await mkKey();
+        const [a, b] = await Promise.all(
+          [0, 1].map((i) =>
+            signRow("msg", now, buildMsg({ tags: ["rl"], body: `replay ${i}` }), signer.priv, signer.pub)
+          ),
+        );
+        assertEquals((await (await postDb([a, a, a, b])).json()).bad, 0);
+        assertEquals((await sql`select 1 from dht where k = ${b.k}`).length, 1);
       } finally {
         dbIngestRate.rowsPerKeyPerMin = saved;
       }
@@ -5356,6 +5376,17 @@ Deno.test(
       assertEquals([...got], ["https://bulk.example/5999"]);
       assertEquals((await getPostedUrls(api, ["https://bulk.example/5999"], { since: Date.now() + 60_000 })).size, 0);
       await sql`delete from com where body like 'bulk https://bulk.example/%'`;
+    });
+
+    await t.step("api.feed hides the body of a flagged post, but not of the bot's own", async () => {
+      await sql`insert into com (created_by, body, tags, c_flags) values
+        ('jane_doe', 'flagged https://spam.example/x', '{flagfeed}', 3), ('john_doe', 'flagged but mine', '{flagfeed}', 3)`;
+      const rows = await api.feed({ tags: ["flagfeed"] }) as { created_by: string; body: string }[];
+      assertEquals(rows.map((r) => [r.created_by, r.body]).sort(), [
+        ["jane_doe", "[flagged]"],
+        ["john_doe", "flagged but mine"],
+      ]);
+      await sql`delete from com where 'flagfeed' = any(tags)`;
     });
 
     // The password is still verified — once per run instead of once per request. It is what
