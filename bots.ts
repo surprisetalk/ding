@@ -50,6 +50,15 @@ export const fetchPublic = async (url: string, init: { headers: Record<string, s
   throw new Error(`refused ${url}: more than ${MAX_HOPS} redirects`);
 };
 
+// Pages in ISO-8859-1 and other legacy charsets name them in content-type. An unknown label falls back to UTF-8.
+export const decoderFor = (contentType: string): TextDecoder => {
+  try {
+    return new TextDecoder(/charset=["']?([\w-]+)/i.exec(contentType)?.[1]);
+  } catch {
+    return new TextDecoder();
+  }
+};
+
 // The first `max` bytes of a body. A host that a user chose can stream forever, so every such read is bounded.
 // `whole` is false when the body ran past `max`; the rest is cancelled, never read.
 export const readCapped = async (body: ReadableStream<Uint8Array>, max: number) => {
@@ -577,7 +586,7 @@ export async function extractArticle(
     throw new Error(`expected HTTP 200 with an HTML body, received HTTP ${res.status} ${ct || "with no content-type"}`);
   }
   // Like fetchPage: the first 1 MB holds the article, and the rest of a page could fill the process's memory.
-  const html = new TextDecoder().decode((await readCapped(res.body, 1_000_000)).bytes);
+  const html = decoderFor(ct).decode((await readCapped(res.body, 1_000_000)).bytes);
   const doc = parseHTML(html).document as unknown as Document;
   const article = new Readability(doc).parse();
   if (!article?.content) return null;

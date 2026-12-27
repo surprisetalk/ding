@@ -94,7 +94,8 @@
   4. Users: `users.json` → unverified `usr` rows `invited_by` the importer, with no org membership (each member is a
      billed Stripe seat; the moderator invites people as they arrive). Decision: a user with no `profile.email` refuses
      the whole import (exit 1, listing those users), so you get a fuller export. A name taken by a different email
-     becomes `<name>_slack`.
+     becomes `<name>_slack`. `/password` asks an account with no password and another inviter for a new username, and
+     the foreign key on `com.created_by` refuses that rename: make it skip an account that has posts.
   5. Bound it: refuse an export over 200k messages up front, with the count in the message. Half an import is worse than
      none.
   6. Zip: `npm:fflate`. Test: a fixture export with one public channel, one private channel, and one thread imports

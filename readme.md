@@ -59,7 +59,7 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
   nothing.
 - Per-IP throttle: `signupRate` (in-memory sliding window, `perHour`/`windowMs`), keyed by `clientIp(c)`
   (`cf-connecting-ip`, then first `x-forwarded-for` hop, then `"unknown"`; an IPv6 address counts as its /64).
-  `signupThrottle(c)` returns 429. It also guards `/signup/resend` and `/forgot`.
+  `signupThrottle(c)` returns 429. It also guards `/forgot`, which sends the mail again.
 - `badSignupEmail(email)`: rejects throwaway domains (`disposable-domains.txt`) and domains with no MX/A record
   (`hasMailExchange`, `Deno.resolveDns`). It fails open on non-`NotFound` resolver errors.
 - Posting needs a verified email. `GET /us` lists verified accounts only. The `ding-prune-unverified` cron deletes
@@ -164,6 +164,8 @@ list), and account actions: logout, custodial `/key` download, and a `<details c
 `POST /key/delete`. `/u/:name` shares `User` and stays lean. `/n` stays a separate page.
 
 - The hub runs three queries. The pool is `max: 3`, so a wider `Promise.all` queues.
+- An invite makes the account under a random name. Its owner picks the username at `/password`, together with the first
+  password, and `POST /password` renames the account in the same transaction. A self-signup already has its name.
 - The invite list is a `json_agg` subquery on the `usr` row. Prefs, mutuals, and both follow counts share one pass.
 - That pass uses `counts left join mine on true`, so a follower count that is not yours never reads as zero. JS drops
   the all-null sentinel row.
@@ -177,8 +179,8 @@ javascript:location='https://ding.bar/?submit='+encodeURIComponent(location.href
 ```
 
 `GET /?submit=<url>` prefills compose: `<title>\n<url>` in the textarea, up to 8 images as `GET /img` thumbnails, and up
-to 3 `#tags` in the labels input. A logged-out request redirects to `/u?next=` before any fetch. An unreadable page
-prefills the bare link and says that it could not read the page. The reason goes to the log only.
+to 3 `#tags` in the labels input. A logged-out request, also one for `?body=`, redirects to `/u?next=` before any fetch.
+An unreadable page prefills the bare link and says that it could not read the page. The reason goes to the log only.
 
 - A browser root post that has no `#tag` or `@user`, or that names an `@user` nobody holds, comes back as compose, and
   the note names each unknown user. `POST /c` answers `home(c, draft)` with 200, so the text never enters a URL,
@@ -284,7 +286,8 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
 - `db.ding.bar` node endpoint (routed by `host()`): `POST` ingests NDJSON (per-row `verifyRow`, content-hash and ts-skew
   checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`. A signed row holds at most `ROW_MAX`
   bytes, which fits an org register of about 950 members.
-- `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
+- `/key` downloads the custodial key as the CLI's `~/.ding/key.json` (`{pubkey, jwk}`). `POST /key/delete` nulls
+  `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
   (the `[flagged]` suppression). `ding flag <hash>` emits them, and so does a reply whose whole body is `flag` on a
   public signed post. Private posts and legacy unsigned posts keep the name-based `flaggers` array, because a flag row

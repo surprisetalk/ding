@@ -776,26 +776,6 @@ Deno.test(
       assertEquals(count, 0);
     });
 
-    await t.step("POST /signup/resend for verified email redirects to ?error=already_verified", async () => {
-      const body = fd({ email: "john@example.com" });
-      const res = await app.request("/signup/resend", { method: "POST", body });
-      assertEquals(res.status, 302);
-      assertEquals(
-        res.headers.get("location"),
-        `/signup?error=already_verified&email=${encodeURIComponent("john@example.com")}`,
-      );
-    });
-
-    await t.step("POST /signup/resend for unknown email redirects to ?error=email_not_found", async () => {
-      const body = fd({ email: "nobody@example.com" });
-      const res = await app.request("/signup/resend", { method: "POST", body });
-      assertEquals(res.status, 302);
-      assertEquals(
-        res.headers.get("location"),
-        `/signup?error=email_not_found&email=${encodeURIComponent("nobody@example.com")}`,
-      );
-    });
-
     await t.step("POST /signup honeypot filled → silent ?ok, no account created", async () => {
       const body = fd({
         name: "hp_bot_user",
@@ -944,20 +924,20 @@ Deno.test(
     });
 
     await t.step(
-      "sendVerify cooldown: two POSTs to /signup/resend within 5min trigger only one Resend send",
+      "sendVerify cooldown: two POSTs to /forgot within 5min trigger only one Resend send",
       async () => {
         const body = fd({ name: "cooldown_user", email: "cooldown@example.com" });
         await app.request("/signup", { method: "POST", body }); // creates + first send
 
         const before = sentEmails.filter((m) => m.to === "cooldown@example.com").length;
         const r1 = fd({ email: "cooldown@example.com" });
-        const res1 = await app.request("/signup/resend", { method: "POST", body: r1 });
+        const res1 = await app.request("/forgot", { method: "POST", body: r1 });
         assertEquals(res1.status, 302);
-        assertEquals(res1.headers.get("location"), "/signup?resent");
+        assertEquals(res1.headers.get("location"), "/forgot?sent=1");
         const r2 = fd({ email: "cooldown@example.com" });
-        const res2 = await app.request("/signup/resend", { method: "POST", body: r2 });
+        const res2 = await app.request("/forgot", { method: "POST", body: r2 });
         assertEquals(res2.status, 302);
-        assertEquals(res2.headers.get("location"), "/signup?resent");
+        assertEquals(res2.headers.get("location"), "/forgot?sent=1");
 
         const after = sentEmails.filter((m) => m.to === "cooldown@example.com").length;
         assertEquals(after - before, 0); // both extra calls suppressed by cooldown
@@ -965,7 +945,7 @@ Deno.test(
         // Backdating verify_sent_at past the cooldown allows another send.
         await sql`update usr set verify_sent_at = now() - interval '10 minutes' where email = 'cooldown@example.com'`;
         const r3 = fd({ email: "cooldown@example.com" });
-        const res3 = await app.request("/signup/resend", { method: "POST", body: r3 });
+        const res3 = await app.request("/forgot", { method: "POST", body: r3 });
         assertEquals(res3.status, 302);
         const afterReset = sentEmails.filter((m) => m.to === "cooldown@example.com").length;
         assertEquals(afterReset - after, 1);
@@ -976,17 +956,25 @@ Deno.test(
       const email = "cooldown@example.com", { send } = mResend.emails;
       const age = (by: string) => sql`update usr set verify_sent_at = now() - ${by}::interval where email = ${email}`;
       const resendTo = async () =>
-        (await app.request("/signup/resend", { method: "POST", body: fd({ email }) })).headers.get("location");
+        (await app.request("/forgot", { method: "POST", body: fd({ email }) })).headers.get("location");
       const sent = () => sentEmails.filter((m) => m.to === email).length;
-      const failed = `/signup?error=email_failed&email=${encodeURIComponent(email)}`;
+      const failed = "/forgot?error=send_failed";
       const before = sent();
       try {
         mResend.emails.send = () => Promise.reject(new Error("resend down"));
         await age("10 minutes");
         await logged(async () => assertEquals(await resendTo(), failed));
+        // The signup form frees the cooldown the same way, and its page links the one form that sends the mail again.
+        await logged(async () => {
+          const body = fd({ name: "cooldown_user", email });
+          const res = await app.request("/signup", { method: "POST", body });
+          const at = `/signup?error=email_failed&email=${encodeURIComponent(email)}`;
+          assertEquals(res.headers.get("location"), at);
+          assertStringIncludes(await (await app.request(at)).text(), `href="/forgot"`);
+        });
         mResend.emails.send = send;
         // Two concurrent retries send one mail.
-        assertEquals(await Promise.all([resendTo(), resendTo()]), ["/signup?resent", "/signup?resent"]);
+        assertEquals(await Promise.all([resendTo(), resendTo()]), ["/forgot?sent=1", "/forgot?sent=1"]);
         assertEquals(sent() - before, 1);
 
         mResend.emails.send = async () => {
@@ -1008,6 +996,8 @@ Deno.test(
       const res = await app.request("/signup?error=name_taken&email=x%40y.com");
       const html = await res.text();
       assertEquals(html.includes("already taken"), true);
+      const conflict = await (await app.request("/signup?error=conflict&email=x%40y.com")).text();
+      assertEquals([conflict.includes(`href="/forgot"`), conflict.includes("/signup/resend")], [true, false]);
     });
 
     await t.step("GET /u with valid credentials", async () => {
@@ -1036,7 +1026,7 @@ Deno.test(
       assertEquals(text.includes("document.querySelectorAll"), false);
       const js = await app.request("/client.js");
       assertEquals(js.status, 200);
-      assertStringIncludes(await js.text(), "ding:compose-body");
+      assertStringIncludes(await js.text(), "ding:compose:");
     });
 
     // Unversioned (local dev): assets must stay revalidated so edits show up.
@@ -1664,7 +1654,8 @@ Deno.test(
       await sql`update usr set orgs_r = orgs_r || '{success}', orgs_w = orgs_w || '{success}' where name = 'john_doe'`;
       const page = await app.request("/o/success", { headers: authHeaders });
       assertEquals(page.status, 200);
-      assertStringIncludes(await page.text(), "/o/success/invite");
+      const html = await page.text();
+      for (const link of ["/o/success/invite", `href="/c?org=success"`]) assertStringIncludes(html, link);
       const old = await app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
       assertEquals([old.status, old.headers.get("location")], [302, "/o/new/success?session_id=cs_test_123"]);
     });
@@ -2344,6 +2335,19 @@ Deno.test(
         returning cid`;
       const again = await app.request(`/c/${own.cid}`, { method: "POST", body: fd({ body: "▲" }), headers: janeAuth });
       assertEquals(again.headers.get("location"), `/c/${own.cid}?err=self-react`);
+      // The next vote from that error page works, so it does not show the error again.
+      const [theirs] =
+        await sql`insert into com (created_by, body, parent_cid) values ('john_doe', 'john reply', ${seed.cid})
+        returning cid`;
+      const vote = await app.request(`/c/${theirs.cid}`, {
+        method: "POST",
+        body: fd({ body: "▲" }),
+        headers: { ...janeAuth, host: "localhost", referer: `http://localhost/c/${seed.cid}?err=self-react&p=0` },
+      });
+      assertEquals(vote.headers.get("location"), `/c/${seed.cid}?p=0#${theirs.cid}`);
+      // A vote on a list returns to the card of that post.
+      const list = await (await app.request("/c?usr=jane_doe&sort=new")).text();
+      assertStringIncludes(list, `id="${seed.cid}"`);
       const [cnt] = await sql`select count(*)::int as c from com where parent_cid = ${seed.cid} and body = '▲'`;
       assertEquals(cnt.c, 0);
       const [row] = await sql`select (c_reactions->'▲') as r from com where cid = ${seed.cid}`;
@@ -3941,7 +3945,7 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
     setItem: (k: string, v: string) => store.set(k, v),
     removeItem: (k: string) => store.delete(k),
   };
-  const load = () => {
+  const load = (prefill = "") => {
     const { document, Event: DomEvent } = parseHTML(
       `<form class="upload-form" action="/c"><textarea name="body"></textarea><input type="file" data-upload></form>`,
     );
@@ -3950,6 +3954,8 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
     // linkedom has no form owner and no text selection.
     Object.defineProperty(ta, "form", { value: form });
     ta.setSelectionRange = ta.focus = () => {};
+    // linkedom has no defaultValue either: the text that the server put in the textarea.
+    ta.value = ta.defaultValue = prefill;
     const win = new EventTarget();
     // Each upload stays unfinished, as when the navigation aborts it.
     new Function("document", "sessionStorage", "globalThis", "Event", "fetch", js)(
@@ -3959,7 +3965,7 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
       DomEvent, // linkedom refuses Deno's own Event
       () => new Promise(() => {}),
     );
-    const leave = () => (win.dispatchEvent(new Event("pagehide")), [...store.values()]);
+    const leave = () => (win.dispatchEvent(new Event("pagehide")), [...store.values()].map((v) => JSON.parse(v).draft));
     const publish = () => form.dispatchEvent(new DomEvent("submit"));
     return { ta, file, leave, publish, document, DomEvent };
   };
@@ -4006,6 +4012,17 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
   assertStringIncludes(next.ta.value, "look\nhttps://i.ding.bar/");
   assertEquals(next.leave(), ["look"]);
   assertEquals(load().ta.value, "look");
+
+  // A tag chip reloads a prefilled page, and the edit comes back. A page with another prefill keeps its own text.
+  const prefilled = load("Title\nhttps://x.org");
+  assertEquals(prefilled.ta.value, "Title\nhttps://x.org");
+  prefilled.ta.value += "\nmy words";
+  prefilled.leave();
+  const chip = load("Title\nhttps://x.org");
+  assertEquals(chip.ta.value, "Title\nhttps://x.org\nmy words");
+  chip.leave();
+  assertEquals(load("Other").ta.value, "Other");
+  assertEquals(load().ta.value, "");
 });
 
 Deno.test("client.js: a refused unread poll is reported in the console, and Chromium on Android does not poll", async () => {
@@ -5054,7 +5071,9 @@ Deno.test(
         body: fd({ body: "flag" }),
         headers: basic("carol@x.com", "carolpass"),
       });
-      assertEquals(flagged.status, 302);
+      assertEquals([flagged.status, flagged.headers.get("location")], [302, `/c/${cid}?err=flagged#${cid}`]);
+      const thread = await app.request(`/c/${cid}?err=flagged`, { headers: basic("carol@x.com", "carolpass") });
+      assertStringIncludes(await thread.text(), "flagged. a post is hidden after 3 people flag it");
       assertEquals((await sql`select 1 from dht where kind = 'flag' and val->>'target' = ${toCarol.k}`).length, 0);
       assertEquals([...await sql`select c_flags, flaggers from com where cid = ${cid}`], [{
         c_flags: 1,
@@ -5319,6 +5338,28 @@ Deno.test(
         ]);
         const [com] = await sql`select body, tags from com where hash = ${k}`;
         assertEquals([com.body, com.tags], ["signed by the cli", ["cli"]]);
+        // The key file from GET /key is the CLI's key file: the CLI then posts as the account that downloaded it.
+        const john = basic("john@example.com", "password1!");
+        postRate.clear();
+        await app.request("/c", { method: "POST", body: fd({ body: "makes a key", tags: "#cli" }), headers: john });
+        const download = await app.request("/key", { headers: john });
+        assertEquals(download.status, 200);
+        cliHome = `${home}/download`;
+        await Deno.mkdir(`${cliHome}/.ding`, { recursive: true });
+        await Deno.writeTextFile(`${cliHome}/.ding/key.json`, await download.text());
+        const [{ pubkey: held }] = await sql`select pubkey from usr where name = 'john_doe'`;
+        assertEquals(JSON.parse(await ding("id")).pubkey, held);
+        await ding("msg", "john by the cli", "#cli");
+        assertEquals((await sql`select created_by from com where body = 'john by the cli'`)[0].created_by, "john_doe");
+        // With the server's copy gone, the web refuses a public post and says what the CLI can do.
+        await app.request("/key/delete", { method: "POST", headers: john });
+        const refusal = await app.request("/c", {
+          method: "POST",
+          body: fd({ body: "needs a key", tags: "#cli" }),
+          headers: john,
+        });
+        assertEquals(refusal.status, 409);
+        assertStringIncludes(await refusal.text(), "It cannot reply");
       } finally {
         await server.shutdown();
         await Deno.remove(home, { recursive: true });
@@ -5537,6 +5578,7 @@ Deno.test(
       assertEquals(html.includes(`href="/key"`), true);
       assertEquals(html.includes(`action="/key/delete"`), true);
       assertEquals(html.includes("<summary>"), true);
+      for (const s of ["~/.ding/key.json", "cannot reply"]) assertStringIncludes(html, s);
     });
 
     await t.step("public profile hides account controls; JSON shape unchanged", async () => {
@@ -5574,6 +5616,80 @@ Deno.test(
       assertEquals(html.includes("2 of 4 used"), true);
       assertEquals(html.includes("(pending)"), true);
     });
+
+    await t.step(
+      "an invited person picks a username with the password, and what named the placeholder follows",
+      async () => {
+        const email = "friend@example.com";
+        const [{ name: old }] = await sql`select name::text from usr where email = ${email}`;
+        const link = async (email: string) => {
+          const token = await emailToken(new Date(), email);
+          const url = `/password?email=${encodeURIComponent(email)}&token=${encodeURIComponent(token)}`;
+          const form = async () => (await app.request(url)).text();
+          const set = (fields: Record<string, string>) =>
+            app.request("/password", { method: "POST", body: fd({ email, token, password: "password1!", ...fields }) });
+          return { form, set };
+        };
+        const john = basic("john@example.com", "password1!");
+        const post = async (body: string, tags: string) =>
+          cidFromLocation(
+            (await app.request("/c", { method: "POST", body: fd({ body, tags }), headers: john })).headers
+              .get("location")!,
+          );
+        const dm = await post("a private hello", `@${old} @jane_doe`);
+        const mention = await post(`thanks @${old}`, "#thanks");
+        const others = await post("for jane only", "@jane_doe");
+        // john follows the placeholder, and jane voted on both names before the second one had an account.
+        await sql`insert into pref (uid, kind, val, vote) values
+        ('john_doe', 'usr', ${old}, 1), ('jane_doe', 'usr', ${old}, 1), ('jane_doe', 'usr', 'New_Friend', -1)`;
+
+        const first = await link(email);
+        for (let i = 0; i < 2; i++) assertStringIncludes(await first.form(), `name="name"`); // opened twice
+        // A name that is missing, malformed, or taken in another letter case sets nothing, and the link still works.
+        for (
+          const [fields, why] of [
+            [{}, "username of 4 to 32"],
+            [{ name: "a b" }, "username of 4 to 32"],
+            [{ name: "JANE_doe" }, "already taken"],
+          ] as const
+        ) {
+          const res = await first.set(fields);
+          assertEquals([res.status, res.headers.get("set-cookie")], [400, null], why);
+          assertStringIncludes(await res.text(), why);
+          assertEquals([...await sql`select name, password, email_verified_at from usr where email = ${email}`], [
+            { name: old, password: null, email_verified_at: null },
+          ]);
+        }
+        const res = await first.set({ name: "New_Friend" });
+        assertEquals(res.status, 302);
+        const cookie = res.headers.get("set-cookie")!.split(";")[0];
+        assertStringIncludes(await (await app.request("/u", { headers: { cookie } })).text(), "@New_Friend");
+        assertEquals((await sql`select 1 from usr where name = ${old}`).length, 0);
+        assertEquals((await sql`select usrs from com where cid = ${dm}`)[0].usrs.toSorted(), [
+          "New_Friend",
+          "jane_doe",
+        ]);
+        assertEquals((await sql`select mentions from com where cid = ${mention}`)[0].mentions, ["new_friend"]);
+        const read = async (cid: number) => (await app.request(`/c/${cid}`, { headers: { cookie } })).status;
+        assertEquals([await read(dm), await read(others)], [200, 404]);
+        const inbox = await (await app.request("/n", { headers: { cookie } })).text();
+        for (const s of ["a private hello", "thanks"]) assertStringIncludes(inbox, s);
+        assertEquals([...await sql`select uid, val, vote from pref where kind = 'usr' order by uid`], [
+          { uid: "jane_doe", val: "New_Friend", vote: 1 },
+          { uid: "john_doe", val: "New_Friend", vote: 1 },
+        ]);
+        await sql`delete from pref`;
+
+        // The name is chosen once: a later reset link has no username field, and neither has a self-signup's first link.
+        assertEquals((await (await link(email)).form()).includes(`name="name"`), false);
+        await app.request("/signup", { method: "POST", body: fd({ name: "self_made", email: "self@example.com" }) });
+        const own = await link("self@example.com");
+        const form = await own.form();
+        assertEquals([form.includes(`name="password"`), form.includes(`name="name"`)], [true, false]);
+        assertEquals((await own.set({})).status, 302);
+        assertEquals((await sql`select name from usr where email = 'self@example.com'`)[0].name, "self_made");
+      },
+    );
 
     await t.step("POST /invite 400s on a value that usr_email_check refuses, and creates nobody", async () => {
       for (
@@ -5794,6 +5910,12 @@ Deno.test(
       const html = await (await app.request("/?body=https%3A%2F%2Fnomatch.example%2Fx", { headers: { cookie } }))
         .text();
       assertEquals(html.includes("https://nomatch.example/x"), true);
+      // /embed links here, and its reader is often logged out. The login page then brings the URL back.
+      const anon = await app.request("/?www=nomatch.example&body=x");
+      assertEquals([anon.status, anon.headers.get("location")], [
+        302,
+        `/u?next=${encodeURIComponent("/?www=nomatch.example&body=x")}`,
+      ]);
     });
   }),
 );
@@ -6699,6 +6821,12 @@ Deno.test(
           "text/html; charset=iso-8859-1",
         );
       }
+      if (path === "/latin-article") {
+        const body = `<html><head><title>Café</title></head><body><article><p>${
+          "Le café est très chaud, voilà. ".repeat(20)
+        }</p></article></body></html>`;
+        return html(Uint8Array.from(body, (ch) => ch.charCodeAt(0)), "text/html; charset=iso-8859-1");
+      }
       if (path === "/huge") return html(`<title>${"x".repeat(9000)}</title>`);
       if (path === "/uni") return html(`<title>uni</title>`);
       if (path === "/bogus") return html(`<title>Bogus</title>`, "text/html; charset=nonsense");
@@ -6803,6 +6931,11 @@ Deno.test(
       await t.step("extractArticle refuses a private address, at the first hop and at a redirect", async () => {
         await assertRejects(() => extractArticle("http://169.254.169.254/latest"), Error, "not a public address");
         await assertRejects(() => extractArticle(`${origin}/hop`), Error, "10.0.0.1, not a public address");
+      });
+
+      await t.step("extractArticle reads a page in the charset that its header names", async () => {
+        const article = await extractArticle(`${origin}/latin-article`);
+        assertStringIncludes(article!.text, "Le café est très chaud, voilà.");
       });
 
       await t.step("a 304 with a Location is not followed", async () => {

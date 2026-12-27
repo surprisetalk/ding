@@ -306,10 +306,12 @@ const uploading = new Set();
   const ta = document.querySelector(".upload-form textarea[name=body]");
   if (!ta) return;
   // One draft per form: a private reply must not come back in another thread or in the public compose box.
-  const KEY = "ding:compose-body:" + ta.form.getAttribute("action");
-  const saved = sessionStorage.getItem(KEY);
-  if (saved && !ta.value) {
-    ta.value = saved;
+  const KEY = "ding:compose:" + ta.form.getAttribute("action");
+  // `from` is the text that the server put in the textarea. A tag chip reloads a prefilled page with the same one, so the
+  // edit comes back. A page with another prefill keeps its own text.
+  const saved = JSON.parse(sessionStorage.getItem(KEY));
+  if (saved && (!ta.value || ta.defaultValue === saved.from)) {
+    ta.value = saved.draft;
     ta.dispatchEvent(new Event("input", { bubbles: true }));
   }
   sessionStorage.removeItem(KEY);
@@ -322,7 +324,7 @@ const uploading = new Set();
       ta.value,
     );
     // Back can show this same page again without a rerun, so an old draft is removed here too.
-    if (!submitted && draft) sessionStorage.setItem(KEY, draft);
+    if (!submitted && draft) sessionStorage.setItem(KEY, JSON.stringify({ from: ta.defaultValue, draft }));
     else sessionStorage.removeItem(KEY);
   });
 })();

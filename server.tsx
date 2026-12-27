@@ -25,6 +25,7 @@ import {
   type Api,
   BARE_URL,
   claude,
+  decoderFor,
   extractImageUrl,
   fetchPublic,
   firstLink,
@@ -203,12 +204,7 @@ const fetchPage = async (url: string) => {
     throw new Error(!res.ok ? `HTTP ${res.status}` : `not an HTML page (content-type: ${type || "none"})`);
   }
   if (!res.body) throw new Error("empty response body");
-  // Pages in ISO-8859-1 and other legacy charsets name them here. An unknown label falls back to UTF-8.
-  const label = /charset=["']?([\w-]+)/i.exec(type)?.[1] ?? "utf-8";
-  let decoder = new TextDecoder();
-  try {
-    decoder = new TextDecoder(label);
-  } catch { /* unknown label: keep UTF-8 */ }
+  const decoder = decoderFor(type);
   const reader = res.body.getReader();
   let html = "";
   try {
@@ -419,7 +415,8 @@ const ensureKey = async (name: string): Promise<{ priv: CryptoKey; pub: string }
   const key = await ensureCustodialKey(sql, name, KEY_WRAP_SECRET);
   if (!key) {
     throw new HTTPException(409, {
-      message: `@${name} is self-custody (server holds no key). Post with the ding CLI instead.`,
+      message:
+        `@${name} is self-custody (server holds no key). New public posts and flags: use the ding CLI. It cannot reply.`,
     });
   }
   return key;
@@ -1499,7 +1496,7 @@ const Post = (c: Com, user?: string, p?: URLSearchParams) => {
           onerror={`this.onerror=null;this.src='${defaultThumb}'`}
         />
       </a>
-      <div class="post-content">
+      <div class="post-content" id={String(c.cid)}>
         <a href={`/c/${c.cid}`}>
           {flagged ? "[flagged]" : c.body ? c.body.trim().split("\n")[0] : "[deleted by author]"}
         </a>
@@ -2536,8 +2533,9 @@ const home = async (
     // raw here would let `?sort=HOT` silently take a different branch than it orders by.
     s = q.sort === "new" || q.sort === "top" ? q.sort : "hot",
     name = c.get("name");
-  // ?submit= fetches a foreign page, so an anonymous request must never reach the fetch.
-  if (q.submit !== undefined && !name) {
+  // Both prefill compose, which only a logged-in page has, so an anonymous request logs in first and then comes back.
+  // ?submit= also fetches a foreign page, which an anonymous request must never reach.
+  if ((q.submit !== undefined || q.body !== undefined) && !name) {
     const { pathname, search } = new URL(c.req.url);
     return c.redirect(`/u?next=${encodeURIComponent(pathname + search)}`);
   }
@@ -2938,6 +2936,8 @@ app.get("/password", async (c) => {
       { title: "expired link" },
     );
   }
+  const [placeholder] = await sql`
+    select 1 from usr where email = ${email} and password is null and invited_by <> name`;
   return c.render(
     <section>
       <form method="post" action="/password">
@@ -2945,6 +2945,12 @@ app.get("/password", async (c) => {
         <label>
           email <input name="email" value={email} readonly />
         </label>
+        {placeholder && (
+          <label>
+            username{" "}
+            <input name="name" pattern={NAME_PATTERN} title="4 to 32 letters, digits or underscores" required />
+          </label>
+        )}
         <label>
           new password <input name="password" type="password" required />
         </label>
@@ -2955,7 +2961,7 @@ app.get("/password", async (c) => {
   );
 });
 app.post("/password", async (c) => {
-  const { email, token, password } = await form(c, "email", "token", "password");
+  const { email, token, password, name } = await form(c, "email", "token", "password");
   if (!password) {
     throw new HTTPException(400, {
       message: "expected a password of at least 1 character, received none. fix: type a new password.",
@@ -2978,13 +2984,45 @@ app.post("/password", async (c) => {
         message: "expected an unused reset link, received one already used. fix: request a new one from /forgot.",
       });
     }
-    const [u] =
-      await sql`update usr set password = crypt(${password}, gen_salt('bf', 8)), email_verified_at = coalesce(email_verified_at, now()) where email = ${email} returning name`;
-    if (!u) {
+    const [held] = await sql<{ name: string; placeholder: boolean }[]>`
+      select name, password is null and invited_by <> name as placeholder from usr where email = ${email} for update`;
+    if (!held) {
       throw new HTTPException(404, {
         message:
           "expected an account for this reset link, received none: an unverified signup is removed after 7 days. fix: sign up again at /signup.",
       });
+    }
+    if (held.placeholder && !NAME_RE.test(name ?? "")) {
+      throw new HTTPException(400, {
+        message: `expected a username of 4 to 32 letters, digits or underscores, received ${
+          JSON.stringify(name ?? null)
+        }. source: the /password form. fix: open the link again and choose a username.`,
+      });
+    }
+    // NOTE: An invite makes the account under a random name, and its owner picks the real one here, once. Alternative: ask
+    // the inviter for it. That names a person who did not choose it. Without a password nobody has logged in, so only
+    // other people's rows can hold the random name: com.usrs, com.mentions, and pref.val. A foreign key refuses the rename
+    // of an account that wrote, invited, voted, or owns an org.
+    const [u] = await sql<{ name: string }[]>`
+      update usr set name = ${held.placeholder ? name! : held.name}, password = crypt(${password}, gen_salt('bf', 8)),
+        email_verified_at = coalesce(email_verified_at, now())
+      where name = ${held.name} returning name`.catch((e) => {
+      if (!(e instanceof pg.PostgresError && e.code === "23505")) throw e;
+      throw new HTTPException(400, {
+        message:
+          `expected a free username, received @${name}, which is already taken. fix: open the link again and choose another.`,
+      });
+    });
+    if (held.placeholder) {
+      await sql`update com set usrs = array_replace(usrs, ${held.name}, ${u.name}) where usrs @> ${[
+        held.name,
+      ]}::text[]`;
+      await sql`update com set mentions = array_replace(mentions, lower(${held.name}), lower(${u.name}))
+        where mentions @> array[lower(${held.name})]`;
+      // A voter can hold a pref on the new name from before it had an account. The vote on the invited person wins.
+      await sql`delete from pref p where kind = 'usr' and val = ${u.name}
+        and exists (select 1 from pref where uid = p.uid and kind = 'usr' and val = ${held.name})`;
+      await sql`update pref set val = ${u.name} where kind = 'usr' and val = ${held.name}`;
     }
     return u;
   });
@@ -3035,10 +3073,15 @@ app.get("/signup", (c) => {
     ),
     email_failed: (
       <p>
-        Account created, but the verification email failed to send. Try resending in a moment, or contact support.
+        Account created, but the verification email failed to send. <a href="/forgot">Send it again</a>{" "}
+        in a moment, or contact support.
       </p>
     ),
-    conflict: <p>Username or email already taken.</p>,
+    conflict: (
+      <p>
+        Username or email already taken. If the email is yours, <a href="/forgot">get a link to set your password</a>.
+      </p>
+    ),
     email_not_found: <p>No account with that email — sign up below.</p>,
     bad_email: <p>please sign up with a different email address.</p>,
     bad_name: <p>Username must be 4 to 32 letters, digits or underscores.</p>,
@@ -3047,7 +3090,6 @@ app.get("/signup", (c) => {
     <section>
       <h2>sign up</h2>
       {c.req.query("ok") !== undefined && <p>Check your email for a verification link.</p>}
-      {c.req.query("resent") !== undefined && <p>Sent another verification email — check your inbox.</p>}
       {err && messages[err]}
       <form method="post">
         <label>
@@ -3066,27 +3108,10 @@ app.get("/signup", (c) => {
         <input type="text" name="url" tabindex={-1} autocomplete="off" class="hp" aria-hidden="true" />
         <button type="submit">create account</button>
       </form>
-      {(err === "email_failed" || err === "conflict") && prefillEmail && (
-        <form method="post" action="/signup/resend">
-          <input type="hidden" name="email" value={prefillEmail} />
-          <button type="submit">resend verification email</button>
-        </form>
-      )}
     </section>,
     { title: "signup" },
   );
 });
-
-// Three signup paths send the same verification mail and share one failure branch.
-const sendOrFail = async (c: Context, email: string, okUrl: string, where: string, qs: string) => {
-  try {
-    await sendVerify(email);
-    return c.redirect(okUrl);
-  } catch (err) {
-    logEmailFailure(where, email, err);
-    return c.redirect(`/signup?error=email_failed${qs}`);
-  }
-};
 
 app.post("/signup", async (c) => {
   const formData = await form(c, "email", "name");
@@ -3101,41 +3126,23 @@ app.post("/signup", async (c) => {
   if (!NAME_RE.test(name)) return c.redirect(`/signup?error=bad_name${qs}`);
   if (await badSignupEmail(email)) return c.redirect(`/signup?error=bad_email${qs}`);
 
-  const [existingByEmail] = await sql`select name, email_verified_at from usr where email = ${email}`;
-  if (existingByEmail) {
-    if (existingByEmail.email_verified_at)
-      return c.redirect(`/signup?error=already_verified${qs}`);
-    // Unverified: idempotent resend so user isn't stuck.
-    return sendOrFail(c, email, "/signup?ok", "/signup", qs);
+  // An unverified account keeps its name and gets the mail again, so its owner is not stuck.
+  const [held] = await sql`select email_verified_at from usr where email = ${email}`;
+  if (held?.email_verified_at) return c.redirect(`/signup?error=already_verified${qs}`);
+  if (!held) {
+    if ((await sql`select 1 from usr where name = ${name}`).length)
+      return c.redirect(`/signup?error=name_taken${qs}`);
+    const usr = { name, email, bio: `hello, my name is @${name}`, password: null, invited_by: name };
+    const made = await sql`insert into usr ${sql(usr)} on conflict do nothing returning 1`;
+    if (!made.length) return c.redirect(`/signup?error=conflict${qs}`); // race: someone grabbed it between checks
   }
-
-  const [existingByName] = await sql`select name from usr where name = ${name}`;
-  if (existingByName) return c.redirect(`/signup?error=name_taken${qs}`);
-
-  const usr = {
-    name,
-    email,
-    bio: `hello, my name is @${name}`,
-    password: null,
-    invited_by: name,
-  };
-  const [newUsr] = await sql`
-    with usr_ as (insert into usr ${sql(usr)} on conflict do nothing returning *)
-    select name, email from usr_
-  `;
-  if (!newUsr?.email) return c.redirect(`/signup?error=conflict${qs}`); // race: someone grabbed it between checks
-  return sendOrFail(c, newUsr.email, "/signup?ok", "/signup", qs);
-});
-
-app.post("/signup/resend", async (c) => {
-  signupThrottle(c);
-  const { email } = await form(c, "email");
-  const qs = `&email=${encodeURIComponent(email)}`;
-  const [u] = await sql`select email, email_verified_at from usr where email = ${email}`;
-  if (!u) return c.redirect(`/signup?error=email_not_found${qs}`); // pretend-success would mislead — ask them to sign up
-  if (u.email_verified_at)
-    return c.redirect(`/signup?error=already_verified${qs}`);
-  return sendOrFail(c, u.email, "/signup?resent", "/signup/resend", qs);
+  try {
+    await sendVerify(email);
+  } catch (err) {
+    logEmailFailure("/signup", email, err);
+    return c.redirect(`/signup?error=email_failed${qs}`);
+  }
+  return c.redirect("/signup?ok");
 });
 
 // Error copy for GET /u, shared by the logged-out login form and the account hub.
@@ -3347,7 +3354,9 @@ app.get("/u", async (c) => {
           <details class="danger">
             <summary>switch to self-custody…</summary>
             <p class="note-sm">
-              deletes the server's copy of your key. irreversible — download your key first or it's gone.
+              deletes the server's copy of your key. irreversible — download your key first or it's gone. save it as
+              ~/.ding/key.json for the ding CLI. after this the web cannot publish your public posts, or your public
+              replies and flags on signed posts. the CLI makes new public posts and flags, and cannot reply.
             </p>
             <form method="post" action="/key/delete">
               <button type="submit">delete server copy</button>
@@ -3681,6 +3690,7 @@ app.get("/o/:name", authed, async (c) => {
   return c.render(
     <section>
       <h2>*{org.name}</h2>
+      <a href={`/c?org=${org.name}`}>posts</a>
       <p class="note-sm">
         created by {Check(org.created_by)}@{org.created_by} on {new Date(org.created_at).toLocaleDateString()}.
       </p>
@@ -3913,7 +3923,9 @@ app.get("/key", authed, async (c) => {
         : "No key yet. Your first public post makes one: publish it, then download the key.",
     });
   }
-  return c.body(await unwrapSecret(u.seckey_enc, KEY_WRAP_SECRET), 200, {
+  // The shape of the CLI's ~/.ding/key.json, so the file works there as it is.
+  const jwk = JSON.parse(await unwrapSecret(u.seckey_enc, KEY_WRAP_SECRET));
+  return c.body(JSON.stringify({ pubkey: u.pubkey, jwk }, null, 2), 200, {
     "content-type": "application/json",
     "content-disposition": `attachment; filename="ding-key.json"`,
   });
@@ -3936,6 +3948,8 @@ const refBack = (c: Context): string | null => {
   if (!ref) return null;
   try {
     const u = new URL(ref);
+    // The error of an earlier post must not show again after this one. has() keeps any other query string as it came.
+    if (u.searchParams.has("err")) u.searchParams.delete("err");
     const path = u.pathname + u.search;
     return u.host === c.req.header("host") && isLocalPath(path) ? path : null;
   } catch {
@@ -4196,7 +4210,7 @@ app.post("/c/:p?", async (c) => {
 
   const thread = () => (r.grandparent ? `/c/${r.grandparent}#${r.parentCid}` : `/c/${r.parentCid}`);
   if (r.kind === "self") return c.redirect(`/c/${r.parentCid}?err=self-${r.what}`);
-  if (r.kind === "flagged") return c.redirect(thread());
+  if (r.kind === "flagged") return c.redirect(`/c/${r.grandparent ?? r.parentCid}?err=flagged#${r.parentCid}`);
   if (r.kind === "unreacted") {
     const ref = refBack(c);
     return c.redirect(ref ? `${ref}#${r.parentCid}` : thread());
@@ -4534,6 +4548,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   const errMsg: Record<string, string> = {
     "self-react": "you cannot react to your own post",
     "self-flag": "you cannot flag your own post",
+    flagged: `flagged. a post is hidden after ${FLAG_THRESHOLD} people flag it`,
   };
   return c.render(
     <>
