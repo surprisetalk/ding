@@ -1038,6 +1038,50 @@ Deno.test(
       }
     });
 
+    await t.step(
+      "a plain-http page load on ding.bar redirects to https, and the session cookie is Secure",
+      async () => {
+        const get = (url: string, headers: Record<string, string> = {}, method = "GET") =>
+          app.request(url, { method, headers: { host: new URL(url).host, "x-forwarded-proto": "http", ...headers } });
+        for (
+          const [path, want] of [
+            ["/", "/"],
+            ["/c?q=a%20b&p=1", "/c?q=a%20b&p=1"],
+            ["//evil.example/x", "//evil.example/x"], // a path on ding.bar, because the origin comes before it
+            ["/\\evil.example", "//evil.example"],
+          ]
+        ) {
+          for (const method of ["GET", "HEAD"]) {
+            const res = await get(`http://ding.bar${path}`, {}, method);
+            assertEquals([res.status, res.headers.get("location")], [301, `https://ding.bar${want}`]);
+            assertEquals(new URL(res.headers.get("location")!).host, "ding.bar");
+            assertEquals(res.headers.get("cache-control"), "no-store");
+          }
+        }
+        const forged = await get("http://ding.bar/u", { host: "evil" });
+        assertEquals(forged.headers.get("location"), "https://ding.bar/u");
+        for (
+          const [url, headers, method] of [
+            ["http://ding.bar/", { "x-forwarded-proto": "https" }],
+            ["http://ding.bar/logout", {}, "POST"],
+            ["http://api.ding.bar/c", {}],
+            ["http://db.ding.bar/", {}],
+          ] as [string, Record<string, string>, string?][]
+        ) {
+          const res = await get(url, headers, method);
+          await res.body?.cancel();
+          assertEquals(res.status === 301, false, url);
+        }
+        assertEquals((await app.request("http://ding.bar/")).status, 200); // no header: local dev and the status check
+        const login = await app.request("/login", {
+          method: "POST",
+          body: fd({ email: "john@example.com", password: "password1!" }),
+        });
+        const cookie = login.headers.get("set-cookie") ?? "";
+        for (const attr of ["; Secure", "; HttpOnly", "; SameSite=Lax"]) assertStringIncludes(cookie, attr);
+      },
+    );
+
     await t.step("only anonymous public pages are shared-cacheable", async () => {
       const cc = async (p: string, headers: Record<string, string> = {}) =>
         (await app.request(p, { headers })).headers.get("cache-control");
@@ -1449,10 +1493,19 @@ Deno.test(
     };
 
     await t.step("POST /o/new creates Checkout Session", async () => {
-      const body = fd({ name: "TestOrg" });
-      const res = await app.request("/o/new", { method: "POST", body, headers: authHeaders });
-      assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location"), "https://stripe.com/checkout");
+      const { sessions } = mStripe.checkout, { create } = sessions, calls: unknown[] = [];
+      sessions.create = (args) => (calls.push(args), create(args));
+      try {
+        const body = fd({ name: "TestOrg" });
+        const res = await app.request("/o/new", { method: "POST", body, headers: authHeaders });
+        assertEquals(res.status, 302);
+        assertEquals(res.headers.get("location"), "https://stripe.com/checkout");
+      } finally {
+        sessions.create = create;
+      }
+      const [{ success_url, cancel_url }] = calls as { success_url: string; cancel_url: string }[];
+      assertEquals(success_url, "https://ding.bar/o/success?session_id={CHECKOUT_SESSION_ID}");
+      assertEquals(cancel_url, "https://ding.bar/o/new");
     });
 
     await t.step("POST /api/stripe-webhook checkout.session.completed creates org", async () => {
@@ -4004,6 +4057,7 @@ Deno.test(
           { tags: ["bad"], body: "deep", x: JSON.parse("[".repeat(n) + "]".repeat(n)) },
           "nested at most 100 deep",
         ]),
+        [{ ...buildMsg({ tags: ["bad"], body: "x" }), x: "a".repeat(65_536) }, "a signed row of at most 65536 bytes"],
         [{ members: "not a list" }, "expected members to be an array of strings", "org"],
         [{ tags: "bad", body: "tags is a string" }, "expected tags to be an array of strings"],
         [{ tags: ["bad"], body: 7 }, "expected body to be a string"],
@@ -4055,16 +4109,20 @@ Deno.test(
           signRow("msg", nowSec(), buildMsg({ tags: ["tail"], body }), priv, pub)
         ),
       );
-      let notify = (_k: string): Promise<void> => Promise.reject(new Error("no listener"));
+      type Listen = { cb: (k: string) => Promise<void>; onlisten: () => void };
+      const listens: Listen[] = [];
+      const notify = (k: string) => listens.at(-1)!.cb(k);
       let failing = false, hold: Promise<void> | undefined;
       // PGlite holds one connection, so a stub stands in for LISTEN and the test sends each NOTIFY.
       setSql(
         new Proxy(sql, {
           get: (t, p) =>
             p === "listen"
-              ? (_c: string, cb: typeof notify) => {
-                notify = cb;
-                return Promise.resolve({ unlisten: () => Promise.resolve() });
+              ? async (_c: string, cb: Listen["cb"], onlisten: Listen["onlisten"]) => {
+                if (listens.push({ cb, onlisten }) === 1) throw new Error("listen refused");
+                await Promise.resolve();
+                onlisten();
+                return { unlisten: () => Promise.resolve() };
               }
               : Reflect.get(t, p),
           apply: (t, _this, a) => {
@@ -4095,9 +4153,10 @@ Deno.test(
       };
       try {
         const [{ seq }] = await sql`select max(seq) as seq from dht`;
+        console.error = (...a: unknown[]) => void logs.push(a.join(" "));
+        assertEquals(await (await open(seq)).closed, 1011); // the first LISTEN fails, and the next subscriber retries it
         const subs = await Promise.all([open(seq), open(seq)]);
         assertEquals((await (await postDb([lost])).json()).ok, 1);
-        console.error = (...a: unknown[]) => void logs.push(a.join(" "));
         failing = true;
         await notify(lost.k);
         failing = false;
@@ -4116,14 +4175,120 @@ Deno.test(
         assertEquals(again.got, [lost.k]); // the second row waits for the first
         read.resolve();
         await Promise.all(sends);
+        // postgres.js brings the refused LISTEN back by itself. It must not deliver each row a second time.
+        listens[0].onlisten();
+        await listens[0].cb(next.k);
         failing = true;
         await notify(next.k); // the server closes after it sends the row, so the row arrives first
         await again.closed;
         assertEquals(again.got, [lost.k, slow.k, next.k]);
+        failing = false;
+        const gap = await Promise.all([open(seq), open(seq)]);
+        assertEquals(listens.length, 2); // one LISTEN serves the process, even after every subscriber left
+        listens[1].onlisten(); // a second call means that the connection dropped, so NOTIFYs can be lost
+        const miss = setTimeout(() => gap.forEach((x) => x.ws.close()), 2_000);
+        assertEquals(await Promise.all(gap.map((x) => x.closed)), [1011, 1011]);
+        clearTimeout(miss);
       } finally {
         console.error = error;
         await server.shutdown();
         setSql(sql);
+      }
+    });
+
+    await t.step("a drain page stops at its byte bound, and a WebSocket sweep waits for a slow reader", async () => {
+      const lastSeq = async () => (await sql`select max(seq) as seq from dht`)[0].seq as string;
+      const start = await lastSeq(), MB = 1024 * 1024;
+      // ingestMsg refuses rows this large, so SQL stands in for rows stored before it did. TOAST compresses them well.
+      const seed = async (name: string, sizes: number[]) => {
+        const ks = sizes.map((_, i) => name + i);
+        for (const [i, k] of ks.entries()) {
+          await sql`insert into dht (k, kind, pubkey, ts, sig, val, tags) values (${k}, 'msg', ${ALICE.pub}, 1,
+            ${"0".repeat(128)}, jsonb_build_object('body', 'x', 'x', repeat('a', ${sizes[i] * MB}::int)), '{big}')`;
+        }
+        return ks;
+      };
+      type Fake = { bufferedAmount: number; onopen: () => Promise<void>; onclose: () => void };
+      const connect = async (after: string, onSend = (_k?: string) => {}) => {
+        const got: string[] = [], waiting: number[] = [], codes: number[] = [];
+        const sock = {
+          readyState: 1,
+          bufferedAmount: 0,
+          send(m: string) {
+            const { k } = JSON.parse(m);
+            waiting.push(sock.bufferedAmount);
+            sock.bufferedAmount += m.length;
+            if (k) got.push(k);
+            onSend(k);
+          },
+          close: (code: number) => (codes.push(code), sock.onclose()),
+        } as unknown as Fake;
+        Deno.upgradeWebSocket = (() => ({ response: new Response(null), socket: sock })) as never;
+        await app.request(`http://db.ding.bar/?after=${after}&q=$msg%20%23big`, { headers: { upgrade: "websocket" } });
+        return { sock, got, waiting, codes };
+      };
+      const { upgradeWebSocket } = Deno, { now } = performance;
+      let notify = (_k: string): Promise<void> => Promise.reject(new Error("no listener"));
+      let beforeListen = async () => {};
+      const listen = async (_c: string, cb: typeof notify) => {
+        await beforeListen();
+        notify = cb;
+        return { unlisten: () => Promise.resolve() };
+      };
+      setSql(new Proxy(sql, { get: (t, p) => p === "listen" ? listen : Reflect.get(t, p) }) as never);
+      let drain: ReturnType<typeof setInterval> | undefined;
+      try {
+        const big = await seed("big", [1, 16, 1]);
+        const page = async (after: string) => {
+          const res = await app.request(`http://db.ding.bar/?q=$msg%20%23big&after=${after}`);
+          const lines = (await res.text()).split("\n").filter(Boolean);
+          return { got: lines.map((l) => JSON.parse(l).k), cursor: res.headers.get("x-ding-cursor")! };
+        };
+        const first = await page(start), rest = await page(first.cursor);
+        assertEquals([first.got, rest.got], [big.slice(0, 2), big.slice(2)]); // no row skipped, none repeated
+        assertEquals((await page(rest.cursor)).got, []);
+
+        // Two pages arrive between the history sweep and the LISTEN, and the last row also goes out live in the middle.
+        let late: string[] = [], live: Promise<void> | undefined;
+        beforeListen = async () => void (late = await seed("late", [16, 1]));
+        const slow = await connect(start, (k) => {
+          if (k === "late0") live = notify("late1");
+        });
+        drain = setInterval(() => slow.sock.bufferedAmount = Math.max(0, slow.sock.bufferedAmount - MB), 5);
+        await slow.sock.onopen();
+        await live;
+        clearInterval(drain);
+        assertEquals([...new Set(slow.got)].sort(), [...big, ...late]);
+        assertEquals(slow.codes, []);
+        // The live row does not wait, so it alone may go out on top of a full buffer.
+        assertEquals(slow.waiting.filter((n) => n > 4 * MB).length <= 1, true, String(slow.waiting));
+
+        const quick = await connect(await lastSeq());
+        await quick.sock.onopen();
+        slow.sock.bufferedAmount = 17 * MB;
+        const sent = slow.got.length;
+        assertStringIncludes(await logged(() => notify("late0")), "expected at most 16777216 bytes buffered");
+        assertEquals([slow.got.length, slow.codes], [sent, [1011]]); // the live tail drops the reader that is too far behind
+        assertEquals([quick.got, quick.codes], [["late0"], []]); // and only that one
+        quick.sock.onclose();
+
+        const stuck = await connect(start);
+        let reads = 0; // the first read starts the wait, so 31 s pass before the second
+        Object.defineProperty(stuck.sock, "bufferedAmount", {
+          get: () => {
+            if (reads++) performance.now = () => now.call(performance) + 31_000;
+            return 5 * MB;
+          },
+        });
+        const log = await logged(() => stuck.sock.onopen());
+        assertStringIncludes(log, "received 5242880 bytes still buffered after 31");
+        assertEquals([stuck.got, stuck.codes], [[], [1011]]);
+      } finally {
+        clearInterval(drain);
+        Deno.upgradeWebSocket = upgradeWebSocket;
+        performance.now = now;
+        setSql(sql);
+        await sql`delete from dht where k like 'big%' or k like 'late%'`;
       }
     });
 

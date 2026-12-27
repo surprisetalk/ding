@@ -390,7 +390,7 @@ export let sql: Sql = pg(
     connection: { statement_timeout: 15_000 },
   },
 );
-export const setSql = (s: Sql) => (sql = s);
+export const setSql = (s: Sql) => (dhtListening = null, sql = s);
 
 //// DHT ////////////////////////////////////////////////////////////////////////
 
@@ -466,6 +466,8 @@ const asReject = (e: unknown, source: string): unknown =>
 // bound fits about 512 of the largest ones. A node.tsx row with one origin takes about 400 bytes.
 const PEER_READ_MAX = 1024 * 1024;
 const PEER_ROW_MAX = PEER_READ_MAX / 512;
+// Every other signed row. A drain page and a replica hold whole rows in memory, so the size of one is bounded.
+const ROW_MAX = 64 * 1024;
 
 // Store a signed row in the dht log and project it: msg -> com; flag -> the target's
 // distinct-flagger count. com is a projection of the public signed rows,
@@ -498,6 +500,16 @@ const ingestMsg = async (
     if (depth > 100)
       throw new DhtReject(`row ${k.slice(0, 8)}…: expected values nested at most 100 deep, received deeper ones.`);
     level = level.flatMap((v) => v && typeof v === "object" ? Object.values(v) : []);
+  }
+  const bytes = new TextEncoder().encode(JSON.stringify(row)).length;
+  if (bytes > ROW_MAX) {
+    throw new DhtReject(
+      `row ${
+        k.slice(0, 8)
+      }…: expected a signed row of at most ${ROW_MAX} bytes, received ${bytes}. source: the ${kind} row from key ${
+        pubkey.slice(0, 8)
+      }…. fix: shorten its longest field, or drop the extra ones.`,
+    );
   }
   // Decode every field the queries below read. A shape or a string Postgres refuses is this row's fault, so it drops the row.
   JSON.stringify(payload, (key, v) => {
@@ -568,7 +580,6 @@ const ingestMsg = async (
         }. fix: sign both, such as {"ips":["https://1.2.3.4:8443"],"serves":["$msg"]}.`,
       );
     }
-    const bytes = new TextEncoder().encode(JSON.stringify(row)).length;
     if (bytes > PEER_ROW_MAX) {
       throw new DhtReject(
         `row ${
@@ -750,12 +761,21 @@ const wireRow = (r: Pick<DhtFull, "k" | "kind" | "pubkey" | "ts" | "sig" | "val"
 // postgres.js infers bigint as int8 at runtime, but its Serializable type omits it.
 const int8 = (n: bigint) => n as unknown as number;
 
-// One page of the PUBLIC live-tail drain (WS history sweep + post-subscribe catch-up).
-const drainPage = (after: bigint, qs: ReturnType<typeof parseQ>[]) =>
+// One page of the log, for the WS sweeps and the HTTP drain. The byte bound can end a page before `limit`, so only an empty
+// page means that the reader caught up. The first row always passes, so no stored row can stall a cursor.
+// The size is that of the JSON text: pg_column_size counts a compressed value, which can expand 100 times.
+// The inner limit is what keeps the window function from reading the whole log.
+const DRAIN_MAX_BYTES = 16 * 1024 * 1024;
+const drainPage = (where: Frag, limit: number) =>
   sql<DhtFull[]>`
-    select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
-    where seq > ${int8(after)} and orgs = '{}' and usrs = '{}' and (${dhtWhere(qs)})
-    order by seq asc limit 1000`;
+    select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from (
+      select *, coalesce(
+        sum(octet_length(val::text)) over (order by seq rows between unbounded preceding and 1 preceding), 0) as ahead
+      from (
+        select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
+        where ${where} order by seq limit ${limit}
+      ) page
+    ) sized where ahead < ${DRAIN_MAX_BYTES} order by seq`;
 const supersetOf = (have: string[], need: string[]) => need.every((n) => have.includes(n));
 export const matchesQ = (r: Pick<DhtFull, "kind" | "tags" | "orgs" | "usrs">, qs: WsSub["qs"]) =>
   qs.length === 0 ||
@@ -763,19 +783,22 @@ export const matchesQ = (r: Pick<DhtFull, "kind" | "tags" | "orgs" | "usrs">, qs
     r.kind === q.kind && supersetOf(r.tags, q.tags) && supersetOf(r.orgs, q.orgs) && supersetOf(r.usrs, q.usrs)
   );
 
-let listenerHandle: { unlisten: () => Promise<void> } | null = null;
-let listenerStarting: Promise<{ unlisten: () => Promise<void> }> | null = null;
 // One NOTIFY at a time, so rows go out in commit order. A row that overtook a slow read would move a client's cursor
 // past the slow row. statement_timeout bounds each read, and a failed read drops every subscriber, so the queue empties.
 let dhtTurn: Promise<void> = Promise.resolve();
-const startDhtListener = async () => {
-  if (listenerHandle) return;
-  if (!listenerStarting) {
-    // A rejected promise must not be cached — otherwise one DB blip kills live-tail for
-    // the whole isolate, since listenerHandle never becomes truthy to clear it.
-    listenerStarting = sql.listen("dht", (k: string) =>
+// NOTE: One LISTEN for the life of the process. postgres.js gives it its own connection, outside the pool's 3.
+// Alternative: unlisten when the last subscriber leaves. It frees that connection, but postgres.js replaces its listener
+// after a dropped connection, so the old unlisten removes nothing and each later start delivers every row once more.
+let dhtListening: Promise<unknown> | null = null;
+const startDhtListener = () => {
+  if (dhtListening) return dhtListening;
+  let listens = 0;
+  const mine: Promise<unknown> = dhtListening = sql.listen(
+    "dht",
+    (k: string) =>
       dhtTurn = dhtTurn.then(async () => {
-        if (wsSubs.size === 0) return;
+        // postgres.js keeps retrying a LISTEN that failed, so a superseded one can come alive beside its successor.
+        if (dhtListening !== mine || wsSubs.size === 0) return;
         try {
           const [r] = await sql`
             select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
@@ -787,20 +810,19 @@ const startDhtListener = async () => {
           // The next row would move each client's cursor past this one, so every client must reconnect from its last cursor.
           for (const sub of wsSubs) sub.fail();
         }
-      })).catch((e) => {
-        listenerStarting = null;
-        throw e;
-      });
-  }
-  listenerHandle = await listenerStarting;
-};
-const stopDhtListenerIfIdle = async () => {
-  if (wsSubs.size === 0 && listenerHandle) {
-    const h = listenerHandle;
-    listenerHandle = null;
-    listenerStarting = null;
-    await h.unlisten();
-  }
+      }),
+    () => {
+      // postgres.js listens again by itself after the connection drops, and every NOTIFY sent in between is lost.
+      if (!listens++ || dhtListening !== mine) return;
+      console.error(`ws live-tail: the LISTEN connection dropped and came back. closing ${wsSubs.size} subscribers.`);
+      for (const sub of wsSubs) sub.fail();
+    },
+  ).catch((e) => {
+    // A cached rejection would refuse every later subscriber, so the next one starts a new LISTEN.
+    if (dhtListening === mine) dhtListening = null;
+    throw e;
+  });
+  return mine;
 };
 
 // Stateless node-auth challenge: nonce = "<exp>:<salt>:<hmac>". The salt makes every
@@ -844,9 +866,9 @@ const drainAuthId = async (c: Context): Promise<string> => {
 // Pull-based replication: drain a bootstrap node's log from `cursor` onward, verify +
 // store each row locally, and return the advanced cursor. The polling mirror of the WS
 // live-tail. The timeout bounds the whole drain, body included.
-// REVIEW: Throw when a drain page passes REPLICATE_MAX_BYTES. A drain page holds at most 10,000 rows, and typical rows
-// are well under 1 KB. Alternative: put seq on the wire and ingest the complete lines of a truncated page. It never
-// stalls the cursor but changes the wire format that every node shares.
+// REVIEW: Throw when a drain page passes REPLICATE_MAX_BYTES. A drain page holds at most
+// DRAIN_MAX_BYTES of row values plus one row. Alternative: put seq on the wire and ingest the complete lines of a
+// truncated page. It never stalls the cursor but changes the wire format that every node shares.
 const REPLICATE_MAX_BYTES = 64 * 1024 * 1024;
 // Reads a foreign node's NDJSON body with a size bound, so a hostile peer cannot fill memory.
 const readPeerBody = async (res: Response, max: number, src: string) => {
@@ -1497,7 +1519,8 @@ const Post = (c: Com, user?: string, p?: URLSearchParams) => {
 const cookieSecret = Deno.env.get("COOKIE_SECRET") || (() => {
   throw new Error("COOKIE_SECRET required (a stable value, or sessions die on every restart)");
 })();
-const cookieOpts = { maxAge: 60 * 60 * 24 * 365, path: "/", httpOnly: true, sameSite: "Lax" as const };
+// Browsers accept a Secure cookie on http://localhost too.
+const cookieOpts = { maxAge: 60 * 60 * 24 * 365, path: "/", httpOnly: true, secure: true, sameSite: "Lax" as const };
 const notFound = () => {
   throw new HTTPException(404, { message: "Not found." });
 };
@@ -1641,6 +1664,13 @@ app.use(async (c, next) => {
       }: expected a URL without a NUL byte, received %00. fix: remove %00 from the URL.`,
     });
   }
+  // cloudflared forwards the visitor's scheme from Cloudflare's edge. A local request carries no such header.
+  // The origin is fixed and the path starts with a slash, so no path or Host header can point the redirect elsewhere.
+  if (!host(c) && /^(GET|HEAD)$/.test(c.req.method) && c.req.header("x-forwarded-proto") === "http") {
+    const { pathname, search } = new URL(c.req.url);
+    c.header("cache-control", "no-store"); // a shared cache must not store this as the answer for the https URL
+    return c.redirect(`https://ding.bar${pathname}${search}`, 301);
+  }
   const t = performance.now();
   await next();
   if (c.res.status >= 500)
@@ -1775,6 +1805,10 @@ export const dbIngestRate = {
 const rateBump = (m: Map<string, number[]>, k: string, max: number): boolean =>
   rateHit(m, k, max, dbIngestRate.windowMs);
 
+// Bytes that ws.send holds in memory for one reader: a sweep waits above the first, and the live tail drops the reader above
+// the second. The gap leaves room for a burst of live rows on top of a full sweep.
+const WS_WAIT_BYTES = 4 * MB, WS_MAX_BYTES = 4 * WS_WAIT_BYTES, WS_WAIT_MS = 30_000;
+
 // db.ding.bar node endpoint: POST ingests signed rows (per-row verify + rate-limit, drop bad);
 // GET drains the dht log oldest->newest by local seq, filtered by q=.
 app.use("*", async (c, next) => {
@@ -1841,7 +1875,8 @@ app.use("*", async (c, next) => {
     let hb: ReturnType<typeof setInterval> | undefined;
     let closed = false;
     return upgradeWebSocket(() => ({
-      async onOpen(_e: Event, ws: { send: (s: string) => void; close: (code?: number, reason?: string) => void }) {
+      async onOpen(_e, ws) {
+        const sock = ws.raw!;
         // onClose can fire long after ws.close, and a send in between throws, so stop the pushes and the heartbeat first.
         const fail = () => {
           closed = true;
@@ -1849,47 +1884,70 @@ app.use("*", async (c, next) => {
           if (mySub) wsSubs.delete(mySub);
           ws.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
         };
+        const push = (r: DhtFull) => {
+          ws.send(wireRow(r));
+          after = BigInt(r.seq);
+        };
+        const beatHb = () => ws.send(JSON.stringify({ hb: String(after) }));
+        // ws.send only buffers, so a sweep waits for the reader before each row. A slow reader finishes.
+        const sweep = async () => {
+          // Live rows move `after` too, so the sweep keeps its own cursor.
+          for (let seq = after;;) {
+            const rows = await drainPage(
+              sql`seq > ${int8(seq)} and orgs = '{}' and usrs = '{}' and (${dhtWhere(qs)})`,
+              1000,
+            );
+            if (!rows.length) return;
+            for (const r of rows) {
+              const t = performance.now();
+              while (!closed && sock.bufferedAmount > WS_WAIT_BYTES) {
+                const ms = Math.round(performance.now() - t);
+                if (ms > WS_WAIT_MS) {
+                  throw new Error(
+                    `expected the reader to take rows until at most ${WS_WAIT_BYTES} bytes wait, received ${sock.bufferedAmount} bytes still buffered after ${ms} ms. source: GET ${url.pathname}${url.search}. likely fix: none here, the client stopped reading.`,
+                  );
+                }
+                await new Promise((done) => setTimeout(done, 20));
+              }
+              if (closed) return; // the client can leave during the page read or the wait
+              push(r);
+              seq = BigInt(r.seq);
+            }
+          }
+        };
+        // The shared listener and the heartbeat cannot wait for one reader, so a reader too far behind them is dropped.
+        const live = (send: () => void) => {
+          if (closed) return;
+          if (sock.bufferedAmount <= WS_MAX_BYTES) return send();
+          console.error(
+            `ws live-tail: expected at most ${WS_MAX_BYTES} bytes buffered for one reader, received ${sock.bufferedAmount}. closing it.`,
+          );
+          fail();
+        };
         // hono does not catch a rejected onOpen or onClose, and an unhandled rejection ends the process.
         try {
-          const push = (r: DhtFull) => {
-            if (closed) return; // a drain page can resolve after the client left
-            ws.send(wireRow(r));
-            after = BigInt(r.seq);
-          };
-          for (;;) { // drain public history oldest→newest
-            if (closed) return;
-            const rows = await drainPage(after, qs);
-            if (!rows.length) break;
-            rows.forEach(push);
-          }
+          await sweep(); // public history, oldest→newest
           if (closed) return;
-          ws.send(JSON.stringify({ hb: String(after) }));
+          beatHb();
           // register with the shared per-isolate listener (no per-subscriber DB connection)
-          mySub = { qs, onRow: push, fail };
+          mySub = { qs, onRow: (r) => live(() => push(r)), fail };
           wsSubs.add(mySub);
           await startDhtListener();
-          // A close during the await above already ran onClose, which may have stopped the listener before it started.
-          if (closed) return void await stopDhtListenerIfIdle();
           // catch-up: any rows ingested between the history drain and registration (client
           // dedups by k, so a row caught by both the sweep and the live listener is harmless).
-          (await drainPage(after, qs)).forEach(push);
+          await sweep();
           // onClose clears only an interval that already exists, so a close during the drain must not start one.
           if (closed) return;
-          hb = setInterval(() => ws.send(JSON.stringify({ hb: String(after) })), 60_000);
+          hb = setInterval(() => live(beatHb), 60_000);
         } catch (e) {
           console.error("ws live-tail failed:", e);
           fail();
         }
       },
-      async onClose() {
+      onClose() {
         closed = true;
-        if (hb !== undefined) clearInterval(hb);
+        clearInterval(hb);
         if (mySub) wsSubs.delete(mySub);
-        try {
-          await stopDhtListenerIfIdle(); // last subscriber out → release the shared connection
-        } catch (e) {
-          console.error("ws unlisten failed:", e);
-        }
       },
     }))(c, async () => {});
   }
@@ -1907,12 +1965,12 @@ app.use("*", async (c, next) => {
       >`select id from (select distinct on (pubkey) id, members from dht where kind = 'org' order by pubkey, ts desc) o where ${me}::text = any(o.members)`)
         .map((r) => r.id)
       : [];
-    const rows = await sql<Pick<DhtFull, "k" | "seq" | "kind" | "pubkey" | "ts" | "sig" | "val">[]>`
-      select k, seq, kind, pubkey, ts, sig, val from dht
-      where seq > ${int8(after)} and seen_at > (${parseT(url.searchParams.get("t"))})::timestamp at time zone 'UTC'
+    const rows = await drainPage(
+      sql`seq > ${int8(after)} and seen_at > (${parseT(url.searchParams.get("t"))})::timestamp at time zone 'UTC'
         and (orgs = '{}' or orgs && ${myOrgs}::text[]) and (usrs = '{}' or ${me}::text = any(usrs))
-        and (${dhtWhere(qs)})
-      order by seq asc limit 10000`;
+        and (${dhtWhere(qs)})`,
+      10_000,
+    );
     const body = rows.map(wireRow).join("\n");
     const headers: Record<string, string> = { "content-type": "application/x-ndjson" };
     if (rows.length) headers["x-ding-cursor"] = String(rows[rows.length - 1].seq);
@@ -3423,8 +3481,11 @@ app.post("/o/new", authed, async (c) => {
       },
     ],
     mode: "subscription",
-    success_url: `${new URL(c.req.url).origin}/o/success?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${new URL(c.req.url).origin}/o/new`,
+    // NOTE: Stripe returns to https://ding.bar, because c.req.url is http behind cloudflared and the session cookie would
+    // travel in cleartext. Alternative: derive the origin from the request. It returns a local dev checkout to localhost but
+    // needs x-forwarded-proto handling.
+    success_url: "https://ding.bar/o/success?session_id={CHECKOUT_SESSION_ID}",
+    cancel_url: "https://ding.bar/o/new",
     metadata: {
       orgName: name,
       creatorName: c.get("name")!,

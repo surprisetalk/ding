@@ -29,7 +29,8 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
 - Postgres is local: `DATABASE_URL=postgres:///ding`, `PGHOST=/run/postgresql` (postgres.js reads a socket only from
   `PGHOST`).
 - postgres.js uses `prepare: false`. DDL that changes a result type breaks cached plans. Fix with
-  `pg_terminate_backend`, never `deallocate all`. Also `max: 3`, `idle_timeout: 20`, `statement_timeout: 15s`.
+  `pg_terminate_backend`, never `deallocate all`. Also `max: 3` (plus one connection for the live-tail `LISTEN`),
+  `idle_timeout: 20`, `statement_timeout: 15s`.
 - The server transcodes no video.
 - Crons run in-server (`Deno.cron`). Cron name, schedule, and period live in `CRONS`.
 - The in-server checkmark cron and bot fleet call `ingestMsg` and `botApi` directly. They never fetch their own origin.

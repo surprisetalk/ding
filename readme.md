@@ -5,27 +5,27 @@ a minimalist slack alternative
 ## api
 
 ```bash
-http ding.bar              # home page
+https ding.bar              # home page
 
-http ding.bar/c            # all posts
-http ding.bar/c?p=1        # second page
-http ding.bar/c?q=hello    # search posts
-http ding.bar/c?usr=jane_doe  # posts from jane_doe
-http ding.bar/c?tag=misc   # posts tagged
+https ding.bar/c            # all posts
+https ding.bar/c?p=1        # second page
+https ding.bar/c?q=hello    # search posts
+https ding.bar/c?usr=jane_doe  # posts from jane_doe
+https ding.bar/c?tag=misc   # posts tagged
 
-http     ding.bar/c?q=hi   # returns html
-http api.ding.bar/c?q=hi   # returns json
-http rss.ding.bar/c?q=hi   # returns xml
+https     ding.bar/c?q=hi   # returns html
+https api.ding.bar/c?q=hi   # returns json
+https rss.ding.bar/c?q=hi   # returns xml
 
-http ding.bar/c/234        # post replies
+https ding.bar/c/234        # post replies
 
-http ding.bar/us           # verified users (JSON)
-http ding.bar/u/jane_doe   # user profile
+https ding.bar/us           # verified users (JSON)
+https ding.bar/u/jane_doe   # user profile
 
-http -a you@x.org:pw -f POST api.ding.bar/c body=hi tags='#misc'
-http -a you@x.org:pw -f POST api.ding.bar/c/45 body=▲
-http -a you@x.org:pw -f POST api.ding.bar/p label='#humor' vote=1
-http -a you@x.org:pw api.ding.bar/n
+https -a you@x.org:pw -f POST api.ding.bar/c body=hi tags='#misc'
+https -a you@x.org:pw -f POST api.ding.bar/c/45 body=▲
+https -a you@x.org:pw -f POST api.ding.bar/p label='#humor' vote=1
+https -a you@x.org:pw api.ding.bar/n
 ```
 
 ## content negotiation
@@ -43,7 +43,8 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 
 ## authentication
 
-- Signed cookies for browser sessions.
+- Signed cookies for browser sessions, `Secure` and `HttpOnly`. A plain-http GET of `ding.bar` gets a 301 to https, by
+  the `x-forwarded-proto` header that cloudflared passes on.
 - Basic Auth for API access (bots).
 - `authed` middleware protects private routes. `some()` allows either method.
 - `checkPassword` is the one password check for `POST /login` and Basic Auth. `loginRate` allows 30 wrong passwords per
@@ -261,7 +262,7 @@ deno task ding id                            # print your pubkey + id
 
 http POST db.ding.bar < rows.ndjson          # ingest signed rows (per-row verify; bad rows dropped)
 http  db.ding.bar/?q='$msg #lol'             # drain the log, filtered by kind + labels
-http  ding.bar/key                           # download your custodial key (POST /key/delete for self-custody)
+https  ding.bar/key                           # download your custodial key (POST /key/delete for self-custody)
 ```
 
 - `dht.ts` exports `canon` (sorted keys; floats and unsafe ints rejected), `signRow`/`verifyRow` (Ed25519,
@@ -272,7 +273,8 @@ http  ding.bar/key                           # download your custodial key (POST
   unsigned `com` path. Validation drops and rows that break a `db.sql` constraint use `DhtReject` (per row, returns
   `{ok,bad,errors}`). Infrastructure errors propagate as 5xx so peers retry.
 - `db.ding.bar` node endpoint (routed by `host()`): `POST` ingests NDJSON (per-row `verifyRow`, content-hash and ts-skew
-  checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`.
+  checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`. A signed row holds at most `ROW_MAX`
+  bytes, which fits an org register of about 950 members.
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
   (the `[flagged]` suppression). `ding flag <hash>` and the web flag button on signed posts emit them. Legacy unsigned
@@ -293,7 +295,8 @@ http  ding.bar/key                           # download your custodial key (POST
   `deno task checkmark` runs standalone and POSTs over HTTP. `Deno.cron` needs `unstable: ["cron"]` in `deno.json`.
   `bots/checkmark.test.ts` mocks DNS and fetch.
 - Replication (pull): `dht.seq bigserial` is the local arrival order. `GET db.ding.bar/?after=<seq>` is keyset
-  pagination, and returns the next `seq` in the `X-Ding-Cursor` header. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
+  pagination, and returns the next `seq` in the `X-Ding-Cursor` header. A page ends at 10,000 rows or at
+  `DRAIN_MAX_BYTES`, so only an empty page means that nothing is left. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
   `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
   rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
@@ -303,11 +306,13 @@ http  ding.bar/key                           # download your custodial key (POST
   without string arrays `ips` and `serves` or over `PEER_ROW_MAX` bytes. `node.tsx` fetches a discovered peer through
   `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
 - WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
-  `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
-  NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows
-  only. Short-poll `replicate` stays the default. When a NOTIFY'd row cannot be read, the server closes every subscriber
-  with 1011, and each reconnects from its last cursor. The tests stub `sql.listen`, because the test database has no
-  LISTEN/NOTIFY.
+  `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) starts with the
+  first subscriber, stays for the life of the process on its own connection, and fetches each NOTIFY'd row once, one at
+  a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll
+  `replicate` stays the default. When a NOTIFY'd row cannot be read, or the LISTEN connection drops and comes back, the
+  server closes every subscriber with 1011, and each reconnects from its last cursor. The history drain waits for a slow
+  reader. One that takes nothing for `WS_WAIT_MS`, or falls `WS_MAX_BYTES` behind the tail, gets a 1011. The tests stub
+  `sql.listen`, because the test database has no LISTEN/NOTIFY.
 - `POST db.ding.bar` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory.
   `ingestMsg` takes a post-verify `gate(pubkey)` hook.
 - Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after
