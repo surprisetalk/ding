@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
+import { assertEquals, assertMatch, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   type Api,
   claude,
@@ -55,7 +55,7 @@ Deno.test("isLinkPost: a url with little prose", () => {
   assertEquals(isLinkPost(body), false);
 });
 
-Deno.test("firstLink: keeps balanced parentheses, and stops at the one that closes markdown or prose", () => {
+Deno.test("firstLink: keeps balanced parentheses, and stops at markdown or prose", () => {
   const wiki = "https://en.wikipedia.org/wiki/Mercury_(planet)";
   for (
     const [body, want] of [
@@ -63,6 +63,9 @@ Deno.test("firstLink: keeps balanced parentheses, and stops at the one that clos
       [`[w](${wiki})`, wiki],
       [`(see ${wiki})`, wiki],
       ["[t](https://a.example/x)", "https://a.example/x"],
+      ["see https://a.example/x.", "https://a.example/x"],
+      ["https://a.example/x, and", "https://a.example/x"],
+      ['"https://a.example/x"', "https://a.example/x"],
       ["no link", null],
     ] as const
   ) { assertEquals(firstLink(body), want, body); }
@@ -75,7 +78,7 @@ Deno.test("isFresh: inside MAX_AGE_MS, tolerates clock skew, throws on a bad tim
   assertThrows(() => isFresh("not-a-date"), Error, "invalid timestamp");
 });
 
-Deno.test("extractPubDate: pubDate, published, dc:date, or null", () => {
+Deno.test("extractPubDate: pubDate, published, or dc:date, else updated, else null", () => {
   assertEquals(
     extractPubDate("<item><pubDate>Wed, 01 Jan 2026 00:00:00 GMT</pubDate></item>"),
     "Wed, 01 Jan 2026 00:00:00 GMT",
@@ -86,6 +89,11 @@ Deno.test("extractPubDate: pubDate, published, dc:date, or null", () => {
   );
   assertEquals(extractPubDate("<item><dc:date>2026-01-01</dc:date></item>"), "2026-01-01");
   assertEquals(extractPubDate("<item><title>x</title></item>"), null);
+  assertEquals(
+    extractPubDate("<entry><updated>2026-02-02</updated><published>2019-01-01</published></entry>"),
+    "2019-01-01",
+  );
+  assertEquals(extractPubDate("<entry><updated>2026-02-02</updated></entry>"), "2026-02-02");
 });
 
 Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown, out of range and plain text unchanged", () => {
@@ -179,18 +187,20 @@ const mention = (cid: number, over: Partial<Post> = {}): Post => ({
   ...over,
 });
 
-Deno.test("mentionResponderBot: skips own posts, answered cids, and stale mentions", async () => {
+Deno.test("mentionResponderBot: skips own posts, answered cids, stale mentions, and bots that do not summon it", async () => {
   const { api, replies } = mentionApi({
     mentions: [
       mention(1, { created_by: "bot_test" }),
       mention(2),
       mention(3, { created_at: new Date(Date.now() - MAX_AGE_MS - 1000).toISOString() }),
       mention(4),
+      mention(5, { created_by: "bot_other", body: "hi" }),
+      mention(6, { created_by: "bot_other", body: "@bot_test" }),
     ],
     answered: [{ parent_cid: 4, created_at: new Date().toISOString() }],
   });
   await mentionResponderBot(api, { respond: () => "hi" });
-  assertEquals(replies, [2]);
+  assertEquals(replies, [2, 6]);
 });
 
 Deno.test("mentionResponderBot: max counts successful replies, not null responds or failed replies", async () => {
@@ -255,6 +265,13 @@ Deno.test("cowsay: a long parent still fits in one post", async () => {
   const { api, bodies } = mentionApi({ mentions: [mention(4, { body: "@bot_test moo to you" })] });
   await cowsay(api);
   assertEquals(bodies[0].split("\n").slice(0, 3), [" ____________", "< moo to you >", " ------------"]);
+  // A deleted parent has an empty body.
+  const deleted = mentionApi({
+    mentions: [mention(4, { parent_cid: 9, body: "@bot_test" })],
+    parent: () => Promise.resolve([{ body: "" }]),
+  });
+  await cowsay(deleted.api);
+  assertStringIncludes(deleted.bodies[0], "< @bot_test >");
 });
 
 Deno.test("dice: a second dice term is its own roll, not a bonus", async () => {
@@ -473,9 +490,14 @@ Deno.test("verdictBot: bot-authored candidates are excluded", async () => {
   assertEquals(posts, [{ cid: 2, body: "▲" }]);
 });
 
-Deno.test("verdictBot: a DM or an *org post stays out of the prompt that writes public notes", async () => {
+Deno.test("verdictBot: a DM, an *org post, or a post older than two ticks stays out of the prompt", async () => {
   const { api } = verdictApi({
-    fresh: [freshPost(1), { ...freshPost(2), usrs: ["bot_test"] }, { ...freshPost(3), orgs: ["secret"] }],
+    fresh: [
+      freshPost(1),
+      { ...freshPost(2), usrs: ["bot_test"] },
+      { ...freshPost(3), orgs: ["secret"] },
+      { ...freshPost(4), created_at: new Date(Date.now() - 3_600_000).toISOString() },
+    ],
   });
   let prompt = "";
   await withClaude("", () => verdictBot(api, { system: "judge", verdicts: {} }), (init) => {
@@ -702,7 +724,7 @@ Deno.test("remind, summoner, arxiv: throw when nothing lands", async () => {
   }</pubDate></item></channel></rss>`;
   await withFetch(
     () => new Response(xml),
-    () => assertRejects(() => arxiv(refusingApi([]).api), Error, "@bot_test: 1 digests attempted, none landed"),
+    () => assertRejects(() => arxiv(refusingApi([]).api), Error, "@bot_test: 1 post to /c attempted, none landed"),
   );
 });
 
@@ -959,6 +981,13 @@ Deno.test("uploadToR2: 412 becomes R2Conflict, not a generic upload failure", as
   });
 });
 
+Deno.test("imageMentionBot: the picture's name cannot be guessed", async () => {
+  const { api, bodies } = mentionApi({ mentions: [mention(7, { body: "@bot_test http://93.184.216.34/a.png" })] });
+  const art = { bytes: new Uint8Array([1]), ext: "png", contentType: "image/png" };
+  await withFakeR2(200, () => imageMentionBot(api, { transform: () => Promise.resolve(art) }));
+  assertMatch(bodies[0], /^https:\/\/r2\.ding\.bar\/bots\/bot_test-7-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/);
+});
+
 Deno.test("geometry: uploads a looping 256px GIF at 100 ms a frame", async () => {
   await withFakeR2(200, async (reqs) => {
     await geometry(fakeApi([]));
@@ -1002,7 +1031,7 @@ Deno.test("feed bots: titles and links are posted with entities decoded", async 
   }
 });
 
-Deno.test("blogs: an old post that was edited is not new, and <updated> alone still dates an entry", async () => {
+Deno.test("blogs: an old post that was edited is not new, <updated> alone dates an entry, a relative link is resolved", async () => {
   const at = new Date().toISOString();
   const entry = (link: string, dates: string) =>
     `<feed><entry><title>T</title><link href="${link}"/>${dates}</entry></feed>`;
@@ -1012,7 +1041,7 @@ Deno.test("blogs: an old post that was edited is not new, and <updated> alone st
       : new Response(
         url.includes("//a.example")
           ? entry("https://a.example/old", `<updated>${at}</updated><published>2019-01-01T00:00:00Z</published>`)
-          : entry("https://b.example/new", `<updated>${at}</updated>`),
+          : entry("/new", `<updated>${at}</updated>`),
       );
   const { api, posts } = postingApi();
   await withFetch(feedOf, () => blogs(api));

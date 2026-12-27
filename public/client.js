@@ -115,16 +115,20 @@ const uploading = new Set();
   if (!allTas().length) return;
 
   // Under each textarea: every image the post will show, with an × that takes its URL out.
-  // The URL pattern and the extension test copy formatBody's INLINE_RE and isImageUrl, so the
-  // preview shows exactly the images the post shows.
+  // BARE_URL and trimUrl copy bots.ts, and IMG_URL copies isImageUrl in server.tsx, so the preview shows exactly the
+  // images the post shows. A test compares them.
+  const BARE_URL =
+    /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\([^\s<>"()]*\)))*)?)/gu;
+  const trimUrl = (url) => {
+    const open = (o, c) => url.split(o).length - url.split(c).length;
+    const spare = { ")": open("(", ")"), "]": open("[", "]") };
+    let end = url.length;
+    for (; ".,;:!?*'\"`>)]—–…“”‘’«»、，。".includes(url[end - 1]) && !(spare[url[end - 1]] >= 0); end--)
+      if (url[end - 1] in spare) spare[url[end - 1]]++;
+    return url.slice(0, end);
+  };
   const IMG_URL = /\.(?:jpe?g|png|gif|webp|svg)(?:\?\S*)?$/i;
-  const imagesIn = (text) => [
-    ...new Set(
-      (text.match(/https?:\/\/(?:[^\s<()]+|\([^\s<()]*\))+/g) || [])
-        .map((u) => u.replace(/[.,!?;:]+$/, ""))
-        .filter((u) => IMG_URL.test(u)),
-    ),
-  ];
+  const imagesIn = (text) => [...new Set((text.match(BARE_URL) || []).map(trimUrl).filter((u) => IMG_URL.test(u)))];
   const previewOf = (ta, u) => {
     const item = document.createElement("span");
     item.className = "body-image";
@@ -220,7 +224,7 @@ const uploading = new Set();
     depth = 0;
     document.body.classList.remove("dropping");
     const ta = targetTa();
-    if (ta && e.dataTransfer.files.length) upload(ta, e.dataTransfer.files);
+    if (e.dataTransfer.files.length) upload(ta, e.dataTransfer.files);
   });
 
   const dlg = document.getElementById("draw-dialog");
@@ -261,15 +265,8 @@ const uploading = new Set();
     paint(last, p);
     last = p;
   });
-  const end = (e) => {
-    if (!drawing) return;
-    drawing = false;
-    last = null;
-    try {
-      cv.releasePointerCapture(e.pointerId);
-    } catch { /* pointer already released */ }
-  };
-  ["pointerup", "pointercancel", "pointerleave"].forEach((t) => cv.addEventListener(t, end));
+  // It fires after pointerup and pointercancel, and when the browser takes the pointer away.
+  cv.addEventListener("lostpointercapture", () => drawing = false);
   const setPressed = (group, sel) => {
     dlg.querySelectorAll("[" + group + "]").forEach((b) =>
       b.setAttribute("aria-pressed", b === sel ? "true" : "false")
@@ -285,7 +282,6 @@ const uploading = new Set();
     else if (t.hasAttribute("data-cancel")) dlg.close();
     else if (t.hasAttribute("data-insert")) {
       const ta = targetTa();
-      if (!ta) return dlg.close();
       cv.toBlob((b) => {
         if (b) upload(ta, [new File([b], "drawing.png", { type: "image/png" })]);
         dlg.close();
@@ -335,6 +331,7 @@ if (fr) {
   sessionStorage.removeItem(KEY);
   let submitted = false;
   ta.form.addEventListener("submit", () => submitted = true);
+  ta.addEventListener("input", () => submitted = false);
   globalThis.addEventListener("pagehide", () => {
     const draft = [...uploading].reduce(
       (s, url) => s.replace(url, "").replace(/\n{3,}/g, "\n\n").trimEnd(),
@@ -362,7 +359,7 @@ if (fr) {
   let last = +document.body.dataset.unread;
   const poll = async () => {
     const r = await fetch("/n/unread", { credentials: "same-origin", signal: AbortSignal.timeout(10_000) });
-    if (!r.ok) return;
+    if (!r.ok) throw new Error("/n/unread answered HTTP " + r.status);
     const d = await r.json();
     if (d.count > last && Notification.permission === "granted") {
       (d.latest || []).slice(0, d.count - last).forEach((x) => {

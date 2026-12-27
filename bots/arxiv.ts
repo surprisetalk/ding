@@ -1,13 +1,4 @@
-import {
-  type Api,
-  decodeEntities,
-  extractPubDate,
-  fetchFeedText,
-  getJson,
-  isFresh,
-  post,
-  requireLanded,
-} from "../bots.ts";
+import { type Api, dailyPostBot, decodeEntities, extractPubDate, fetchFeedText, isFresh } from "../bots.ts";
 
 const category = "cs";
 
@@ -52,15 +43,6 @@ async function fetchArxivFeed(): Promise<ArxivItem[]> {
 
 const categoryToTag = (c: string) => "#" + c.toLowerCase().replace(/\./g, "-");
 
-async function hasDigestForToday(api: Api): Promise<boolean> {
-  const posts = await getJson<{ body: string; created_at: string }[]>(
-    api,
-    `/c?usr=${api.botUsername}&sort=new&limit=1`,
-  );
-  const today = new Date().toISOString().slice(0, 10);
-  return posts.some((p) => p.body.startsWith(`arXiv ${category}`) && p.created_at.slice(0, 10) === today);
-}
-
 function buildDigest(items: ArxivItem[]): { body: string; included: ArxivItem[] } {
   const header = `arXiv ${category} — ${new Date().toISOString().slice(0, 10)}`;
   let body = header;
@@ -80,24 +62,20 @@ function buildDigest(items: ArxivItem[]): { body: string; included: ArxivItem[] 
 
 const MAX_SUBCAT_TAGS = 8;
 
-export default async (api: Api) => {
-  if (await hasDigestForToday(api)) {
-    console.log(`Digest already posted for ${category} today`);
-    return;
-  }
-  const items = await fetchArxivFeed();
-  console.log(`Fetched ${items.length} items from arXiv/${category}`);
-  if (!items.length) return;
-  const { body, included } = buildDigest(items);
-  const freq = new Map<string, number>();
-  for (const i of included) for (const c of i.categories) freq.set(c, (freq.get(c) ?? 0) + 1);
-  const catTags = [...freq.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_SUBCAT_TAGS)
-    .map(([c]) => categoryToTag(c))
-    .join(" ");
-  const tags = `${catTags} #arxiv #bot`.replace(/\s+/g, " ").trim();
-  const landed = await post(api, body, tags);
-  if (landed) console.log(`Posted digest for ${category}`);
-  requireLanded(api, "digests", 1, Number(landed));
-};
+export default (api: Api) =>
+  dailyPostBot(api, {
+    tags: "#arxiv #bot",
+    make: async () => {
+      const items = await fetchArxivFeed();
+      console.log(`Fetched ${items.length} items from arXiv/${category}`);
+      if (!items.length) return null;
+      const { body, included } = buildDigest(items);
+      const freq = new Map<string, number>();
+      for (const i of included) for (const c of i.categories) freq.set(c, (freq.get(c) ?? 0) + 1);
+      const catTags = [...freq.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_SUBCAT_TAGS)
+        .map(([c]) => categoryToTag(c));
+      return { body, tags: [...catTags, "#arxiv", "#bot"].join(" ") };
+    },
+  });

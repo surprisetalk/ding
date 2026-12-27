@@ -1,6 +1,7 @@
 import {
   type Api,
   atomTitleLink,
+  extractPubDate,
   fetchFeedText,
   firstMatch as m,
   getPostedUrls,
@@ -52,8 +53,7 @@ export default async (api: Api) => {
       const { title, link } = atomTitleLink(c);
       const videoId = m(/<yt:videoId>([^<]+)<\/yt:videoId>/, c) ||
         m(/[?&]v=([A-Za-z0-9_-]{6,})/, link);
-      const pub = m(/<published>([\s\S]*?)<\/published>/, c) ||
-        m(/<updated>([\s\S]*?)<\/updated>/, c);
+      const pub = extractPubDate(c);
       if (!title || !link || !videoId || !pub || link.includes("/shorts/")) continue;
       const d = new Date(pub);
       if (isNaN(+d)) continue;

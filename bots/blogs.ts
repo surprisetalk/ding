@@ -2,6 +2,7 @@ import {
   type Api,
   atomTitleLink,
   decodeEntities,
+  extractPubDate,
   fetchFeedText,
   firstMatch as m,
   getPostedUrls,
@@ -26,26 +27,21 @@ const LOW_SIGNAL_TITLE = /^(mastodon post|note|micropost|untitled)\b|^\d{4}-\d{2
 
 const parseItems = (xml: string, b: Blog): Item[] => {
   const out: Item[] = [];
-  for (const c of xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || []) {
-    const title = decodeEntities(
-      m(/<title>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, c) || m(/<title>([\s\S]*?)<\/title>/, c),
-    ).trim();
-    const link = decodeEntities(m(/<link>([\s\S]*?)<\/link>/, c)).trim();
-    const pub = m(/<pubDate>([\s\S]*?)<\/pubDate>/, c) ||
-      m(/<dc:date>([\s\S]*?)<\/dc:date>/, c);
-    if (!title || !link || !pub) continue;
-    const d = new Date(pub);
-    if (isNaN(+d)) continue;
-    out.push({ link, title, pubDate: d, blogTitle: b.title });
-  }
-  for (const c of xml.match(/<entry[\s>][\s\S]*?<\/entry>/gi) || []) {
-    const { title, link } = atomTitleLink(c);
-    const pub = m(/<published>([\s\S]*?)<\/published>/, c) ||
-      m(/<updated>([\s\S]*?)<\/updated>/, c);
-    if (!title || !link || !pub) continue;
-    const d = new Date(pub);
-    if (isNaN(+d)) continue;
-    out.push({ link, title, pubDate: d, blogTitle: b.title });
+  for (const c of xml.match(/<item[\s>][\s\S]*?<\/item>|<entry[\s>][\s\S]*?<\/entry>/gi) || []) {
+    const { title, link } = /^<entry/i.test(c) ? atomTitleLink(c) : {
+      title: decodeEntities(
+        m(/<title>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, c) || m(/<title>([\s\S]*?)<\/title>/, c),
+      ).trim(),
+      link: decodeEntities(m(/<link>([\s\S]*?)<\/link>/, c)),
+    };
+    const pub = extractPubDate(c);
+    if (!title || !link.trim() || !pub) continue;
+    const pubDate = new Date(pub);
+    if (isNaN(+pubDate)) continue;
+    // An absolute link stays as written, because dedup compares it with the URLs in past posts.
+    const url = /^https?:\/\//i.test(link.trim()) ? link.trim() : URL.parse(link.trim(), b.feed)?.href;
+    if (!url || !/^https?:/i.test(url)) continue;
+    out.push({ link: url, title, pubDate, blogTitle: b.title });
   }
   return out;
 };

@@ -21,7 +21,18 @@ import { parseHTML } from "linkedom";
 import { Readability } from "@mozilla/readability";
 import ipaddr from "ipaddr.js";
 import { timingSafeEqual } from "@std/crypto/timing-safe-equal";
-import { type Api, claude, extractImageUrl, fetchPublic, R2Conflict, readCapped, uploadToR2 } from "./bots.ts";
+import {
+  type Api,
+  BARE_URL,
+  claude,
+  extractImageUrl,
+  fetchPublic,
+  firstLink,
+  R2Conflict,
+  readCapped,
+  trimUrl,
+  uploadToR2,
+} from "./bots.ts";
 import { BOTS } from "./bots/mod.ts";
 import { LECTURES_PATH, parseLectures } from "./bots/lectures.ts";
 export const r2 = { uploadToR2 };
@@ -118,21 +129,6 @@ const escapeXml = (s: string) =>
     /[&<>"']/g,
     (m) => `&${({ "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" })[m]};`,
   );
-// Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
-// A closing paren stays when the URL opened one, as in https://en.wikipedia.org/wiki/Foo_(bar).
-const trimUrl = (url: string) => {
-  // Not url.replace(/[…]+$/): that is quadratic in a run of punctuation.
-  let end = url.length;
-  while (end && ".,;:!?*'`])".includes(url[end - 1])) end--;
-  const core = url.slice(0, end);
-  const open = core.split("(").length - core.split(")").length;
-  const closes = url.slice(core.length).split(")").length - 1;
-  return core + ")".repeat(Math.max(0, Math.min(open, closes)));
-};
-const extractFirstUrl = (b: string) => {
-  const url = b.match(/https?:\/\/[^\s<>"]+/)?.[0];
-  return url ? trimUrl(url) : null;
-};
 // com.links is int[], so a cid above int4 names no post.
 export const extractLinks = (b: string) =>
   [...b.matchAll(/https:\/\/ding\.bar\/c\/(\d+)/g)].map((m) => parseInt(m[1])).filter((n) => n <= 2147483647);
@@ -149,29 +145,13 @@ const extractMentions = (b: string) => [
 const normHost = (h: string) => h.trim().toLowerCase().replace(/^www\./, "");
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
-// Captures the host of each URL, and what is left of its authority. In "https://x.org](https://y.org)" new URL would read
-// the markup as part of the host, so quotes, brackets, and dashes in prose end it. A list of the characters that a host may
-// hold would cut "https://x.org$.evil.example" to x.org. The rest of the URL is consumed, so a URL in its path or query is
-// no second host, but a URL after a joiner such as "," or "](" is.
-const URL_HOST_RE =
-  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
-
-// A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
-const urlHost = (authority: string) =>
-  normHost(URL.parse(`https://${authority}`)?.hostname.replace(/[^a-z0-9\]]+$/, "") ?? "");
-
+// NOTE: The hosts of the links that formatBody renders, so a ~domain page lists only posts that link there.
+// Alternative: match hosts in the text. It is a second URL parser, and each markup it read differently was a wrong page.
 export const extractDomains = (b: string): string[] => {
-  const out = new Set<string>();
-  for (const [, name, rest] of b.matchAll(URL_HOST_RE)) {
-    const host = urlHost(name);
-    // A browser opens "https://x.org,.evil.example" and "https://x.org]@evil.example" on evil.example, so x.org is no
-    // domain of theirs. "https://x.org—dash" has no more labels than x.org, so its rest is prose. A bare link ends at "<",
-    // but a markdown link's URL runs past it.
-    if (!host || rest.includes("@") || urlHost(name + rest.split("<")[0]).split(".").length > host.split(".").length)
-      continue;
-    out.add(host);
-  }
-  return [...out];
+  const hrefs: string[] = [];
+  formatBody(b, hrefs);
+  const hosts = hrefs.map((href) => normHost(URL.parse(href)?.hostname.replace(/\.$/, "") ?? ""));
+  return [...new Set(hosts.filter((h) => HOST_RE.test(h) || h.startsWith("[")))];
 };
 
 // `links @> array[..]` (not `= any(links)`) so the gin index on links can serve it.
@@ -259,7 +239,7 @@ const fetchPage = async (url: string) => {
 };
 
 const resolveThumbnail = async (url: string): Promise<string | null> => {
-  // extractFirstUrl matches text like `https://?x` that URL cannot parse. The post stands; it just gets no thumbnail.
+  // firstLink matches text like `https://x.org:y` that URL cannot parse. The post stands; it just gets no thumbnail.
   if (!URL.canParse(url)) return null;
   // never fetch video files as text — fall straight to the favicon
   if (!isVideoUrl(url)) {
@@ -277,7 +257,7 @@ const resolveThumbnail = async (url: string): Promise<string | null> => {
 // Everything com derives from a body: mentions/links/domains, plus (root posts only)
 // a thumbnail — which may fetch the first URL, so call OUTSIDE any transaction.
 const deriveBody = async (body: string, isRoot: boolean) => {
-  const first = extractFirstUrl(body);
+  const first = firstLink(body);
   return {
     mentions: extractMentions(body),
     links: extractLinks(body),
@@ -1277,8 +1257,12 @@ type BodyNode = any;
 
 // A markdown link's URL runs to the ")" that balances its parentheses, or else to the first ")".
 // The lookahead fails a URL without a ")" in one scan, so a body of "[" costs no more than its labels do.
-const INLINE_RE =
-  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))|(https?:\/\/(?:[^\s<()]+|\([^\s<()]*\))+)/g;
+const INLINE_RE = new RegExp(
+  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))/
+    .source +
+    `|(${BARE_URL.source})`,
+  "gu",
+);
 
 const isImageUrl = (u: string) => /\.(?:jpe?g|png|gif|webp|svg)(?:\?[^\s]*)?$/i.test(u);
 
@@ -1287,7 +1271,8 @@ const videoEl = (u: string) => (
   <video class="pre-img" src={u} muted loop autoplay playsinline preload="metadata"></video>
 );
 
-const inlineFmt = (s: string): BodyNode[] => {
+// Adds the href of each link it renders to `hrefs`, for extractDomains.
+const inlineFmt = (s: string, hrefs: string[]): BodyNode[] => {
   const out: BodyNode[] = [];
   let i = 0;
   for (const m of s.matchAll(INLINE_RE)) {
@@ -1296,13 +1281,14 @@ const inlineFmt = (s: string): BodyNode[] => {
     const [full, code, bold, italic, link, url, bareUrl] = m;
     if (code) out.push(<code>{code}</code>);
     else if (bold)
-      out.push(<strong>**{inlineFmt(bold.slice(2, -2))}**</strong>);
-    else if (italic) out.push(<em>_{inlineFmt(italic.slice(1, -1))}_</em>);
+      out.push(<strong>**{inlineFmt(bold.slice(2, -2), hrefs)}**</strong>);
+    else if (italic) out.push(<em>_{inlineFmt(italic.slice(1, -1), hrefs)}_</em>);
     else if (link) {
       const innerText = link.slice(1, link.indexOf("]("));
       if (isImageUrl(url))
         out.push(<img class="pre-img" src={url} loading="lazy" />);
       if (isVideoUrl(url)) out.push(videoEl(url));
+      hrefs.push(url);
       out.push(
         <a href={url}>
           <span class="md-syntax">[</span>
@@ -1311,13 +1297,12 @@ const inlineFmt = (s: string): BodyNode[] => {
         </a>,
       );
     } else if (bareUrl) {
-      const trail = bareUrl.match(/[.,!?;:]+$/)?.[0] ?? "";
-      const clean = trail ? bareUrl.slice(0, -trail.length) : bareUrl;
+      const clean = trimUrl(bareUrl);
       if (isImageUrl(clean))
         out.push(<img class="pre-img" src={clean} loading="lazy" />);
       if (isVideoUrl(clean)) out.push(videoEl(clean));
-      out.push(<a href={clean}>{clean}</a>);
-      if (trail) out.push(trail);
+      hrefs.push(clean);
+      out.push(<a href={clean}>{clean}</a>, bareUrl.slice(clean.length));
     }
     i = idx + full.length;
   }
@@ -1327,7 +1312,7 @@ const inlineFmt = (s: string): BodyNode[] => {
 
 // NOTE: Quotes nest at most 9 deep, and deeper marks fold into the last. Alternative: no bound. Each level is a recursive
 // call here and in the renderer, so a body of 4,096 ">" overflowed the stack and broke each page that showed it.
-export const formatBody = (body: string, depth = 0): BodyNode[] => {
+export const formatBody = (body: string, hrefs: string[] = [], depth = 0): BodyNode[] => {
   const out: BodyNode[] = [];
   const parts = body.split(/(```[\s\S]*?```)/g);
   for (const part of parts) {
@@ -1359,7 +1344,7 @@ export const formatBody = (body: string, depth = 0): BodyNode[] => {
           i++;
         }
         // deno-lint-ignore jsx-key
-        const lis = items.map((it) => <li>{inlineFmt(it)}</li>);
+        const lis = items.map((it) => <li>{inlineFmt(it, hrefs)}</li>);
         out.push(<ul class="body-list">{lis}</ul>);
         continue;
       }
@@ -1369,17 +1354,17 @@ export const formatBody = (body: string, depth = 0): BodyNode[] => {
           qs.push(lines[i].replace(depth < 8 ? /^>\s?/ : /^(?:>\s?)+/, ""));
           i++;
         }
-        out.push(<blockquote>{formatBody(qs.join("\n"), depth + 1)}</blockquote>);
+        out.push(<blockquote>{formatBody(qs.join("\n"), hrefs, depth + 1)}</blockquote>);
         continue;
       }
       const hm = ln.match(/^(#{1,6})\s+/);
       if (hm) {
         out.push(
           hm[1].length === 1
-            ? <h3>{inlineFmt(ln)}</h3>
+            ? <h3>{inlineFmt(ln, hrefs)}</h3>
             : hm[1].length === 2
-            ? <h4>{inlineFmt(ln)}</h4>
-            : <h5>{inlineFmt(ln)}</h5>,
+            ? <h4>{inlineFmt(ln, hrefs)}</h4>
+            : <h5>{inlineFmt(ln, hrefs)}</h5>,
         );
         i++;
         continue;
@@ -1396,7 +1381,7 @@ export const formatBody = (body: string, depth = 0): BodyNode[] => {
         para.push(lines[i]);
         i++;
       }
-      if (para.length) out.push(<p>{inlineFmt(para.join("\n"))}</p>);
+      if (para.length) out.push(<p>{inlineFmt(para.join("\n"), hrefs)}</p>);
       if (i < lines.length && lines[i] === "") i++;
     }
   }
@@ -1447,7 +1432,7 @@ const Comment = (c: Com | ChildCom, user?: string, asPost?: boolean) => {
     const nl = rest.indexOf("\n");
     const firstLine = (nl >= 0 ? rest.slice(0, nl) : rest).trim();
     if (firstLine) {
-      title = inlineFmt(firstLine);
+      title = inlineFmt(firstLine, []);
       rest = nl >= 0 ? rest.slice(nl + 1).replace(/^\n+/, "") : "";
     }
   }
@@ -1492,7 +1477,7 @@ const defaultThumb =
 
 const Post = (c: Com, user?: string, p?: URLSearchParams) => {
   const flagged = c.c_flags >= FLAG_THRESHOLD && user !== c.created_by;
-  const linkUrl = (!flagged && c.body && extractFirstUrl(c.body)) || null;
+  const linkUrl = (!flagged && c.body && firstLink(c.body)) || null;
   const labelHref = (l: string) => buildAdditiveLink(p, PFX[l[0]] ?? "tag", l.slice(1));
   return (
     <>
@@ -2330,7 +2315,7 @@ const orderBy = (s: string) =>
 // Per-row aggregates (comment count / reaction tallies / the viewer's own reactions),
 // repeated at every nesting level; `a` is the row alias at that level.
 const aggComments = (a: string) =>
-  sql`(select count(*) from com x where x.parent_cid = ${sql(a)}.cid and char_length(x.body) > 1)`;
+  sql`(select count(*)::int from com x where x.parent_cid = ${sql(a)}.cid and char_length(x.body) > 1)`;
 const aggReactionCounts = (a: string) =>
   sql`(select coalesce(jsonb_object_agg(body, cnt), '{}') from (select body, count(*) as cnt from com where parent_cid = ${
     sql(a)
@@ -2541,7 +2526,7 @@ const home = async (
   // read still prefills the bare link. The reason goes to the log only, because the page text would let a
   // user probe which hosts and ports answer.
   // A draft's first URL, if any, runs the same pipeline as ?submit=.
-  const draftUrl = draft ? extractFirstUrl(draft.body) : null;
+  const draftUrl = draft ? firstLink(draft.body) : null;
   let target: string | null = null;
   if (q.submit !== undefined) target = shareUrl(q.submit);
   else if (draftUrl && URL.canParse(draftUrl)) target = new URL(draftUrl).href;
@@ -2952,6 +2937,11 @@ app.get("/password", async (c) => {
 });
 app.post("/password", async (c) => {
   const { email, token, password } = await form(c, "email", "token", "password");
+  if (!password) {
+    throw new HTTPException(400, {
+      message: "expected a password of at least 1 character, received none. fix: type a new password.",
+    });
+  }
   if (!(await validateEmailToken(token, email))) {
     throw new HTTPException(400, {
       message: "Verification link is invalid or expired. Request a new one.",
@@ -3799,7 +3789,7 @@ app.post("/o/:name/remove", authed, async (c) => {
       throw err;
     }
   });
-  return c.redirect(`/o/${org.name}`);
+  return c.redirect(isSelfLeave ? "/u" : `/o/${org.name}`);
 });
 
 app.post("/api/stripe-webhook", async (c) => {
@@ -4324,6 +4314,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
     shallow: !cid && host(c) !== "api",
   });
 
+  if (cid && !items[0]) return notFound();
   if (host(c) === "api") return c.json(items);
   if (host(c) === "rss") {
     return c.text(
@@ -4501,7 +4492,6 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   }
 
   const post = items[0];
-  if (!post) return notFound();
   const backlinks = await sql<
     { cid: number; body: string; c_flags: number }[]
   >`select cid, body, c_flags from com where parent_cid is null and links @> array[${post.cid}::int] and ${

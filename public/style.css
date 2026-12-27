@@ -104,7 +104,7 @@ nav a:visited,
   color: var(--muted);
 }
 
-[aria-current="page"] {
+nav a[aria-current="page"] {
   color: var(--fg);
   font-weight: 600;
 }
@@ -167,7 +167,6 @@ button.btn-sm:hover {
 textarea,
 input,
 button,
-a:link,
 .upload-btn {
   border-radius: 4px;
 }
@@ -281,7 +280,6 @@ form.form-inline {
 
 pre {
   white-space: pre-wrap;
-  word-wrap: break-word;
   overflow-wrap: anywhere;
   line-height: var(--lh-prose);
   font-size: var(--text-sm);
@@ -292,7 +290,6 @@ pre {
 .body {
   --cap: 50rem;
   white-space: pre-wrap;
-  word-wrap: break-word;
   overflow-wrap: anywhere;
   line-height: var(--lh-prose);
   font-size: var(--text-sm);
@@ -343,11 +340,6 @@ pre {
   padding: 0 var(--space-1);
 }
 
-.body pre code {
-  background: none;
-  padding: 0;
-}
-
 .pre-img {
   display: block;
   max-width: 100%;
@@ -361,7 +353,6 @@ pre {
   line-height: var(--lh-tight);
   margin: var(--space-2) 0 0;
   overflow-wrap: anywhere;
-  word-wrap: break-word;
 }
 
 .post-title a:link,
@@ -371,7 +362,6 @@ pre {
   text-decoration-style: dotted;
   text-underline-offset: 0.15em;
   text-decoration-thickness: 1px;
-  opacity: 1;
 }
 
 .post-title a:hover {
@@ -389,8 +379,7 @@ pre {
   margin: 0 0 var(--space-2);
 }
 
-.body p:last-child,
-.body blockquote > p:last-child {
+.body p:last-child {
   margin-bottom: 0;
 }
 
@@ -403,6 +392,7 @@ pre {
 
 .body h3 {
   font-size: var(--text-lg);
+  color: inherit;
 }
 .body h4 {
   font-size: var(--text-base);
@@ -480,7 +470,6 @@ details.danger[open] > summary {
   display: inline;
   font-size: var(--text-xs);
   padding: 0;
-  border: 0 solid currentColor !important;
   width: initial;
 }
 
@@ -497,13 +486,13 @@ details.danger[open] > summary {
   font-size: var(--text-xs);
 }
 
-.reaction.reacted button,
-.reaction.reacted a {
+.reaction.reacted button {
   color: var(--fg);
   background: var(--accent-bg);
 }
 
-.reaction:hover {
+.reaction:hover,
+.reaction button:hover {
   color: var(--fg);
 }
 

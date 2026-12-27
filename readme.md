@@ -141,6 +141,9 @@ Supported: `_italic_`, `**bold**`, `` `code` ``, `[text](https://...)`, `# headi
 `1. item` lists, fenced and 4-space code blocks. Only code blocks use monospace. Styles: `.body`, `.body pre`,
 `.body blockquote`, `.body-list` in `public/style.css`.
 
+`BARE_URL` and `trimUrl` (`bots.ts`) are the single bare-link finder. `extractDomains` files a post under the hosts of
+the links that `formatBody` renders, so a URL in code or in a link's text counts for no `~domain`.
+
 - `capBody` caps every request body at 1 MB, and `POST /i` at 25 MB plus framing once the user is known (`db.ding.bar`
   has its own cap). It refuses an over-cap `content-length` unread, and counts the bytes of a chunked body as they
   stream: both are a 413. A client that drops mid-upload gets a 400.
@@ -184,9 +187,8 @@ prefills the bare link and says that it could not read the page. The reason goes
   `twitter:image` only. Readability runs in the `?submit=` path only.
 - The strip offers only images that `isImageUrl` accepts, because `formatBody` renders no others.
 - Compose previews (`public/client.js`): a row under each `textarea[name=body]` shows each image the post renders, with
-  an × that removes its URL. `imagesIn` copies `INLINE_RE`'s URL pattern and `isImageUrl`. Change them together. Code
-  that sets a textarea value goes through `setValue`, which fires `input`. An upload previews its local file
-  (`localSrc`).
+  an × that removes its URL. `imagesIn` copies `BARE_URL`, `trimUrl`, and `isImageUrl`. Change them together. Code that
+  sets a textarea value goes through `setValue`, which fires `input`. An upload previews its local file (`localSrc`).
 - `GET /img` answers with `Content-Security-Policy: sandbox` and `nosniff`.
 - A thumbnail click copies the image. `client.js` POSTs `url` to `POST /i`. The server fetches through `fetchPublic`,
   takes the extension from `content-type`, draws the id, uploads with `noOverwrite`, and answers the `i.ding.bar` URL.
@@ -366,15 +368,17 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
   "worth replying to" filter), `myRecent`, `fetchFeedText`, `fitSharp` (in `bots/images.ts`, so `bots.ts` never imports
   sharp), `dupeLayers`/`noiseRects` (`clipart`/`emojiglitch`), `sweepFeeds`, `redditFetch`/`parseRedditEntries`,
   `glitchSvg`/`glitchTwemojiToR2`, `requireLanded`, `atomTitleLink`, `parseTitleLinkComments`, `decodeEntities`.
-- `unansweredMentions` is the single mention trigger, with the own-post, answered, and stale filter. It fires two
-  `/c?mention=<bot>` fetches, because `comments=1` selects comments instead of roots. `cowsay`, `dice`, `8ball`,
-  `sortinghat`, and `upgoerfive` trigger on mentions, not `#tag`.
+- `unansweredMentions` is the single mention trigger, with the own-post, answered, and stale filter. It answers a `bot_`
+  author only for a bare `@name`, which is what `summoner` posts. It fires two `/c?mention=<bot>` fetches, because
+  `comments=1` selects comments instead of roots. `cowsay`, `dice`, `8ball`, `sortinghat`, and `upgoerfive` trigger on
+  mentions, not `#tag`.
 - `mentionResponderBot`'s `max` bounds successful replies. It throws when replies were attempted and none landed. A
   `respond` that returns null must decide cheaply, because the mention returns every tick for `MAX_AGE_MS`.
-- `verdictBot`: one Haiku call judges a batch of fresh posts into a `verdict -> action` map, capped at `maxActions`.
-  Callers: `critic` (earnest ▲/▼), `hypebot`, `replyguy`, `grouch` (at most 2 ▼ per run, since ▼ weighs 3x ▲). Action
-  contract: `null` is declined, `false` is a failed POST, else landed. Each cid acts once per batch. `getAnsweredCids`
-  uses `comments=1` (`char_length(body) > 1`) and cannot see votes, so voting bots use `getReactedCids` (`reactions=1`).
+- `verdictBot`: one Haiku call judges a batch of posts younger than `JUDGE_MS` (two ticks) into a `verdict -> action`
+  map, capped at `maxActions`. Callers: `critic` (earnest ▲/▼), `hypebot`, `replyguy`, `grouch` (at most 2 ▼ per run,
+  since ▼ weighs 3x ▲). Action contract: `null` is declined, `false` is a failed POST, else landed. Each cid acts once
+  per batch. `getAnsweredCids` uses `comments=1` (`char_length(body) > 1`) and cannot see votes, so voting bots use
+  `getReactedCids` (`reactions=1`).
 - Credentials live in `/var/lib/ding/env`. `bots.env` (gitignored) is their source. `bot_linkedin` has a `usr` row and
   no bot file.
 

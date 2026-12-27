@@ -444,12 +444,10 @@ export const getPostedUrls = (api: Api, urls: string[], opts: { since?: number }
 
 type FeedItem = { link: string; commentsUrl?: string; body: string; tags: string };
 
-const PUBDATE_RE = /<(?:pubDate|published|updated|dc:date)>([\s\S]*?)<\/(?:pubDate|published|updated|dc:date)>/i;
-
-export const extractPubDate = (itemXml: string): string | null => {
-  const m = itemXml.match(PUBDATE_RE);
-  return m ? m[1].trim() : null;
-};
+// <updated> counts only without a publication date, so an edited old entry is not new.
+export const extractPubDate = (itemXml: string): string | null =>
+  (firstMatch(/<(?:pubDate|published|dc:date)>([\s\S]*?)<\/(?:pubDate|published|dc:date)>/i, itemXml) ||
+    firstMatch(/<updated>([\s\S]*?)<\/updated>/i, itemXml)).trim() || null;
 
 export async function rssBot(api: Api, opts: {
   feedUrl: string;
@@ -532,9 +530,29 @@ async function fetchPost(api: Api, cid: number): Promise<Post | null> {
   return items[0] || null;
 }
 
-export function firstLink(body: string): string | null {
-  return body.match(/https?:\/\/(?:[^\s()]|\([^\s()]*\))+/)?.[0] ?? null;
-}
+// The one bare-URL pattern: formatBody's links, firstLink, and (as a copy) the previews in public/client.js use it.
+// 1. "https://x.org—dash" and "https://x.org's" end at x.org: after the mark come only letters, digits, and more marks.
+// 2. Any other host is taken whole, as a browser reads it, so "https://x.org,.evil.example" is no link to x.org. The path
+//    ends at a quote or angle bracket. Both end before a joiner and a second URL, as in "https://x.org,https://y.org".
+export const BARE_URL =
+  /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\([^\s<>"()]*\)))*)?)/u;
+
+// Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
+// A closing bracket stays when the URL opened it, as in https://en.wikipedia.org/wiki/Foo_(bar).
+export const trimUrl = (url: string): string => {
+  const open = (o: string, c: string) => url.split(o).length - url.split(c).length;
+  const spare: Record<string, number> = { ")": open("(", ")"), "]": open("[", "]") };
+  // Not url.replace(/[…]+$/): that is quadratic in a run of punctuation.
+  let end = url.length;
+  for (; ".,;:!?*'\"`>)]—–…“”‘’«»、，。".includes(url[end - 1]) && !(spare[url[end - 1]] >= 0); end--)
+    if (url[end - 1] in spare) spare[url[end - 1]]++;
+  return url.slice(0, end);
+};
+
+export const firstLink = (body: string): string | null => {
+  const url = body.match(BARE_URL)?.[0];
+  return url ? trimUrl(url) : null;
+};
 
 export function isLinkPost(body: string): boolean {
   if (!/https?:\/\//.test(body)) return false;
@@ -596,7 +614,7 @@ export async function resolveTextContent(
   if (cleaned.length > 5) return cleaned;
   if (comment.parent_cid) {
     const parent = await fetchPost(api, comment.parent_cid);
-    if (parent) return parent.body;
+    if (parent?.body) return parent.body; // a deleted post has an empty body
   }
   return comment.body;
 }
@@ -782,6 +800,11 @@ export async function personaBot(api: Api, opts: { system: string }) {
   console.log(`Replied to cid=${p.cid}: ${text.slice(0, 60)}...`);
 }
 
+// NOTE: Two ticks of the */5 ding-bots cron. A skipped post leaves no trace, so a 4-hour window judged it 48 times, and
+// "one in ten" became certain. Alternative: store the judged cids. It needs new state. This way a post can be judged
+// twice, and none is judged when the fleet misses two ticks.
+const JUDGE_MS = 10 * 60_000;
+
 // One claude() call judges a batch of fresh posts; each verdict name maps to an action.
 // Used by critic and the janky crew. Dedup spans replies AND single-grapheme votes.
 // Action contract: null/undefined = declined by design, no POST attempted;
@@ -802,7 +825,7 @@ export async function verdictBot(api: Api, opts: {
     reacted,
     // NOTE: A post that names @users or *orgs stays out of the shared prompt, or a public note could quote it.
     // Alternative: one call per private post. The bots could then answer DMs, but each one costs a call.
-    extra: (p) => !p.usrs.length && !p.orgs.length,
+    extra: (p) => !p.usrs.length && !p.orgs.length && Date.now() - +new Date(p.created_at) < JUDGE_MS,
   })).slice(0, 10);
   console.log(`Judging ${candidates.length} candidates`);
   if (!candidates.length) return;
@@ -988,7 +1011,13 @@ export async function unansweredMentions<T extends Post>(api: Api): Promise<T[]>
   console.log(`Already answered ${answered.size} posts in last 4h`);
   const q = `/c?mention=${api.botUsername}&sort=new&limit=20`;
   const posts = (await Promise.all([getJson<T[]>(api, q), getJson<T[]>(api, `${q}&comments=1`)])).flat();
-  const todo = posts.filter((p) => p.created_by !== api.botUsername && !answered.has(p.cid) && isFresh(p.created_at));
+  // NOTE: A bot summons another only with a bare @name, as bots/summoner.ts posts it. A reply inherits its parent's
+  // mentions, so two bots named on one post would otherwise answer each other forever. Alternative: ignore every bot_
+  // author. It breaks the summoner.
+  const todo = posts.filter((p) =>
+    p.created_by !== api.botUsername && !answered.has(p.cid) && isFresh(p.created_at) &&
+    (!p.created_by?.startsWith("bot_") || p.body.trim() === `@${api.botUsername}`)
+  );
   console.log(`Found ${todo.length} unanswered @${api.botUsername} posts`);
   return todo;
 }
@@ -1059,7 +1088,8 @@ export async function imageMentionBot(api: Api, opts: {
       else {
         body = await uploadToR2(
           out.bytes,
-          `${api.botUsername}-${post.cid}-${Date.now()}.${out.ext}`,
+          // The mention can be a DM, so the picture's public URL must not be guessable.
+          `${api.botUsername}-${post.cid}-${crypto.randomUUID()}.${out.ext}`,
           out.contentType,
         );
         console.log(`cid=${post.cid}: uploaded ${body}`);
@@ -1082,7 +1112,7 @@ export async function imageMentionBot(api: Api, opts: {
   if (failures.length) console.error(`@${api.botUsername}: ${failures.length} failed\n  ${failures.join("\n  ")}`);
 }
 
-// One post per UTC-aligned window of everyMs, a day by default. make returns the body. todaySeed picks a day's content, so
+// One post per UTC-aligned window of everyMs, a day by default. make returns the body, or null to post nothing. todaySeed picks a day's content, so
 // a second post on one UTC day would repeat the first.
 // A failed post throws so the runner records the failure.
 // REVIEW: make may return {body, tags} so lectures can add each row's tags. Alternative: a
@@ -1090,7 +1120,7 @@ export async function imageMentionBot(api: Api, opts: {
 export async function dailyPostBot(api: Api, opts: {
   tags: string;
   everyMs?: number;
-  make: () => string | { body: string; tags: string } | Promise<string | { body: string; tags: string }>;
+  make: () => string | { body: string; tags: string } | null | Promise<string | { body: string; tags: string } | null>;
 }) {
   const ageMs = await getLastPostAge(api);
   console.log(`Last post was ${(ageMs / 3_600_000).toFixed(1)}h ago`);
@@ -1100,6 +1130,10 @@ export async function dailyPostBot(api: Api, opts: {
     return;
   }
   const made = await opts.make();
+  if (made === null) {
+    console.log("Nothing to post");
+    return;
+  }
   const { body, tags } = typeof made === "string" ? { body: made, tags: opts.tags } : made;
   console.log(`Posting: ${body.split("\n")[0].slice(0, 80)}`);
   requireLanded(api, "post to /c", 1, Number(await post(api, body, tags)));

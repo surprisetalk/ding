@@ -1,6 +1,7 @@
 //// IMPORTS ///////////////////////////////////////////////////////////////////
 
 import {
+  assert,
   assertEquals,
   assertExists,
   assertNotEquals,
@@ -24,6 +25,7 @@ import {
   verifyRow,
 } from "./dht.ts";
 import {
+  BARE_URL,
   directImageUrl,
   extractArticle,
   extractImageUrl,
@@ -34,6 +36,7 @@ import {
   post,
   R2Conflict,
   reply,
+  seededRng,
   unansweredMentions,
 } from "./bots.ts";
 import cowsayBot from "./bots/cowsay.ts";
@@ -474,10 +477,14 @@ Deno.test(
 
     await t.step("POST /password accepts a reset token once", async () => {
       const tok = await emailToken(new Date(), "john@example.com");
-      const reset = () => {
-        const body = fd({ email: "john@example.com", token: tok, password: "password1!" });
+      const reset = (password = "password1!") => {
+        const body = fd({ email: "john@example.com", token: tok, password });
         return app.request("/password", { method: "post", body });
       };
+      // An empty password is refused, and the link still works after it.
+      const empty = await reset("");
+      assertEquals(empty.status, 400);
+      assertStringIncludes(await empty.text(), "expected a password");
       assertEquals((await reset()).status, 302);
       const again = await reset();
       assertEquals(again.status, 400);
@@ -1172,6 +1179,9 @@ Deno.test(
       const cookie = await loginCookie("john@example.com");
       for (const p of ["/c/999999", "/c/abc", "/c/1.5", "/c/9999999999", "/c/abc/delete"])
         assertEquals([p, (await app.request(p, { headers: { cookie } })).status], [p, 404]);
+      // 355 is a secret post.
+      for (const url of ["http://api.ding.bar/c/999999", "http://rss.ding.bar/c/999999", "http://api.ding.bar/c/355"])
+        assertEquals([url, (await app.request(url)).status], [url, 404]);
       const post = await app.request("/c/abc/delete", { method: "POST", body: new FormData(), headers: { cookie } });
       assertEquals(post.status, 404);
     });
@@ -1793,7 +1803,8 @@ Deno.test(
       const janeAuth = basic("jane@example.com", "password1!");
       const body = fd({ name: "jane_doe" });
       const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: janeAuth });
-      assertEquals(res.status, 302);
+      // /o/TestOrg would now answer 403.
+      assertEquals([res.status, res.headers.get("location")], [302, "/u"]);
 
       const [usr] = await sql`select orgs_r, orgs_w from usr where name = 'jane_doe'`;
       assertEquals(usr.orgs_r.includes("TestOrg"), false);
@@ -3472,7 +3483,19 @@ Deno.test("formatLabels", async (t) => {
 
 //// EXTRACT DOMAINS TESTS ////////////////////////////////////////////////////
 
-Deno.test("extractDomains", () => {
+// The hosts that a browser opens from the links on the page, as com.domains spells them.
+const linkedHosts = (body: string): string[] =>
+  [
+    ...new Set(
+      [...parseHTML(`<main>${render(body)}</main>`).document.querySelectorAll("a[href]")]
+        .map((a) => URL.parse(a.getAttribute("href")!)?.hostname.replace(/^www\.|\.$/g, "") ?? "")
+        .filter((h) =>
+          h.startsWith("[") || (h.includes(".") && h.split(".").every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l)))
+        ),
+    ),
+  ].sort();
+
+Deno.test("extractDomains: the hosts of the links that formatBody renders", () => {
   for (
     const [input, expected] of [
       ["just some text", []],
@@ -3484,16 +3507,17 @@ Deno.test("extractDomains", () => {
       ["http://a.example https://b.example", ["a.example", "b.example"]],
       ["https:// not-a-url", []],
       ["See https://example.com/path. Done.", ["example.com"]],
-      ["https://www.example.com/x", ["example.com"]],
+      ["https://www.example.com/x https://x.org./a", ["example.com", "x.org"]],
       ["[a](https://x.org)", ["x.org"]],
       ["see https://x.org.", ["x.org"]],
       ["**https://x.org**", ["x.org"]],
       ["https://x.org, and", ["x.org"]],
-      ["`https://x.org`", ["x.org"]],
+      ["`https://x.org`", []], // code holds no link
+      ["```\nhttps://x.org\n```\n\n    https://y.org", []],
       ["_https://x.org_", ["x.org"]],
       ["https://_", []],
-      ["[https://x.org](https://y.org)", ["x.org", "y.org"]],
-      ["[https://x.org/a](https://y.org/a)", ["x.org", "y.org"]],
+      ["[https://x.org](https://y.org)", ["y.org"]],
+      ["[https://x.org/a](https://y.org/a)", ["y.org"]],
       ["https://x.org,https://y.org", ["x.org", "y.org"]],
       ["https://x.org—dash", ["x.org"]],
       ["https://bücher.example/a https://x.org:8080/a", ["x.org", "xn--bcher-kva.example"]],
@@ -3502,21 +3526,22 @@ Deno.test("extractDomains", () => {
       ["https://a.example@b.example/x", ["b.example"]],
       ["https://a.example/web/https://b.example/x?u=https://c.example", ["a.example"]],
       ["https://www.example.com/a https://example.com/b", ["example.com"]],
+      ["[a](https://x.org)@nytimes.com", ["x.org"]],
       // A host that a browser reads in full must not be cut to the name it starts with.
-      ["https://nytimes.com$.evil.org/a", ["nytimes.com$.evil.org"]],
+      ["https://nytimes.com$.evil.org/a", []], // HOST_RE refuses it, as POST /p does
       ["https://nytimes.com,.evil.org", []],
-      ["https://nytimes.com”.evil.org/a", []],
+      ["https://nytimes.com”.evil.org/a", ["nytimes.xn--com-9o0a.evil.org"]],
       ["https://nytimes.com,%2eevil%2eorg/a", []],
-      ["https://nytimes.com]@evil.org/a", []],
-      ['https://nytimes.com"@evil.org/a', []],
-      ["https://nytimes.com>@evil.org/a", []],
+      ["https://nytimes.com]@evil.org/a", ["evil.org"]],
+      ['https://nytimes.com"@evil.org/a', ["evil.org"]],
+      ["https://nytimes.com>@evil.org/a", ["evil.org"]],
       ['https://nytimes.com".evil.org/a', []],
       ['see <https://x.org> and "https://y.org".', ["x.org", "y.org"]],
       ["https://user:p(w@y.org/a", ["y.org"]],
       ["[w](https://x.org/a_(b))", ["x.org"]],
       ["[w](https://x.org(a).evil.example)", []],
       ["[w](https://x.org(a)@evil.example)", ["evil.example"]],
-      ["[w](https://x.org(a)<@evil.example)", []],
+      ["[w](https://x.org(a)<@evil.example)", ["evil.example"]],
       ["https://x.org,.evil.example<b", []],
       ["https://👍🏽.ws", ["xn--on8h5e.ws"]],
       ["https://🇺🇸.ws", ["xn--w77hd.ws"]],
@@ -3526,7 +3551,33 @@ Deno.test("extractDomains", () => {
       ["“https://x.org” (https://y.org).", ["x.org", "y.org"]],
       ["https://x.org… https://y.org:8080, and", ["x.org", "y.org"]],
     ] as [string, string[]][]
-  ) { assertEquals(extractDomains(input).sort(), expected, input); }
+  ) {
+    assertEquals(extractDomains(input).sort(), expected, input);
+    assertEquals(extractDomains(input).sort(), linkedHosts(input), input);
+  }
+
+  const hosts = ["x.org", "www.y.org", "user:pw@x.org", "[::1]:80", "é.org", "x.org/a_(b)", "x.org?u="];
+  const marks = [
+    ..."`*_\"'.,;|!&$%\\—…”。>< ()[]@#/\na1",
+    "](",
+    "[a](",
+    "```",
+    "\n    ",
+    ".evil.org",
+    "@evil.org",
+    "http://",
+  ];
+  const rng = seededRng(19);
+  const pick = (xs: string[]) => xs[Math.floor(rng() * xs.length)] ?? "";
+  let linked = 0;
+  for (let n = 0; n < 500; n++) {
+    const body = Array.from({ length: 4 }, () => pick(marks) + pick(marks) + "https://" + pick(hosts) + pick(marks))
+      .join(pick(marks));
+    const want = linkedHosts(body);
+    if (want.length) linked++;
+    assertEquals(extractDomains(body).sort(), want, JSON.stringify(body));
+  }
+  assert(linked > 300, `${linked} of 500 random bodies hold a link`);
 });
 
 //// IMAGE URL EXTRACTION TESTS ////////////////////////////////////////////////
@@ -3686,6 +3737,30 @@ Deno.test("formatBody", async (t) => {
     assertEquals(out.includes("https://example.com.</a>"), false);
   });
 
+  await t.step("bare URL ends where markup or prose starts, but never inside a host that a browser reads on", () => {
+    for (
+      const [body, want] of [
+        ['say "https://x.org".', ["https://x.org"]],
+        ['<a href="https://x.org/a">b</a>', ["https://x.org/a"]],
+        ["<https://x.org/a>", ["https://x.org/a"]],
+        ["_https://x.org_ *https://y.org/a*", ["https://x.org", "https://y.org/a"]],
+        ["https://x.org—dash https://y.org's", ["https://x.org", "https://y.org"]],
+        ["https://x.org&#x2f;a", ["https://x.org"]],
+        ["https://x.org/a,https://y.org/b", ["https://x.org/a", "https://y.org/b"]],
+        ["https://x.org](https://y.org)", ["https://x.org", "https://y.org"]],
+        ["https://x.org/a[1]. http://[::1]:80", ["https://x.org/a[1]", "http://[::1]:80"]],
+        ["https://x.org/?a[]=1&b=c,d", ["https://x.org/?a[]=1&b=c,d"]],
+        ["https://x.org,.evil.org", ["https://x.org,.evil.org"]],
+        ["https://x.org—a.evil.org", ["https://x.org—a.evil.org"]],
+        ["https://x.org(a@evil.org", ["https://x.org(a@evil.org"]],
+      ] as [string, string[]][]
+    ) {
+      const { document } = parseHTML(`<main>${render(body)}</main>`);
+      assertEquals([...document.querySelectorAll("a")].map((a) => a.getAttribute("href")), want, body);
+      assertEquals(document.querySelector("main")!.textContent, body);
+    }
+  });
+
   await t.step("bare URL with balanced parens keeps closing paren", () => {
     const out = render("see https://en.wikipedia.org/wiki/Foo_(bar) now");
     assertEquals(out.includes(`href="https://en.wikipedia.org/wiki/Foo_(bar)"`), true);
@@ -3767,7 +3842,7 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
     );
     const leave = () => (win.dispatchEvent(new Event("pagehide")), [...store.values()]);
     const publish = () => form.dispatchEvent(new DomEvent("submit"));
-    return { ta, file, leave, publish };
+    return { ta, file, leave, publish, document, DomEvent };
   };
 
   const page = load();
@@ -3780,15 +3855,56 @@ Deno.test("client.js: a draft is saved without its unfinished uploads, and is go
   page.leave();
   page.publish();
   assertEquals(page.leave(), []);
+  // The server refused the post, and the user came Back and edited it.
+  page.ta.dispatchEvent(new page.DomEvent("input"));
+  assertEquals(page.leave(), ["hello"]);
+  page.publish();
+  assertEquals(page.leave(), []);
 
   const next = load();
   assertEquals(next.ta.value, "");
+  // The previews under the textarea are the images that the post will show.
+  assert(js.includes(BARE_URL.source), "expected client.js to hold a copy of BARE_URL in bots.ts");
+  for (
+    const body of [
+      'https://x.org/a.png". https://x.org/b_(1).png) <https://x.org/c.png>',
+      "https://x.org/a.png,https://x.org/b.jpg—and *https://x.org/c.gif*",
+      "https://x.org/a.png[1] https://x.org/a.png?b[]",
+      "https://x.org.a.png",
+    ]
+  ) {
+    next.ta.value = body;
+    next.ta.dispatchEvent(new next.DomEvent("input", { bubbles: true }));
+    assertEquals(
+      [...next.document.querySelectorAll(".body-image img")].map((i) => i.getAttribute("src")),
+      [...parseHTML(`<main>${render(body)}</main>`).document.querySelectorAll("img")].map((i) => i.getAttribute("src")),
+      body,
+    );
+  }
   next.ta.value = "look";
   next.file.files = [new File(["x"], "clip.mp4", { type: "video/mp4" })];
   next.file.onchange();
   assertStringIncludes(next.ta.value, "look\nhttps://i.ding.bar/");
   assertEquals(next.leave(), ["look"]);
   assertEquals(load().ta.value, "look");
+});
+
+Deno.test("client.js: a refused unread poll is reported in the console", async () => {
+  const js = await Deno.readTextFile(new URL("./public/client.js", import.meta.url));
+  const Notification = { permission: "granted" };
+  const warned: string[] = [];
+  let poll = () => {};
+  new Function("document", "globalThis", "Notification", "fetch", "setInterval", "console", js)(
+    parseHTML(`<html><body data-unread="0"></body></html>`).document,
+    { Notification },
+    Notification,
+    () => Promise.resolve(new Response("", { status: 401 })),
+    (f: () => void) => poll = f,
+    { warn: (...args: unknown[]) => warned.push(args.join(" ")) },
+  );
+  poll();
+  await new Promise((r) => setTimeout(r));
+  assertEquals(warned, ["unread poll failed: Error: /n/unread answered HTTP 401"]);
 });
 
 //// DHT ////////////////////////////////////////////////////////////////////////
@@ -3924,6 +4040,7 @@ Deno.test(
     await t.step("GET /c?tag=lol renders the projected post for an anonymous viewer", async () => {
       const res = await app.request("http://api.ding.bar/c?tag=lol");
       const items = await res.json();
+      assertEquals(items[0].comments, 0); // a number, as on a child row
       assertEquals(items[0].body, "hello world https://nba.com");
       assertEquals(items[0].created_by, "alice");
       assertEquals(items[0].author_id, ALICE.id);
