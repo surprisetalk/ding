@@ -26,8 +26,25 @@ const N_PEERS = +rawPeers;
 const nodeKey = await (async () => {
   const raw = Deno.env.get("NODE_KEY");
   if (raw) {
-    const { pubkey, jwk } = JSON.parse(raw);
-    return { priv: await importPriv(jwk), pub: pubkey as string };
+    // The value and the parser's message can both hold the private key, so the error names only the wrong part.
+    const refuse = (received: string): never => {
+      throw new Error(
+        `node: expected NODE_KEY to be {"pubkey":"<64 hex>","jwk":{...}}, received ${received}. fix: unset it, or set both fields.`,
+      );
+    };
+    let key: unknown;
+    try {
+      key = JSON.parse(raw);
+    } catch {
+      return refuse("text that is not JSON");
+    }
+    if (typeof key !== "object" || key === null) return refuse("JSON that is no object");
+    const { pubkey, jwk } = key as { pubkey?: unknown; jwk?: unknown };
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey))
+      return refuse("a pubkey that is not 64 lowercase hex digits");
+    if (typeof jwk !== "object" || jwk === null) return refuse("a jwk that is not an object");
+    const priv = await importPriv(jwk).catch(() => refuse("a jwk that is not an Ed25519 private key"));
+    return { priv, pub: pubkey };
   }
   const kp = await genKey();
   return { priv: kp.privateKey, pub: await pubHexOf(kp) };

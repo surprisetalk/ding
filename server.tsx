@@ -23,7 +23,7 @@ import ipaddr from "ipaddr.js";
 import { timingSafeEqual } from "@std/crypto/timing-safe-equal";
 import { type Api, claude, extractImageUrl, fetchPublic, R2Conflict, readCapped, uploadToR2 } from "./bots.ts";
 import { BOTS } from "./bots/mod.ts";
-import { LECTURES_PATH, parseLectures, unpostedCount } from "./bots/lectures.ts";
+import { LECTURES_PATH, parseLectures } from "./bots/lectures.ts";
 export const r2 = { uploadToR2 };
 import { runCheckmark } from "./bots/checkmark.ts";
 import {
@@ -44,7 +44,6 @@ import {
   verifyBytes,
   verifyRow,
 } from "./dht.ts";
-export { parseLabels };
 
 declare module "@hono/hono" {
   interface ContextRenderer {
@@ -137,9 +136,10 @@ const extractFirstUrl = (b: string) => {
 // com.links is int[], so a cid above int4 names no post.
 export const extractLinks = (b: string) =>
   [...b.matchAll(/https:\/\/ding\.bar\/c\/(\d+)/g)].map((m) => parseInt(m[1])).filter((n) => n <= 2147483647);
+// The part of an email address before the @ ends in a word character, so an address mentions nobody.
 const extractMentions = (b: string) => [
   ...new Set(
-    [...b.matchAll(/@([0-9a-zA-Z_]{4,32})/g)].map((m) => m[1].toLowerCase()),
+    [...b.matchAll(/(?<![0-9a-zA-Z_])@([0-9a-zA-Z_]{4,32})(?![0-9a-zA-Z_])/g)].map((m) => m[1].toLowerCase()),
   ),
 ];
 
@@ -844,18 +844,27 @@ const nonceValid = async (nonce: string) => {
   const exp = parseInt(expStr);
   return !!exp && !!salt && !!h && exp > nowSec() && h === await nonceHmac(`${expStr}:${salt}`);
 };
-// Authorization: `Ding <pubkey> <nonce> <sig>`  (sig = Ed25519(pubkey, nonce)). Returns
-// the authenticated id, or "" (which sees only public rows). Nonces are single-use.
+// Authorization: `Ding <pubkey> <nonce> <sig>`  (sig = Ed25519(pubkey, nonce)). Returns the authenticated id, or "" for
+// a request with no `Ding` header, which sees only public rows. Nonces are single-use.
+// NOTE: A `Ding` proof that fails is a 401. Alternative: serve it the public rows. Then the cursor moves past the
+// private rows, and a subscriber that resumes from it never gets them.
 const drainAuthId = async (c: Context): Promise<string> => {
   const a = c.req.header("authorization");
-  if (!a?.startsWith("Ding ")) return "";
-  const [pubkey, nonce, sig] = a.slice(5).split(" ");
-  if (!/^[0-9a-f]{64}$/.test(pubkey ?? "") || !nonce || !sig || !(await nonceValid(nonce))) return "";
-  if (!(await verifyBytes(pubkey, sig, nonce))) return "";
+  if (a !== "Ding" && !a?.startsWith("Ding ")) return "";
+  const refuse = (received: string): never => {
+    throw new HTTPException(401, {
+      message:
+        `expected "Ding <pubkey: 64 hex> <nonce> <sig: hex>" with an unused nonce, received ${received}. source: the Authorization header on the db.ding.bar drain. fix: GET /challenge, sign the new nonce with your key, and send the request again.`,
+    });
+  };
+  const [pubkey, nonce, sig, ...rest] = a.slice(5).split(" ");
+  if (!/^[0-9a-f]{64}$/.test(pubkey) || !nonce || !sig || rest.length) return refuse("another shape");
+  if (!(await nonceValid(nonce))) return refuse("a nonce that is expired or that this node did not issue");
+  if (!(await verifyBytes(pubkey, sig, nonce))) return refuse("a signature that does not match the pubkey and nonce");
   const [claimed] = await sql`insert into used_nonce (nonce, exp) values (${nonce}, ${
     parseInt(nonce.split(":")[0])
   }) on conflict do nothing returning nonce`;
-  return claimed ? await idOf(pubkey) : ""; // already used → reject
+  return claimed ? await idOf(pubkey) : refuse("a nonce that was already used");
 };
 
 // Pull-based replication: drain a bootstrap node's log from `cursor` onward, verify +
@@ -1206,27 +1215,25 @@ const ActiveFilters = ({
       }),
   );
 
-  return f.length > 0
-    ? (
-      <div class="active-filters">
-        {f.map((x) => {
-          const n = new URLSearchParams(params);
-          n.delete(x.param, x.value);
-          n.delete("p");
-          return (
-            <a
-              key={`${x.param}:${x.value}`}
-              href={`${basePath}?${n}`}
-              class="filter-pill"
-            >
-              {x.param === "usr" ? Check(x.value) : null}
-              {x.label} x
-            </a>
-          );
-        })}
-      </div>
-    )
-    : <div class="active-filters" />;
+  return (
+    <div class="active-filters">
+      {f.map((x) => {
+        const n = new URLSearchParams(params);
+        n.delete(x.param, x.value);
+        n.delete("p");
+        return (
+          <a
+            key={`${x.param}:${x.value}`}
+            href={`${basePath}?${n}`}
+            class="filter-pill"
+          >
+            {x.param === "usr" ? Check(x.value) : null}
+            {x.label} x
+          </a>
+        );
+      })}
+    </div>
+  );
 };
 
 const Reactions = (c: Com | ChildCom, votesOnly?: boolean) =>
@@ -2473,8 +2480,11 @@ const prefStat = (me: string, kind: string, val: string) =>
     select (select vote from pref where uid = ${me} and kind = ${kind} and val = ${val}) as vote,
            (select count(*)::int from pref where kind = ${kind} and val = ${val} and vote = 1) as ups`;
 
-// Haiku calls the ?submit= tagger may make per UTC day; the spend table counts them. An object so tests can shrink it.
-export const taggerCap = { perDay: 200 };
+// Haiku calls the ?submit= tagger may make per UTC day, for the site and for one user. The spend table counts them. An
+// object so tests can shrink it.
+// NOTE: One user gets a quarter of the site's calls. Alternative: rate-limit GET /?submit=. At 10 a minute, one account
+// still uses up the site's calls in 20 minutes.
+export const taggerCap = { perDay: 200, perUser: 50 };
 
 // A share sheet hands over a bare host, so a value without a scheme gets https://.
 // In "localhost:3000" a digit follows the colon: that is a port, not a scheme.
@@ -2575,6 +2585,15 @@ const home = async (
         `).map((r) => r.tag),
       );
       if (known.size) {
+        const [{ n: mine }] = await sql<{ n: number }[]>`
+          with old as (delete from spend where name like 'tagger:%' and day < (now() at time zone 'utc')::date)
+          insert into spend (day, name, n) values ((now() at time zone 'utc')::date, ${`tagger:${name}`}, 1)
+          on conflict (day, name) do update set n = spend.n + 1 returning n`;
+        if (mine > taggerCap.perUser) {
+          throw new Error(
+            `daily share of ${taggerCap.perUser} Haiku calls per user reached. expected: at most ${taggerCap.perUser} calls by one user this UTC day. received: call ${mine} by @${name}. source: the spend row for today and 'tagger:${name}'. fix: find out what repeats GET /?submit= for @${name}, or raise taggerCap.perUser in server.tsx.`,
+          );
+        }
         const [{ n }] = await sql<{ n: number }[]>`
           insert into spend (day, name, n) values ((now() at time zone 'utc')::date, 'tagger', 1)
           on conflict (day, name) do update set n = spend.n + 1 returning n`;
@@ -4068,11 +4087,12 @@ const createPost = async (
   if (pid && prm && body === "flag") {
     if (prm.created_by === author)
       return { kind: "self", what: "flag", parentCid: +pid, grandparent: prm.prm_parent };
-    if (prm.prm_hash) {
-      // signed post -> sign a flag row; ingestMsg recomputes c_flags from distinct flaggers
+    if (prm.prm_hash && !orgs.length && !usrs.length) {
+      // public signed post -> sign a flag row; ingestMsg recomputes c_flags from distinct flaggers
       const key = await ensureKey(author);
       await ingestMsg(await signRow("flag", nowSec(), { target: prm.prm_hash }, key.priv, key.pub)).catch(refuse);
     } else {
+      // A flag row is public, so one on a private post would publish that post's hash and who read it.
       // One statement, so two concurrent flags by one user cannot both pass the "not yet a flagger" test.
       await sql`update com set c_flags = c_flags + 1, flaggers = array_append(flaggers, ${author}::citext)
         where cid = ${pid} and not (${author}::citext = any(flaggers))`;
@@ -4908,7 +4928,7 @@ const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
         where exists (
           select 1 from com where created_by = 'bot_lectures' and position(u.url in body) > 0)`)
         .map((r) => r.url));
-      return unpostedCount(rows, posted) / 14;
+      return rows.filter((r) => !posted.has(r.url)).length / 14;
     },
   },
   {

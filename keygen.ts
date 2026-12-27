@@ -16,14 +16,13 @@ console.log(`
   ding DHT — prod secrets (generated locally; store securely, never commit)
 ================================================================================
 
-All four go in /var/lib/ding/env on pc (mode 0600), next to the existing vars in that file
+All three go in /var/lib/ding/env on pc (mode 0600), next to the existing vars in that file
 (COOKIE_SECRET, EMAIL_TOKEN_SECRET, DATABASE_URL, RESEND_*, STRIPE_*, R2_*). The server
 refuses to boot without KEY_WRAP_SECRET.
 
   KEY_WRAP_SECRET=${keyWrap}
   DING_ORG_PK=${pub}
   DING_ORG_SK=${sk}
-  DING_DB=https://db.ding.bar
 
   !! KEY_WRAP_SECRET is PERMANENT — it encrypts every custodial private key. Lose it and all
      custodial keys are unrecoverable. Back it up in a password manager / secret store. Do not

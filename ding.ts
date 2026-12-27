@@ -50,6 +50,7 @@ const loadKey = async (): Promise<{ priv: CryptoKey; pub: string }> => {
     await Deno.mkdir(`${Deno.env.get("HOME")}/.ding`, { recursive: true, mode: 0o700 });
     await Deno.writeTextFile(KEY_PATH, JSON.stringify({ pubkey: pub, jwk: await exportJwk(kp) }, null, 2), {
       mode: 0o600,
+      createNew: true, // two first runs at once must not replace each other's key
     });
     console.error(`ding: created a new key at ${KEY_PATH} (id ${(await idOf(pub)).slice(0, 12)}…)`);
     return { priv: kp.privateKey, pub };

@@ -1,7 +1,6 @@
 import {
   type Api,
   extractImageUrl,
-  getAnsweredCids,
   getJson,
   getLastPostAge,
   isFresh,
@@ -27,11 +26,9 @@ export default async (api: Api) => {
   }
 
   const posts = await getJson<Post[]>(api, `/c?sort=new&limit=50`);
-  const answered = await getAnsweredCids(api);
 
-  const eligible = posts.filter((p) =>
-    p.created_by !== api.botUsername && !answered.has(p.cid) && isFresh(p.created_at) && !hasBotMention(p)
-  );
+  // A summon is a reply that names a bot, so a post that has one is no longer eligible.
+  const eligible = posts.filter((p) => isFresh(p.created_at) && !hasBotMention(p));
 
   const imagePosts = eligible.filter((p) => extractImageUrl(p.body));
   const textPosts = eligible.filter((p) => !extractImageUrl(p.body));

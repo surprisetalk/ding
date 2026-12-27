@@ -17,6 +17,7 @@ import {
   idOf,
   importPriv,
   nowSec,
+  parseLabels,
   pubHexOf,
   type Row,
   signRow,
@@ -66,7 +67,6 @@ import app, {
   loginRate,
   matchesQ,
   paging,
-  parseLabels,
   postRate,
   prefRate,
   publishPeer,
@@ -2861,6 +2861,11 @@ Deno.test(
         body: fd({ body: "shout out to @john_doe here", tags: "#shout" }),
         headers: janeAuth,
       });
+      // An email address and a name of over 32 characters mention nobody.
+      const edges = `write bob@john_doe.me, @${"z".repeat(33)}, (@BugHunter42), or @jane_doe.`;
+      await app.request("/c", { method: "POST", body: fd({ body: edges, tags: "#shout" }), headers: janeAuth });
+      const [{ mentions }] = await _sql`select mentions from com where body = ${edges}`;
+      assertEquals(mentions, ["bughunter42", "jane_doe"]);
 
       const res = await app.request("/c?mention=john_doe", {
         headers: { Accept: "application/json", ...jAuth },
@@ -3715,6 +3720,32 @@ const authAs = async (kp: CryptoKeyPair, pub: string) => {
   );
   return { Authorization: `Ding ${pub} ${nonce} ${sig}` };
 };
+
+Deno.test("node.tsx names NODE_KEY and the part that is wrong, and never prints the value", async () => {
+  const { pub } = await mkKey();
+  await Promise.all(
+    [
+      ['\'{"jwk":{"d":"hush"}}', "text that is not JSON"],
+      ["null", "JSON that is no object"],
+      [`{"jwk":{"d":"hush"}}`, "a pubkey that is not 64 lowercase hex digits"],
+      [`{"pubkey":"${pub}"}`, "a jwk that is not an object"],
+      [`{"pubkey":"${pub}","jwk":{"d":"hush"}}`, "a jwk that is not an Ed25519 private key"],
+    ].map(async ([NODE_KEY, why]) => {
+      const { code, stderr } = await new Deno.Command(Deno.execPath(), {
+        args: ["run", "-A", "--cached-only", "node.tsx"],
+        env: { NODE_KEY, BOOTSTRAP: "http://127.0.0.1:1" },
+        stdout: "null",
+        stderr: "piped",
+        signal: AbortSignal.timeout(20_000),
+      }).output();
+      const err = new TextDecoder().decode(stderr);
+      assertEquals(code, 1, err);
+      assertStringIncludes(err, "node: expected NODE_KEY to be");
+      assertStringIncludes(err, `received ${why}`);
+      assertEquals([err.includes("hush"), err.includes(pub)], [false, false]);
+    }),
+  );
+});
 
 Deno.test("dht golden vectors (canon/hash/sig frozen across server+CLI+node)", async () => {
   assertEquals(await idOf(ALICE.pub), ALICE.id);
@@ -4582,18 +4613,68 @@ Deno.test(
       assertEquals((await sql`select usrs from dht where k = ${dm.k}`)[0].usrs, [dave.id]);
       assertEquals((await sql`select usrs from com where hash = ${dm.k}`)[0].usrs, ["dave"]);
 
-      const drainHas = async (headers: Record<string, string> = {}) =>
-        (await (await app.request("http://db.ding.bar/?q=$msg", { headers })).text()).includes(dm.k);
+      const drain = async (headers: Record<string, string> = {}) => {
+        const res = await app.request("http://db.ding.bar/?q=$msg", { headers });
+        return { status: res.status, text: await res.text() };
+      };
+      const drainHas = async (headers?: Record<string, string>) => (await drain(headers)).text.includes(dm.k);
 
       assertEquals(await drainHas(), false); // UNAUTHENTICATED: must NOT see the DM
-      assertEquals(await drainHas(await authAs(dave.kp, dave.pub)), true); // the recipient sees it
+      const once = await authAs(dave.kp, dave.pub);
+      assertEquals(await drainHas(once), true); // the recipient sees it
       const stranger = await mkKey();
       assertEquals(await drainHas(await authAs(stranger.kp, stranger.pub)), false); // a third party does not
       // forge by FLIPPING the sig's last byte (always differs — appending a fixed "00"
       // collides with a real sig ending in 00 about 1 run in 256 and flaked)
       const bad = (await authAs(dave.kp, dave.pub)).Authorization;
       const flipped = (parseInt(bad.slice(-2), 16) ^ 0xff).toString(16).padStart(2, "0");
-      assertEquals(await drainHas({ Authorization: bad.slice(0, -2) + flipped }), false); // forged sig → no access
+      const { now } = Date;
+      Date.now = () => now() - 61_000; // a nonce lives 60 s
+      const expired = await authAs(dave.kp, dave.pub).finally(() => Date.now = now);
+      // A refused proof is a 401. A 200 with only public rows would move the cursor past the private ones.
+      for (
+        const [Authorization, why] of [
+          ["Ding", "received another shape"],
+          [`Ding ${dave.pub}`, "received another shape"],
+          [expired.Authorization, "expired"],
+          [bad.slice(0, -2) + flipped, "signature"],
+          [once.Authorization, "already used"],
+        ]
+      ) {
+        const { status, text } = await drain({ Authorization });
+        assertEquals([why, status, text.includes(dm.k)], [why, 401, false]);
+        assertStringIncludes(text, why);
+        assertStringIncludes(text, "GET /challenge");
+      }
+      // The forged signature did not spend its nonce.
+      assertEquals(await drainHas({ Authorization: bad }), true);
+      // No proof, or another scheme, reads the public log.
+      const open = await drain();
+      assertEquals([open.status, await drain({ Authorization: "Basic eDp5" })], [200, open]);
+
+      // The recipient's `flag` reply counts, and the public log never names the DM.
+      postRate.clear();
+      const [carol] = await sql`select id from usr where name = 'carol'`;
+      const toCarol = await signRow(
+        "msg",
+        nowSec(),
+        buildMsg({ usrs: [carol.id], body: "spam for carol" }),
+        sender.priv,
+        sender.pub,
+      );
+      assertEquals((await (await postDb([toCarol])).json()).ok, 1);
+      const [{ cid }] = await sql`select cid from com where hash = ${toCarol.k}`;
+      const flagged = await app.request(`/c/${cid}`, {
+        method: "POST",
+        body: fd({ body: "flag" }),
+        headers: basic("carol@x.com", "carolpass"),
+      });
+      assertEquals(flagged.status, 302);
+      assertEquals((await sql`select 1 from dht where kind = 'flag' and val->>'target' = ${toCarol.k}`).length, 0);
+      assertEquals([...await sql`select c_flags, flaggers from com where cid = ${cid}`], [{
+        c_flags: 1,
+        flaggers: ["carol"],
+      }]);
     });
 
     await t.step("a DM to a NON-local recipient never renders publicly in the web feed", async () => {
@@ -4773,7 +4854,11 @@ Deno.test(
           assertEquals(code, 0, stderr);
           return stdout;
         };
+        // First runs at the same time agree on one key: a run that loses the race fails, and does not replace the key.
+        const firsts = await Promise.all([run("id"), run("id"), run("id")]);
         const { pubkey } = JSON.parse(await ding("id"));
+        const minted = firsts.filter((r) => r.code === 0).map((r) => JSON.parse(r.stdout).pubkey);
+        assertEquals([minted.length > 0, minted.filter((p) => p !== pubkey)], [true, []]);
         const keyPath = `${home}/.ding/key.json`;
         const keyMode = async () => (await Deno.stat(keyPath)).mode! & 0o777;
         assertEquals(await keyMode(), 0o600);
@@ -5963,7 +6048,7 @@ Deno.test(
           ? Promise.resolve(new Response("", { headers: { "cf-cache-status": edge } }))
           : origFetch(input, init)) as typeof fetch;
     Deno.env.set("DENO_DEPLOYMENT_ID", DEPLOYED);
-    // The shell may hold some of these, and test_env.ts sets only the others. STRIPE_SECRET_KEY is read once, at import.
+    // test_env.ts sets some of these, and the shell may hold others.
     const KEYS = [
       ...["RESEND_API_KEY", "ANTHROPIC_API_KEY", "DING_ORG_PK", "DING_ORG_SK"],
       ...["R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL"],
@@ -6511,8 +6596,28 @@ Deno.test(
           assertEquals(calls.n, 1);
           assertEquals(labels(html), "");
           assertStringIncludes(log, "tags not suggested: daily cap of 1 Haiku calls reached");
+
+          // One account past its own share spends nothing from the site's, and yesterday's per-user rows go away.
+          taggerCap.perDay = 200;
+          taggerCap.perUser = 1;
+          await sql`delete from spend`;
+          await sql`insert into spend (day, name, n) select (now() at time zone 'utc')::date - 1, unnest(${[
+            "tagger",
+            "tagger:john_doe",
+          ]}::text[]), 7`;
+          assertEquals(labels((await share(`${origin}/page`)).html), "#humor");
+          const own = await logged(async () => void ({ html } = await share(`${origin}/page`)));
+          assertEquals([calls.n, labels(html)], [2, ""]);
+          assertStringIncludes(own, "tags not suggested: daily share of 1 Haiku calls per user reached");
+          assertStringIncludes(own, "received: call 2 by @jane_doe");
+          assertEquals([...await sql`select name, n from spend order by day, name collate "C"`], [
+            { name: "tagger", n: 7 },
+            { name: "tagger", n: 1 },
+            { name: "tagger:jane_doe", n: 2 },
+          ]);
         } finally {
           taggerCap.perDay = 200;
+          taggerCap.perUser = 50;
           globalThis.fetch = f;
           await sql`delete from spend`;
         }

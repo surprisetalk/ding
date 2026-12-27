@@ -196,8 +196,10 @@ prefills the bare link and says that it could not read the page. The reason goes
   `stat_tag` tags by `human_posts` (at least 2), the viewer's 50 latest public tags, the 30 tags humans use most on the
   same ~domain, and the viewer's ▲ tags, minus ▼ tags. It drops and logs other words. It never picks `*org` or `@user`.
   A failure leaves the labels to the viewer and logs `tags not suggested`.
-- `taggerCap.perDay` (200) caps Haiku calls per UTC day. Each call upserts the `spend` row `(day, 'tagger', n)`. `n`
-  over the cap throws `daily cap of N Haiku calls reached` into that catch. `/status` grades today's row.
+- `taggerCap` caps Haiku calls per UTC day: `perDay` (200) for the site and `perUser` (50) for one account. Each call
+  upserts the `spend` row `(day, 'tagger:<name>', n)`, and then the row `(day, 'tagger', n)`. `n` over a cap throws into
+  that catch, and a call over `perUser` does not touch the site's row. The upsert deletes the per-user rows of earlier
+  days. `/status` grades today's `tagger` row.
 - A brand-new tag is not a candidate until `refreshStats` runs, unless the viewer or the domain already uses it, or the
   viewer ▲'d it.
 
@@ -278,13 +280,16 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
   (the `[flagged]` suppression). `ding flag <hash>` emits them, and so does a reply whose whole body is `flag` on a
-  signed post. Legacy unsigned posts keep the name-based `flaggers` array.
+  public signed post. Private posts and legacy unsigned posts keep the name-based `flaggers` array, because a flag row
+  is public and names its target.
 - `usr`/`org` registers: signed rows `{name, bio, links[]}` (org adds `members[]`).
 - Private content uses auth-gated delivery, not e2e encryption. `@user` DMs and `*org` posts enter the log with
   id-scoped `usrs`/`orgs`. `ingestMsg` accepts them. The `db.ding.bar` drain is default-deny: public rows, plus the DMs
   of an id and the `*org` rows of orgs whose signed `members` register lists it, for a subscriber that proves a key via
-  a single-use challenge (`GET db.ding.bar/challenge`, then `Authorization: Ding <pubkey> <nonce> <sig>`). A DM projects
-  to `com.usrs` as local names, or the raw id for a non-local recipient, never `'{}'`. `*org` content is dht-only.
+  a single-use challenge (`GET db.ding.bar/challenge`, then `Authorization: Ding <pubkey> <nonce> <sig>`). A `Ding`
+  proof that fails gets a 401, never the public rows, because their cursor would skip the private ones. The WebSocket
+  tail ignores the header and serves public rows only. A DM projects to `com.usrs` as local names, or the raw id for a
+  non-local recipient, never `'{}'`. `*org` content is dht-only.
 - Checkmarks: issuer-signed `mark` rows endorse a subject id with a TTL'd claim (`buildMark`, no PII). The renderer
   shows a ✓ when a non-expired identity mark (`email`/`payment`/`human`) from `DING_ORG_PK` targets the author's
   `author_id` (`checkedCol`).
@@ -292,8 +297,7 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
   (100 years) and `dns:`/`github:` marks (1-day leases) from the first 10 links of a user's `usr` register:
   `_ding.<domain>` TXT `ding_id=<id>`, or the id in a GitHub bio. It runs hourly via `Deno.cron` in `server.tsx`, only
   when `DENO_DEPLOYMENT_ID` is set. The in-server cron passes a `sink` so marks go through `ingestMsg` directly.
-  `deno task checkmark` runs standalone and POSTs over HTTP. `Deno.cron` needs `unstable: ["cron"]` in `deno.json`.
-  `bots/checkmark.test.ts` mocks DNS and fetch.
+  `Deno.cron` needs `unstable: ["cron"]` in `deno.json`. `bots/checkmark.test.ts` mocks DNS and fetch.
 - Replication (pull): `dht.seq bigserial` is the local arrival order. `GET db.ding.bar/?after=<seq>` is keyset
   pagination, and returns the next `seq` in the `X-Ding-Cursor` header. A page ends at `DRAIN_MAX_ROWS` rows or at
   `DRAIN_MAX_BYTES` of lines, so only an empty page means that nothing is left. The server reads the log in small
@@ -321,8 +325,8 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
   `ingestMsg` takes a post-verify `gate(pubkey)` hook.
 - Prod migration: `migrate.sql` holds the statements that production still needs. Each is idempotent. Delete each after
   production has it.
-- DHT secrets live in `/var/lib/ding/env` on pc (`KEY_WRAP_SECRET`, `DING_ORG_PK`, `DING_ORG_SK`, `DING_DB`). Run
-  `keygen.ts` to make them.
+- DHT secrets live in `/var/lib/ding/env` on pc (`KEY_WRAP_SECRET`, `DING_ORG_PK`, `DING_ORG_SK`). Run `keygen.ts` to
+  make them.
 - `DING_ORG_SK` is on the main server. Moving it to a separate cron project would stop a server breach from forging
   checkmarks.
 - Not built: lease-wrapping of register links, mark revocation tombstones (long email marks keep the recycled-address

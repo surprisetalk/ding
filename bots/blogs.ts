@@ -40,8 +40,8 @@ const parseItems = (xml: string, b: Blog): Item[] => {
   }
   for (const c of xml.match(/<entry[\s>][\s\S]*?<\/entry>/gi) || []) {
     const { title, link } = atomTitleLink(c);
-    const pub = m(/<updated>([\s\S]*?)<\/updated>/, c) ||
-      m(/<published>([\s\S]*?)<\/published>/, c);
+    const pub = m(/<published>([\s\S]*?)<\/published>/, c) ||
+      m(/<updated>([\s\S]*?)<\/updated>/, c);
     if (!title || !link || !pub) continue;
     const d = new Date(pub);
     if (isNaN(+d)) continue;

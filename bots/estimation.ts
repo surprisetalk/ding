@@ -1,6 +1,6 @@
 // Daily Fermi estimation bot — posts a question, reveals answer next day with closest guesser.
 
-import { type Api, dayNumber, getJson, post, reply } from "../bots.ts";
+import { type Api, dayNumber, getJson, post, reply, requireLanded } from "../bots.ts";
 
 interface Question {
   q: string;
@@ -102,42 +102,33 @@ export default async (api: Api) => {
     const dayIndex = utcDay(new Date(lastPost.created_at).getTime()) % QUESTIONS.length;
     const question = QUESTIONS[dayIndex];
 
-    const [threadPost] = await getJson<ThreadPost[]>(api, `/c/${lastPost.cid}`);
-    if (threadPost) {
-      const alreadyRevealed = (threadPost.child_comments || []).some((c) => c.created_by === api.botUsername);
-      if (!alreadyRevealed) {
-        const playerReplies = (threadPost.child_comments || []).filter((c) => c.created_by !== api.botUsername);
-        const guesses = playerReplies
-          .map((c) => {
-            const n = parseNumber(c.body);
-            return n !== null
-              ? { user: c.created_by ? `@${c.created_by}` : "anonymous", guess: n, dist: logDist(n, question.a) }
-              : null;
-          })
-          .filter((g): g is { user: string; guess: number; dist: number } => g !== null);
-        console.log(`Parsed ${guesses.length}/${playerReplies.length} guesses`);
+    const alreadyRevealed = (lastPost.child_comments || []).some((c) => c.created_by === api.botUsername);
+    if (!alreadyRevealed) {
+      const playerReplies = (lastPost.child_comments || []).filter((c) => c.created_by !== api.botUsername);
+      const guesses = playerReplies
+        .map((c) => {
+          const n = parseNumber(c.body);
+          return n !== null
+            ? { user: c.created_by ? `@${c.created_by}` : "anonymous", guess: n, dist: logDist(n, question.a) }
+            : null;
+        })
+        .filter((g): g is { user: string; guess: number; dist: number } => g !== null);
+      console.log(`Parsed ${guesses.length}/${playerReplies.length} guesses`);
 
-        guesses.sort((a, b) => a.dist - b.dist);
-        const winner = guesses[0];
+      guesses.sort((a, b) => a.dist - b.dist);
+      const winner = guesses[0];
 
-        let reveal = `Answer: ${question.a.toLocaleString()} ${question.unit}`;
-        if (winner) {
-          reveal += `\n\nClosest guess: ${winner.user} with ${winner.guess.toLocaleString()} (${
-            winner.dist < 0.5
-              ? "within half an order of magnitude!"
-              : `${winner.dist.toFixed(1)} orders of magnitude off`
-          })`;
-        }
-        if (guesses.length > 1) reveal += `\n\n${guesses.length} total guesses`;
-
-        console.log(`Revealing answer for cid=${lastPost.cid}`);
-        if (!await reply(api, lastPost.cid, reveal)) {
-          throw new Error(
-            `estimation: expected reply to cid=${lastPost.cid} to land, received rejection (source: POST /c/${lastPost.cid}); check rate limit and bot credentials`,
-          );
-        }
-        revealed = true;
+      let reveal = `Answer: ${question.a.toLocaleString()} ${question.unit}`;
+      if (winner) {
+        reveal += `\n\nClosest guess: ${winner.user} with ${winner.guess.toLocaleString()} (${
+          winner.dist < 0.5 ? "within half an order of magnitude!" : `${winner.dist.toFixed(1)} orders of magnitude off`
+        })`;
       }
+      if (guesses.length > 1) reveal += `\n\n${guesses.length} total guesses`;
+
+      console.log(`Revealing answer for cid=${lastPost.cid}`);
+      requireLanded(api, `reply to cid=${lastPost.cid}`, 1, Number(await reply(api, lastPost.cid, reveal)));
+      revealed = true;
     }
   }
 
@@ -151,11 +142,7 @@ export default async (api: Api) => {
     const dayNum = dayNumber();
     const body = `Estimation #${dayNum}\n\n${question.q}\n\nReply with your best guess (just a number)!`;
     console.log(`Posting: Estimation #${dayNum}`);
-    if (!await post(api, body, "#estimation #game #bot")) {
-      throw new Error(
-        "estimation: expected POST /c to land, received a rejected post (source: post() returned false; likely fix: check rate limit and bot credentials)",
-      );
-    }
+    requireLanded(api, "post to /c", 1, Number(await post(api, body, "#estimation #game #bot")));
     console.log("Posted!");
   } else {
     console.log(`Last post was ${lastAgeHours.toFixed(1)}h ago, skipping new question`);

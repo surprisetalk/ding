@@ -6,7 +6,7 @@ const rollDice = (n: number, sides: number) => Array.from({ length: n }, () => M
 
 function parseAndRoll(body: string): string | null {
   const lines: string[] = [];
-  const diceRe = /(\d+)d(\d+)(?:(kh|kl)(\d+))?(?:\s*([+-]\s*\d+))?/gi;
+  const diceRe = /(\d+)d(\d+)(?:(kh|kl)(\d+))?(?:\s*([+-]\s*\d+)(?!\d*d\d))?/gi;
   let m;
   while ((m = diceRe.exec(body)) !== null) {
     const n = +m[1];

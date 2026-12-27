@@ -74,7 +74,7 @@ create table com (
   -- Denormalized counts for hot ranking (maintained by server)
   c_comments int not null default 0,    -- count of non-reaction replies
   c_reactions hstore not null default ''::hstore,  -- reaction counts (e.g., '▲=>5,👍=>3')
-  c_flags int not null default 0,       -- distinct flaggers: dht flag keys for a signed post, the flaggers array for a legacy post
+  c_flags int not null default 0,       -- distinct flaggers: dht flag keys for a public signed post, else the flaggers array
   flaggers citext[] not null default '{}',
   domains text[] not null default '{}',  -- synthetic ~host tags, one per distinct URL host in body
   score timestamptz not null default current_timestamp,  -- ranking key, maintained by refresh_score
@@ -254,4 +254,5 @@ $$;
 create table beat (name text primary key, at timestamptz not null);
 
 -- A spend row counts the paid calls a named feature made on one UTC day, e.g. ('2026-10-16', 'tagger', 37).
+-- 'tagger:<name>' counts one user's share of them. The next day's first call deletes it.
 create table spend (day date not null, name text not null, n int not null, primary key (day, name));

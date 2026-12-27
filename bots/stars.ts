@@ -18,7 +18,7 @@ function generate(): { name: string; grid: string } {
   const name = Array.from({ length: nameLen }, () => SYLLABLES[Math.floor(rng() * SYLLABLES.length)]).join("");
   const capitalized = name[0].toUpperCase() + name.slice(1);
 
-  return { name: capitalized, grid: cells.map((r) => r.join("")).join("\n").replace(/\s+$/gm, "").replace(/\n+$/, "") };
+  return { name: capitalized, grid: cells.map((r) => r.join("")).join("\n").replace(/ +$/gm, "").replace(/\n+$/, "") };
 }
 
 export default (api: Api) =>

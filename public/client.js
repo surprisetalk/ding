@@ -73,7 +73,13 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
       fd.append("file", file);
       try {
         const headers = { accept: "application/json" }; // errors come back as {error}, not as a page
-        const r = await fetch("/i", { method: "POST", credentials: "same-origin", headers, body: fd });
+        const r = await fetch("/i", {
+          method: "POST",
+          credentials: "same-origin",
+          headers,
+          body: fd,
+          signal: AbortSignal.timeout(600_000),
+        });
         if (!r.ok) {
           const text = await r.text();
           let msg;
@@ -165,7 +171,12 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
         const fd = new FormData();
         fd.append("url", b.dataset.url);
         try {
-          const r = await fetch("/i", { method: "POST", credentials: "same-origin", body: fd });
+          const r = await fetch("/i", {
+            method: "POST",
+            credentials: "same-origin",
+            body: fd,
+            signal: AbortSignal.timeout(60_000),
+          });
           if (r.ok) b.dataset.mirror = (await r.text()).trim();
           else console.warn("could not copy " + b.dataset.url + " to i.ding.bar (HTTP " + r.status + "): linking it");
         } catch (e) {
@@ -310,7 +321,8 @@ if (fr) {
 (() => {
   const ta = document.querySelector(".upload-form textarea[name=body]");
   if (!ta) return;
-  const KEY = "ding:compose-body";
+  // One draft per form: a private reply must not come back in another thread or in the public compose box.
+  const KEY = "ding:compose-body:" + ta.form.getAttribute("action");
   const saved = sessionStorage.getItem(KEY);
   if (saved && !ta.value) {
     ta.value = saved;
@@ -318,7 +330,7 @@ if (fr) {
   }
   sessionStorage.removeItem(KEY);
   let submitted = false;
-  ta.form?.addEventListener("submit", () => submitted = true);
+  ta.form.addEventListener("submit", () => submitted = true);
   window.addEventListener("pagehide", () => {
     if (!submitted && ta.value) sessionStorage.setItem(KEY, ta.value);
   });
@@ -339,7 +351,7 @@ if (fr) {
   }
   let last = +document.body.dataset.unread;
   const poll = async () => {
-    const r = await fetch("/n/unread", { credentials: "same-origin" });
+    const r = await fetch("/n/unread", { credentials: "same-origin", signal: AbortSignal.timeout(10_000) });
     if (!r.ok) return;
     const d = await r.json();
     if (d.count > last && Notification.permission === "granted") {

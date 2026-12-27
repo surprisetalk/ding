@@ -189,7 +189,7 @@ type SqlTag = (s: TemplateStringsArray, ...args: any[]) => PromiseLike<any[]>;
 
 // Mint-on-demand custodial keypair for a local user. The mint is atomic
 // (`where pubkey is null`) so concurrent first-posts can't fork an identity; on a lost
-// race the winner's key is adopted. usr.id (= sha256 pubkey) is maintained here so
+// race the winner's key is adopted. usr.id (= sha256 pubkey) is set with it, so
 // private @recipient ids resolve to names. Returns null when the user is self-custody
 // (server holds no key) — callers decide whether that's a 409 or a crash.
 export const ensureCustodialKey = async (
@@ -197,19 +197,17 @@ export const ensureCustodialKey = async (
   name: string,
   secret: string,
 ): Promise<{ priv: CryptoKey; pub: string; id: string } | null> => {
-  const [u] = await sql`select pubkey, seckey_enc, id from usr where name = ${name}`;
-  if (u?.pubkey && u?.seckey_enc) {
-    const id = u.id ?? await idOf(u.pubkey);
-    if (!u.id) await sql`update usr set id = ${id} where name = ${name}`;
-    return { priv: await unwrapPriv(u.seckey_enc, secret), pub: u.pubkey, id };
+  const load = () => sql`select pubkey, seckey_enc, id from usr where name = ${name}`;
+  let [u] = await load();
+  if (!u?.pubkey) {
+    const kp = await genKey(), pub = await pubHexOf(kp), id = await idOf(pub);
+    const enc2 = await wrapSecret(JSON.stringify(await exportJwk(kp)), secret);
+    const claimed = await sql`
+      update usr set pubkey = ${pub}, seckey_enc = ${enc2}, id = ${id} where name = ${name} and pubkey is null
+      returning pubkey`;
+    if (claimed.length) return { priv: kp.privateKey, pub, id };
+    [u] = await load(); // lost the race → adopt theirs
   }
-  const kp = await genKey(), pub = await pubHexOf(kp), id = await idOf(pub);
-  const enc2 = await wrapSecret(JSON.stringify(await exportJwk(kp)), secret);
-  const claimed = await sql`
-    update usr set pubkey = ${pub}, seckey_enc = ${enc2}, id = ${id} where name = ${name} and pubkey is null
-    returning pubkey`;
-  if (claimed.length) return { priv: kp.privateKey, pub, id };
-  const [u2] = await sql`select pubkey, seckey_enc, id from usr where name = ${name}`; // lost the race → adopt theirs
-  if (!u2?.seckey_enc) return null; // self-custody: server holds no key
-  return { priv: await unwrapPriv(u2.seckey_enc, secret), pub: u2.pubkey, id: u2.id ?? await idOf(u2.pubkey) };
+  if (!u?.seckey_enc) return null; // self-custody: server holds no key
+  return { priv: await unwrapPriv(u.seckey_enc, secret), pub: u.pubkey, id: u.id };
 };

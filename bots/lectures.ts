@@ -69,8 +69,6 @@ export const formatLecture = (l: Lecture) => `${l.speaker}${l.handle ? ` (@${l.h
 export const pickLecture = (rows: Lecture[], posted: Set<string>) =>
   rows.find((r) => r.fave && !posted.has(r.url)) ?? rows.find((r) => !posted.has(r.url));
 
-export const unpostedCount = (rows: Lecture[], posted: Set<string>) => rows.filter((r) => !posted.has(r.url)).length;
-
 export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#lecture #bot",

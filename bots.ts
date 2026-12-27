@@ -767,15 +767,11 @@ export async function personaBot(api: Api, opts: { system: string }) {
   const answered = await getAnsweredCids(api);
   const candidates = await pickCandidates(api, answered);
   console.log(`Found ${candidates.length} candidates`);
-  for (const p of candidates.slice(0, 1)) {
-    const text = await claude(p.body, { system: opts.system, maxTokens: 50 });
-    if (!await reply(api, p.cid, text)) {
-      throw new Error(
-        `personaBot: expected reply to cid=${p.cid} to land, received a rejected POST (source: reply() returned false; likely fix: check rate limit, bot credentials, and that the parent still exists)`,
-      );
-    }
-    console.log(`Replied to cid=${p.cid}: ${text.slice(0, 60)}...`);
-  }
+  const [p] = candidates;
+  if (!p) return;
+  const text = await claude(p.body, { system: opts.system, maxTokens: 50 });
+  requireLanded(api, `reply to cid=${p.cid}`, 1, Number(await reply(api, p.cid, text)));
+  console.log(`Replied to cid=${p.cid}: ${text.slice(0, 60)}...`);
 }
 
 // One claude() call judges a batch of fresh posts; each verdict name maps to an action.
@@ -1077,30 +1073,27 @@ export async function imageMentionBot(api: Api, opts: {
   if (failures.length) console.error(`@${api.botUsername}: ${failures.length} failed\n  ${failures.join("\n  ")}`);
 }
 
-// One post per run, gated on time since the bot's last post. make returns the body.
+// One post per UTC-aligned window of everyMs, a day by default. make returns the body. todaySeed picks a day's content, so
+// a second post on one UTC day would repeat the first.
 // A failed post throws so the runner records the failure.
 // REVIEW: make may return {body, tags} so lectures can add each row's tags. Alternative: a
 // `tags` callback on the options. It splits one post's body and tags across two calls.
 export async function dailyPostBot(api: Api, opts: {
   tags: string;
-  minGapMs?: number;
+  everyMs?: number;
   make: () => string | { body: string; tags: string } | Promise<string | { body: string; tags: string }>;
 }) {
   const ageMs = await getLastPostAge(api);
   console.log(`Last post was ${(ageMs / 3_600_000).toFixed(1)}h ago`);
-  if (ageMs < (opts.minGapMs ?? 72_000_000)) {
-    console.log("Too soon, skipping");
+  const everyMs = opts.everyMs ?? 86_400_000, now = Date.now();
+  if (Math.floor((now - ageMs) / everyMs) === Math.floor(now / everyMs)) {
+    console.log("Already posted in this window, skipping");
     return;
   }
   const made = await opts.make();
   const { body, tags } = typeof made === "string" ? { body: made, tags: opts.tags } : made;
   console.log(`Posting: ${body.split("\n")[0].slice(0, 80)}`);
-  // Throw, never Deno.exit — under the in-server cron an exit would kill the whole process.
-  if (!(await post(api, body, tags))) {
-    throw new Error(
-      `${api.botUsername}: expected POST /c to land, received a rejected post (source: post() returned false; likely fix: check rate limit and bot credentials)`,
-    );
-  }
+  requireLanded(api, "post to /c", 1, Number(await post(api, body, tags)));
   console.log("Posted!");
 }
 

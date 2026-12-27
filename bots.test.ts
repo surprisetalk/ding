@@ -2,6 +2,7 @@ import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from 
 import {
   type Api,
   claude,
+  dailyPostBot,
   decodeEntities,
   extractPubDate,
   imageMentionBot,
@@ -22,7 +23,9 @@ import {
 import arxiv from "./bots/arxiv.ts";
 import blogs from "./bots/blogs.ts";
 import bubbles from "./bots/bubbles.ts";
+import codegolf from "./bots/codegolf.ts";
 import cowsay from "./bots/cowsay.ts";
+import dice from "./bots/dice.ts";
 import estimation from "./bots/estimation.ts";
 import geometry from "./bots/geometry.ts";
 import grouch from "./bots/grouch.ts";
@@ -31,6 +34,7 @@ import ooh from "./bots/ooh.ts";
 import reader from "./bots/reader.ts";
 import remind from "./bots/remind.ts";
 import smallweb from "./bots/smallweb.ts";
+import stars from "./bots/stars.ts";
 import summoner from "./bots/summoner.ts";
 import tldr from "./bots/tldr.ts";
 import youtube from "./bots/youtube.ts";
@@ -236,6 +240,18 @@ Deno.test("cowsay: a long parent still fits in one post", async () => {
   const { api, bodies } = mentionApi({ mentions: [mention(4, { body: "@bot_test moo to you" })] });
   await cowsay(api);
   assertEquals(bodies[0].split("\n").slice(0, 3), [" ____________", "< moo to you >", " ------------"]);
+});
+
+Deno.test("dice: a second dice term is its own roll, not a bonus", async () => {
+  const { api, bodies } = mentionApi({ mentions: [mention(1, { body: "@bot_test 1d20 + 1d4 and 2d6+3, 1d20+12d4" })] });
+  await dice(api);
+  assertEquals(bodies[0].split("\n").map((l) => l.replace(/: .*/, "")), [
+    "🎲 1d20",
+    "🎲 1d4",
+    "🎲 2d6+3",
+    "🎲 1d20",
+    "🎲 12d4",
+  ]);
 });
 
 // A database error used to read as "no parent", so the bot answered its own bare mention text.
@@ -761,6 +777,59 @@ Deno.test("estimation: after a reveal, the next question waits for the next UTC 
   }
 });
 
+// ---- dailyPostBot ----
+
+Deno.test("dailyPostBot: one post per UTC-aligned window, and a refused post goes out on a later tick", async () => {
+  const { now } = Date,
+    day = 20_000 * 86_400_000,
+    at = (hhmm: number) => day + (hhmm / 100 | 0) * 3_600_000 + hhmm % 100 * 60_000;
+  const lands = async (last: number, hhmm: number, everyMs?: number) => {
+    const { api, posts } = postingApi();
+    Date.now = () => at(hhmm);
+    const feed = () => Promise.resolve([{ created_at: new Date(at(last)).toISOString() }]);
+    await dailyPostBot({ ...api, feed }, { tags: "#x", everyMs, make: () => "today" });
+    return posts.length;
+  };
+  try {
+    assertEquals([await lands(0, 2005), await lands(0, 2359), await lands(0, 2400), await lands(2300, 2405)], [
+      0,
+      0,
+      1,
+      1,
+    ]);
+    const h4 = 14_400_000; // museum
+    assertEquals([await lands(400, 759, h4), await lands(400, 800, h4), await lands(405, 800, h4)], [0, 1, 1]);
+
+    const refused: Api = {
+      ...fakeApi([]),
+      feed: () => Promise.resolve([{ created_at: new Date(at(0) - 1000).toISOString() }]),
+      post: () => Promise.resolve(false),
+    };
+    Date.now = () => at(0);
+    await assertRejects(() => dailyPostBot(refused, { tags: "#x", make: () => "today" }), Error, "none landed");
+    assertEquals(await lands(-2400, 5), 1);
+  } finally {
+    Date.now = now;
+  }
+});
+
+Deno.test("stars, codegolf: a blank sky row stays, and no brace shows a backslash", async () => {
+  const { now } = Date, { api, posts } = postingApi();
+  try {
+    for (let d = 20_000; d < 20_050; d++) {
+      Date.now = () => d * 86_400_000;
+      await codegolf(api);
+      if (d < 20_010) await stars(api);
+    }
+  } finally {
+    Date.now = now;
+  }
+  assertEquals(posts.filter((p) => /\\[{}]/.test(p)), []);
+  const skies = posts.filter((p) => !p.startsWith("Day "));
+  assertEquals(skies.some((p) => p.split("\n\n").length > 2), true);
+  assertEquals(skies.some((p) => / $/m.test(p)), false);
+});
+
 // ---- dither ----
 
 // toBraille indexes the raw buffer as one byte per pixel, so anything sharp does to the channel
@@ -881,6 +950,23 @@ Deno.test("feed bots: titles and links are posted with entities decoded", async 
     assertEquals(posts[0].includes("&amp;"), false, posts[0]);
     if (bot === ooh) assertStringIncludes(posts[0], "“Britain's”");
   }
+});
+
+Deno.test("blogs: an old post that was edited is not new, and <updated> alone still dates an entry", async () => {
+  const at = new Date().toISOString();
+  const entry = (link: string, dates: string) =>
+    `<feed><entry><title>T</title><link href="${link}"/>${dates}</entry></feed>`;
+  const feedOf = (url: string) =>
+    url.endsWith("blogs.json")
+      ? Response.json([{ title: "A", feed: "https://a.example" }, { title: "B", feed: "https://b.example" }])
+      : new Response(
+        url.includes("//a.example")
+          ? entry("https://a.example/old", `<updated>${at}</updated><published>2019-01-01T00:00:00Z</published>`)
+          : entry("https://b.example/new", `<updated>${at}</updated>`),
+      );
+  const { api, posts } = postingApi();
+  await withFetch(feedOf, () => blogs(api));
+  assertEquals(posts, ["T\n\nhttps://b.example/new\n\nvia B"]);
 });
 
 Deno.test("rssBot: a page without items throws, and a timeout names the feed and the bound", async () => {

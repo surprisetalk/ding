@@ -42,7 +42,7 @@ const PROBLEMS = [
   {
     title: "Balanced Brackets",
     body:
-      'Write the shortest program that checks if a string of brackets ()[]\\{\\} is balanced.\n\nExamples: "([])" → true, "([)]" → false, "" → true',
+      'Write the shortest program that checks if a string of brackets ()[]{} is balanced.\n\nExamples: "([])" → true, "([)]" → false, "" → true',
     difficulty: "easy",
   },
   {

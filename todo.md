@@ -77,8 +77,7 @@
   4. Asked 2026-11-20.
 
 - [ ] @lectures.bsky.social posts one talk a day from a catalog Taylor curates. Blocker: you set fave.
-  1. Open `bots/data/lectures.tsv`. Set `fave` to 1 on favorites and fill `tags`. Add rows from HN "favorite talks"
-     threads until it holds 100.
+  1. Open `bots/data/lectures.tsv`. Set `fave` to 1 on favorites and fill `tags`.
   2. Do the `bot_lectures` item under `## TODO` in ~/Developer/repasta/readme.md: repasta copies `bot_lectures` posts to
      @lectures.
   3. Asked 2026-11-20.

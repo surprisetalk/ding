@@ -3,7 +3,7 @@ import { type Api, dailyPostBot } from "../bots.ts";
 export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#art #museum #bot",
-    minGapMs: 14_400_000,
+    everyMs: 14_400_000,
     make: async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         const skip = Math.floor(Math.random() * (attempt === 0 ? 5000 : 1000));

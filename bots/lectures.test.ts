@@ -1,6 +1,6 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Api } from "../bots.ts";
-import lectures, { formatLecture, LECTURES_PATH, parseLectures, pickLecture, unpostedCount } from "./lectures.ts";
+import lectures, { formatLecture, LECTURES_PATH, parseLectures, pickLecture } from "./lectures.ts";
 
 const P = "bots/data/lectures.tsv";
 const row = (...c: string[]) => c.join("\t");
@@ -55,7 +55,6 @@ Deno.test("pickLecture: unposted fave first, else first unposted, else throw", (
   assertEquals(pickLecture(rows, new Set())?.title, "Second");
   assertEquals(pickLecture(rows, new Set(["https://b.example/2"]))?.title, "First");
   assertEquals(pickLecture(rows, new Set(["https://b.example/2", "https://a.example/1"])), undefined);
-  assertEquals(unpostedCount(rows, new Set(["https://b.example/2"])), 1);
 });
 
 // Serves the two reads the bot makes: the last-post probe (limit 1) and the posted-URL lookup.

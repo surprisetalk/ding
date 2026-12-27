@@ -11,8 +11,7 @@
   "fmt": {
     "lineWidth": 120,
     "useBraces": "preferNone",
-    "singleBodyPosition": "maintain",
-    "exclude": [".impeccable"]
+    "singleBodyPosition": "maintain"
   },
   "compilerOptions": {
     "jsx": "precompile",
@@ -38,7 +37,6 @@
     "ding": "deno run -A ding.ts",
     "bot": "deno run -A bot.ts",
     "node": "deno serve -A node.tsx",
-    "checkmark": "deno run -A bots/checkmark.ts",
     "status": "deno run -A ding.ts status https://ding.bar/status",
     "test": "deno test -A"
   }

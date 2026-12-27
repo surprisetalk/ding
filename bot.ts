@@ -1,6 +1,6 @@
 // Manual single-bot runner: `deno task bot hn`. The fleet normally runs from the Deno.cron
 // in server.tsx; this is the debugging path. It goes straight at the database like the cron
-// does, so it needs DATABASE_URL (and the server's other env) rather than DING_API_URL.
+// does, so it needs DATABASE_URL (and the server's other env).
 
 import { BOTS } from "./bots/mod.ts";
 import { botApi } from "./server.tsx";
