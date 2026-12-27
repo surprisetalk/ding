@@ -211,9 +211,10 @@ User-chosen URLs go through `fetchPublic` (in `bots.ts`, with `fetchGuard`). Use
 
 `GET /embed?url=<page>` is a read-only iframe widget (`<iframe src="https://ding.bar/embed?url=PAGE_URL">`). It returns
 `c.html` directly, never reads the viewer's cookie, and filters to public root posts (`orgs = '{}' and usrs = '{}'`). A
-`domains` GIN prefilter plus `strpos` exact-URL match selects posts (not `ilike`: URLs contain `%` and `_`). Headers:
-`Content-Security-Policy: frame-ancestors *`, `X-Robots-Tag: noindex`. `EmbedComment` renders absolute ding.bar links
-and no forms. The empty state links `/?www=<domain>`. A bad `?url=` returns 400 with the snippet.
+`domains` GIN prefilter plus a literal URL match selects posts (not `ilike`: URLs contain `%` and `_`). A link that
+continues into a longer URL does not match. Headers: `Content-Security-Policy: frame-ancestors *`,
+`X-Robots-Tag: noindex`. `EmbedComment` renders absolute ding.bar links and no forms. The empty state links
+`/?www=<domain>`. A bad `?url=` returns 400 with the snippet.
 
 ## database (`db.sql`)
 
@@ -345,8 +346,8 @@ http  ding.bar/key                           # download your custodial key (POST
   sharp), `dupeLayers`/`noiseRects` (`clipart`/`emojiglitch`), `sweepFeeds`, `redditFetch`/`parseRedditEntries`,
   `glitchSvg`/`glitchTwemojiToR2`, `requireLanded`, `atomTitleLink`, `parseTitleLinkComments`, `decodeEntities`.
 - `unansweredMentions` is the single mention trigger, with the own-post, answered, and stale filter. It fires two
-  `/c?mention=<bot>` fetches, because `comments=1` selects comments instead of roots. `cowsay`, `dice`, `8ball`, and
-  `sortinghat` trigger on mentions, not `#tag`.
+  `/c?mention=<bot>` fetches, because `comments=1` selects comments instead of roots. `cowsay`, `dice`, `8ball`,
+  `sortinghat`, and `upgoerfive` trigger on mentions, not `#tag`.
 - `mentionResponderBot`'s `max` bounds successful replies. It throws when replies were attempted and none landed. A
   `respond` that returns null must decide cheaply, because the mention returns every tick for `MAX_AGE_MS`.
 - `verdictBot`: one Haiku call judges a batch of fresh posts into a `verdict -> action` map, capped at `maxActions`.
@@ -410,12 +411,13 @@ http.host eq "ding.bar" and http.request.method eq "GET"
   and not lower(http.user_agent) contains "externalagent"
 ```
 
-- The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c`
-  selects `child_comments` and needs `visibleTo` at the child and grandchild levels. `notifWhere` matches an `@user`
-  label naming me, or a reply to my post or a body `@mention` of me when the post is not a DM to others. The badge is
-  skipped on `/n/unread` so the 60s poller counts once. `visibleTo` emits `orgs = '{}'` for the no-readable-orgs case,
-  because gin's `<@` scans the whole index. `?sort=top` orders on `c_reactions`, because an alias in ORDER BY runs the
-  correlated subquery for every candidate row.
+- The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c/:cid`
+  and the JSON `GET /c` select `child_comments`, and they need `visibleTo` at the child and grandchild levels. The HTML
+  and RSS lists of `GET /c` pass `shallow` to `feedPosts` to skip it. `notifWhere` matches an `@user` label naming me,
+  or a reply to my post or a body `@mention` of me when the post is not a DM to others. The badge count is skipped on
+  `/n/unread` so the 60s poller counts once, and on `/img` because an image renders no nav. `visibleTo` emits
+  `orgs = '{}'` for the no-readable-orgs case, because gin's `<@` scans the whole index. `?sort=top` orders on
+  `c_reactions`, because an alias in ORDER BY runs the correlated subquery for every candidate row.
 
 ## status
 

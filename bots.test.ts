@@ -391,17 +391,6 @@ Deno.test("verdictBot: duplicate cids in one batch act only once", async () => {
   assertEquals(posts, [{ cid: 1, body: "▲" }]);
 });
 
-// A run where every action reports failure must throw, not report green.
-Deno.test("verdictBot: rejects when actions are attempted but none land", async () => {
-  const { api } = verdictApi({ fresh: [freshPost(1), freshPost(2)] });
-  await withClaude('[{"cid":1,"verdict":"up"},{"cid":2,"verdict":"up"}]', () =>
-    assertRejects(
-      () => verdictBot(api, { system: "judge", verdicts: { up: () => false } }),
-      Error,
-      "none landed",
-    ));
-});
-
 Deno.test("verdictBot: bracketed but invalid JSON rejects with the raw slice", async () => {
   const { api } = verdictApi({ fresh: [freshPost(1)] });
   await withClaude('[{"cid":1 "verdict":"up"]', () =>
@@ -424,6 +413,7 @@ Deno.test("verdictBot: non-object element rejects with expected and received", a
   }
 });
 
+// A run where every action reports failure must throw, not report green.
 // The verdict string comes from the model, which post text can steer. "constructor" must not reach Object.prototype.
 // An inherited Object.constructor would "land" (it returns a truthy value) and hide the failed real action.
 Deno.test("verdictBot: an inherited property name is not a verdict", async () => {

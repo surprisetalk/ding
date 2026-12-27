@@ -56,18 +56,7 @@ declare module "@hono/hono" {
 
 //// TYPES /////////////////////////////////////////////////////////////////////
 
-type Usr = {
-  name: string;
-  email: string;
-  password: string | null;
-  bio: string;
-  email_verified_at: Date | null;
-  invited_by: string;
-  orgs_r: string[];
-  orgs_w: string[];
-  last_seen_at: Date;
-  created_at: Date;
-};
+type Usr = { name: string; invited_by: string; bio: string };
 
 type TagStat = { tag: string; posts: number; ups: number };
 
@@ -128,7 +117,7 @@ const escapeXml = (s: string) =>
 // Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
 // A closing paren stays when the URL opened one, as in https://en.wikipedia.org/wiki/Foo_(bar).
 const trimUrl = (url: string) => {
-  const core = url.replace(/[.,;:!?*'\])]+$/, "");
+  const core = url.replace(/[.,;:!?*'`\])]+$/, "");
   const open = core.split("(").length - core.split(")").length;
   const closes = url.slice(core.length).split(")").length - 1;
   return core + ")".repeat(Math.max(0, Math.min(open, closes)));
@@ -156,7 +145,9 @@ export const extractDomains = (b: string): string[] => {
   const out = new Set<string>();
   for (const m of b.matchAll(/https?:\/\/[^\s<>"]+/g)) {
     try {
-      out.add(normHost(new URL(trimUrl(m[0])).hostname));
+      // A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
+      const host = normHost(new URL(trimUrl(m[0])).hostname.replace(/[^a-z0-9\]]+$/, ""));
+      if (host) out.add(host);
     } catch {
       /**/
     }
@@ -251,9 +242,9 @@ const fetchPage = async (url: string) => {
 const resolveThumbnail = async (url: string): Promise<string | null> => {
   // extractFirstUrl matches text like `https://?x` that URL cannot parse. The post stands; it just gets no thumbnail.
   if (!URL.canParse(url)) return null;
-  if (/\.(?:jpe?g|png|gif|webp|svg)(?:\?|$)/i.test(url)) return url;
+  if (isImageUrl(url)) return url;
   // never fetch video files as text — fall straight to the favicon
-  if (!/\.(?:mp4|webm)(?:\?|$)/i.test(url)) {
+  if (!isVideoUrl(url)) {
     try {
       const [image] = (await fetchPage(url)).images;
       if (image) return image;
@@ -658,7 +649,12 @@ const parseQ = (q: string) => {
     });
   }
   const l = parseLabels(parts.slice(1).join(" "));
-  if (l.text) throw new HTTPException(400, { message: `bad q "${q}": free text not allowed; use #tag/*org/@usr.` });
+  if (l.text || l.www.length) {
+    throw new HTTPException(400, {
+      message:
+        `bad q "${q}": expected only #tag, *org or @usr after the kind, received free text or a ~domain. fix: remove it from q=.`,
+    });
+  }
   return { kind, tags: l.tag, orgs: l.org, usrs: l.usr };
 };
 
@@ -1006,9 +1002,9 @@ const isVerified = (name?: string | null | false) => !!name && verified.names.ha
 const checkSpan = () => <span class="check" title="verified">✓</span>;
 const Check = (name?: string | null) => isVerified(name) ? checkSpan() : null;
 
-const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow) => {
+const User = (u: Usr, viewerName: string | undefined, tags: TagStat[], follow: Follow) => {
   const isOwner = viewerName && viewerName == u.name;
-  const mutual = follow && follow.vote === 1 && follow.follows_me;
+  const mutual = follow.vote === 1 && follow.follows_me;
   return (
     <section class="user">
       <h2>{Check(u.name)}@{u.name}</h2>
@@ -1017,15 +1013,13 @@ const User = (u: Usr, viewerName?: string, tags: TagStat[] = [], follow?: Follow
           a viewer the way /c's InfoBlocks are — an anonymous click would bounce through
           login and silently discard the vote. */
       }
-      {follow && (
-        <div class="follow-line">
-          {viewerName && !isOwner && <LabelVote label={`@${u.name}`} vote={follow.vote} ups={follow.followers} />}
-          <span class="note-sm">
-            {follow.followers} follower{follow.followers === 1 ? "" : "s"} · {follow.following} following
-            {mutual ? " · mutual" : follow.follows_me ? " · follows you" : ""}
-          </span>
-        </div>
-      )}
+      <div class="follow-line">
+        {viewerName && !isOwner && <LabelVote label={`@${u.name}`} vote={follow.vote} ups={follow.followers} />}
+        <span class="note-sm">
+          {follow.followers} follower{follow.followers === 1 ? "" : "s"} · {follow.following} following
+          {mutual ? " · mutual" : follow.follows_me ? " · follows you" : ""}
+        </span>
+      </div>
       <div class="user-links">
         {u.name !== u.invited_by && <a href={`/u/${u.invited_by}`}>invited by {Check(u.invited_by)}@{u.invited_by}</a>}
         <a href={`/c?usr=${u.name}`}>posts</a>
@@ -1879,7 +1873,7 @@ let assetV = Deno.env.get("DENO_DEPLOYMENT_ID") ?? "";
 export const setAssetV = (v: string) => (assetV = v); // tests only, like setSql
 const assetUrl = (p: string) => (assetV ? `${p}?v=${assetV}` : p);
 
-// The pages a shared cache may hold. Every other page is private by default: /password and /verify carry tokens.
+// The pages a shared cache may hold. Every other page is private by default: /password carries a token.
 const publicPageRe = /^\/(c(\/\d+)?|u\/[^/]+|embed)?$/;
 
 app.use("*", async (c, next) => {
@@ -1903,8 +1897,8 @@ app.use("*", async (c, next) => {
   else if (n === false) deleteCookie(c, "name", { path: "/" }); // stale cookie (e.g. COOKIE_SECRET rotated) → clear it
   if (!host(c)) await refreshVerified(); // keep the verified-handle set warm for HTML renders
   let unread = 0;
-  // /n/unread runs the same count itself and renders no nav, so counting here would double it.
-  if (n && !host(c) && c.req.path !== "/n/unread") {
+  // /n/unread runs the same count itself, and /img returns image bytes with no nav.
+  if (n && !host(c) && c.req.path !== "/n/unread" && c.req.path !== "/img") {
     const [row] = await sql`
       select count(*)::int as c from com
       where ${notifWhere(n, sql`(select orgs_r from usr where name = ${n})::text[]`)}
@@ -1933,9 +1927,7 @@ app.use("*", async (c, next) => {
             <section>
               <a href="/" class="brand"><span>✦</span>ding</a>
               <nav aria-label="site">
-                <a href="/u" ${cur("/u")}>${raw(
-                  isVerified(n) ? '<span class="check" title="verified">✓</span>' : "",
-                )}${n ? `@${n}` : "account"}</a>
+                <a href="/u" ${cur("/u")}>${Check(n || null)}${n ? `@${n}` : "account"}</a>
                 ${n
                   ? html`
                     <a href="/n" ${cur("/n")}>inbox${unread ? ` (${unread})` : ""}</a>
@@ -2160,6 +2152,7 @@ type FeedQuery = {
   sort?: string;
   limit?: number;
   offset?: number;
+  shallow?: boolean; // no child_comments
 };
 
 export const feedPosts = (o: FeedQuery) => {
@@ -2173,21 +2166,23 @@ export const feedPosts = (o: FeedQuery) => {
   // The later null overwrites the flaggers of c.*: who flagged a post stays out of the JSON.
   return sql<Com[]>`
     select c.*, null as flaggers, ${checkedCol("c")} as checked,
-      ${aggCols("c", me)},
+      ${aggCols("c", me)}${
+    o.shallow ? sql`` : sql`,
       array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'parent_cid', ch.parent_cid, 'created_at', ch.created_at, 'tags', ch.tags, 'orgs', ch.orgs, 'usrs', ch.usrs, 'c_flags', ch.c_flags, 'author_id', ch.author_id, 'checked', ${
-    checkedCol("ch")
-  },
+      checkedCol("ch")
+    },
         ${aggPairs("ch", me)},
         'child_comments', array(select jsonb_build_object('body', gc.body, 'created_by', gc.created_by, 'cid', gc.cid, 'parent_cid', gc.parent_cid, 'created_at', gc.created_at, 'tags', gc.tags, 'orgs', gc.orgs, 'usrs', gc.usrs, 'c_flags', gc.c_flags, 'author_id', gc.author_id, 'checked', ${
-    checkedCol("gc")
-  },
+      checkedCol("gc")
+    },
           ${aggPairs("gc", me)}
         ) from com gc where gc.parent_cid = ch.cid and char_length(gc.body) > 1 and ${
-    visibleTo(rT, me)
-  } order by gc.created_at desc)
+      visibleTo(rT, me)
+    } order by gc.created_at desc)
       ) from com ch where ch.parent_cid = c.cid and char_length(ch.body) > 1 and ${
-    visibleTo(rT, me)
-  } order by ch.created_at desc) as child_comments
+      visibleTo(rT, me)
+    } order by ch.created_at desc) as child_comments`
+  }
     from com c where ${
     o.cid
       ? sql`cid = ${o.cid}`
@@ -2277,8 +2272,7 @@ const home = async (
   const draftUrl = draft ? extractFirstUrl(draft.body) : null;
   let target: string | null = null;
   if (q.submit !== undefined) target = shareUrl(q.submit);
-  else if (draftUrl && URL.canParse(draftUrl) && ["http:", "https:"].includes(new URL(draftUrl).protocol))
-    target = new URL(draftUrl).href;
+  else if (draftUrl && URL.canParse(draftUrl)) target = new URL(draftUrl).href;
   const sharing = target === null ? null : (async (url) => {
     const why = (e: unknown) => e instanceof Error ? e.message : String(e);
     let page;
@@ -2386,9 +2380,6 @@ const home = async (
     with
     own as (
       select unnest(tags) as t, '#' as p, max(created_at) as recency
-        from com where created_by = ${me} and parent_cid is null group by 1
-      union all
-      select unnest(orgs), '*', max(created_at)
         from com where created_by = ${me} and parent_cid is null group by 1
       union all
       select unnest(usrs), '@', max(created_at)
@@ -2588,8 +2579,7 @@ app.get("/", (c) => home(c));
 
 app.post("/login", async (c) => {
   const { email, password } = await form(c, "email", "password");
-  const [u] =
-    await sql`select name, email, email_verified_at, (password = crypt(${password}, password)) as ok from usr where email=${email}`;
+  const [u] = await sql`select name, (password = crypt(${password}, password)) as ok from usr where email=${email}`;
   if (!u) {
     return c.redirect(
       `/signup?error=email_not_found&email=${encodeURIComponent(email)}`,
@@ -2602,36 +2592,11 @@ app.post("/login", async (c) => {
       `/u?error=bad_login&email=${encodeURIComponent(email)}${nextQs}`,
     );
   }
-  let resendFailed = false;
-  if (
-    !u.email_verified_at &&
-    !(await getSignedCookie(c, cookieSecret, "name"))
-  ) {
-    try {
-      await sendVerify(u.email);
-    } catch (err) {
-      logEmailFailure("/login", u.email, err);
-      resendFailed = true;
-    }
-  }
   await setSignedCookie(c, "name", u.name, cookieSecret, cookieOpts);
-  if (resendFailed) return c.redirect("/u?error=verify_resend_failed");
   return c.redirect(next && isLocalPath(next) ? next : "/u");
 });
 
 app.post("/logout", (c) => (deleteCookie(c, "name"), ok(c)));
-
-app.get("/verify", async (c) => {
-  const e = c.req.query("email"),
-    t = c.req.query("token");
-  if (!e || !t || !(await validateEmailToken(t, e))) {
-    throw new HTTPException(400, {
-      message: "Verification link is invalid or expired. Request a new one from /forgot.",
-    });
-  }
-  await sql`update usr set email_verified_at = now() where email_verified_at is null and email = ${e}`;
-  return ok(c);
-});
 
 app.get("/forgot", (c) =>
   c.render(
@@ -2873,7 +2838,7 @@ app.post("/signup/resend", async (c) => {
   const { email } = await form(c, "email");
   const qs = `&email=${encodeURIComponent(email)}`;
   const [u] = await sql`select email, email_verified_at from usr where email = ${email}`;
-  if (!u) return c.redirect(`/signup?error=conflict${qs}`); // pretend-success would mislead — ask them to sign up
+  if (!u) return c.redirect(`/signup?error=email_not_found${qs}`); // pretend-success would mislead — ask them to sign up
   if (u.email_verified_at)
     return c.redirect(`/signup?error=already_verified${qs}`);
   return sendOrFail(c, u.email, "/signup?resent", "/signup/resend", qs);
@@ -2886,7 +2851,6 @@ const uErrMsg: Record<string, BodyNode> = {
       wrong email or password — try again or <a href="/forgot">reset your password</a>.
     </>
   ),
-  verify_resend_failed: "we couldn't resend your verification email. try again, or email support@ding.bar.",
   already_invited: "that email already has an account or a pending invite.",
 };
 
@@ -2981,7 +2945,7 @@ app.get("/u", async (c) => {
           <p class="error">{accountErr}</p>
         </section>
       )}
-      <section>{User(usr as unknown as Usr, name, tags, follow)}</section>
+      <section>{User(usr as Usr, name, tags, follow)}</section>
       <section>
         <h2>bio</h2>
         <form method="post" action="/u">
@@ -3511,7 +3475,8 @@ app.post("/o/:name/remove", authed, async (c) => {
   const [org, { name: paramName }] = await Promise.all([getOrg(c), form(c, "name")]);
   const me = c.get("name");
   const isOwner = org.created_by === me;
-  const isSelfLeave = paramName === me;
+  // usr.name is citext, so the database compares the names. JS case folding differs for some letters.
+  const [{ self: isSelfLeave }] = await sql<{ self: boolean }[]>`select ${paramName}::citext = ${me}::citext as self`;
   if (isOwner && isSelfLeave) {
     throw new HTTPException(400, {
       message: "Owner cannot leave their own org — transfer or delete it first",
@@ -4036,6 +4001,8 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
     sort: s,
     limit: lim,
     offset: p * lim,
+    // The HTML and RSS lists render roots only, so they skip two levels of replies that they would throw away.
+    shallow: !cid && host(c) !== "api",
   });
 
   if (host(c) === "api") return c.json(items);
@@ -4372,7 +4339,8 @@ app.get("/embed", async (c) => {
       400,
     );
   }
-  // strpos, not ilike/like — URLs routinely contain % and _.
+  // The URL is matched literally, not with like: it may contain % and _. The text after it must not continue it into a
+  // longer URL: /post-1 is not /post-12. Prose punctuation and markup may follow.
   const posts = await sql<Com[]>`
     select c.cid, c.body, c.created_by, c.author_id, c.c_flags, ${aggCols("c", "")},
       array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'c_flags', ch.c_flags, 'author_id', ch.author_id)
@@ -4382,7 +4350,8 @@ app.get("/embed", async (c) => {
     from com c
     where c.parent_cid is null and c.orgs = '{}' and c.usrs = '{}' and char_length(c.body) > 1
       and c.domains @> ${[domain]}::text[]
-      and strpos(c.body, ${url}) > 0
+      and exists(select 1 from unnest((string_to_array(c.body, ${url}))[2:]) rest
+        where rest !~ '^/*([[:alnum:]%=&~+-]|[_.,;:!?]+[[:alnum:]%=&~+/(-])')
     order by c.created_at asc limit 5
   `;
   return c.html(page(
@@ -4617,8 +4586,6 @@ export const beat = async (name: string) => {
   await sql`insert into beat (name, at) values (${name}, now()) on conflict (name) do update set at = now()`;
 };
 
-const count = async (q: PromiseLike<{ n: number }[]>) => (await q)[0].n;
-
 // When the deploy check first saw GitHub's main ahead of the running commit. A deploy restarts ding and clears it.
 let deployBehindSince: number | null = null;
 
@@ -4664,12 +4631,14 @@ const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
     cond: "Every cron ran inside twice its period.",
     fix:
       "a Deno.cron stopped or threw: run `select * from beat order by at` and see `journalctl -u ding` on pc for 'cron failed'",
-    grade: async () =>
-      await count(sql<{ n: number }[]>`
+    grade: async () => {
+      const [{ n }] = await sql<{ n: number }[]>`
         select count(*)::int as n from beat b
         join unnest(${CRONS.map((c) => c.name)}::text[], ${CRONS.map((c) => c.periodS)}::int[]) c(name, period)
           using (name)
-        where b.at > now() - 2 * c.period * interval '1 second'`) / CRONS.length,
+        where b.at > now() - 2 * c.period * interval '1 second'`;
+      return n / CRONS.length;
+    },
   },
   {
     cond: "The anonymous frontpage renders in 300ms.",

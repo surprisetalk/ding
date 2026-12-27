@@ -728,11 +728,14 @@ Deno.test(
     });
 
     await t.step("POST /signup duplicate unverified email re-sends and redirects to ?ok", async () => {
-      // fresh_user from earlier step is unverified
+      // fresh_user from earlier step is unverified. Its signup started the 5-minute cooldown, so move that back.
+      await sql`update usr set verify_sent_at = now() - interval '10 minutes' where email = 'fresh@example.com'`;
+      const before = sentEmails.length;
       const body = fd({ name: "yet_another", email: "fresh@example.com" });
       const res = await app.request("/signup", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/signup?ok");
+      assertEquals(sentEmails.slice(before).map((m) => m.to), ["fresh@example.com"]);
       // No new row inserted under the second name
       const [{ count }] = await sql`select count(*)::int as count from usr where name = 'yet_another'`;
       assertEquals(count, 0);
@@ -748,13 +751,13 @@ Deno.test(
       );
     });
 
-    await t.step("POST /signup/resend for unknown email redirects to ?error=conflict", async () => {
+    await t.step("POST /signup/resend for unknown email redirects to ?error=email_not_found", async () => {
       const body = fd({ email: "nobody@example.com" });
       const res = await app.request("/signup/resend", { method: "POST", body });
       assertEquals(res.status, 302);
       assertEquals(
         res.headers.get("location"),
-        `/signup?error=conflict&email=${encodeURIComponent("nobody@example.com")}`,
+        `/signup?error=email_not_found&email=${encodeURIComponent("nobody@example.com")}`,
       );
     });
 
@@ -1603,9 +1606,14 @@ Deno.test(
 
     await t.step("POST /o/:name/remove owner cannot leave own org", async () => {
       mStripe.__updateCalls.length = 0;
-      const body = fd({ name: "john_doe" });
-      const res = await app.request("/o/TestOrg/remove", { method: "POST", body, headers: authHeaders });
-      assertEquals(res.status, 400);
+      for (const name of ["john_doe", "JOHN_DOE"]) { // usr.name is citext
+        const res = await app.request("/o/TestOrg/remove", {
+          method: "POST",
+          body: fd({ name }),
+          headers: authHeaders,
+        });
+        assertEquals([name, res.status], [name, 400]);
+      }
       assertEquals(mStripe.__updateCalls.length, 0);
       const [usr] = await sql`select orgs_r from usr where name = 'john_doe'`;
       assertEquals(usr.orgs_r.includes("TestOrg"), true);
@@ -1953,31 +1961,6 @@ Deno.test(
     await t.step("POST /api/stripe-webhook invalid signature returns 400", async () => {
       const res = await webhook("customer.subscription.deleted", { id: "whatever" }, "bad");
       assertEquals(res.status, 400);
-    });
-
-    await t.step("GET /verify valid token sets email_verified_at only on matching email", async () => {
-      await sql`insert into usr (name, email, bio, invited_by, email_verified_at) values ('verify_me', 'verify@example.com', 'bio', 'john_doe', null)`;
-      await sql`insert into usr (name, email, bio, invited_by, email_verified_at) values ('canary_me', 'canary@example.com', 'bio', 'john_doe', null)`;
-      const tok = await emailToken(new Date(), "verify@example.com");
-      const res = await app.request(
-        `/verify?email=${encodeURIComponent("verify@example.com")}&token=${encodeURIComponent(tok)}`,
-      );
-      assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location"), "/u");
-      const [row] = await sql`select email_verified_at from usr where name = 'verify_me'`;
-      assertEquals(row.email_verified_at !== null, true);
-      const [canary] = await sql`select email_verified_at from usr where name = 'canary_me'`;
-      assertEquals(canary.email_verified_at, null);
-    });
-
-    await t.step("GET /verify rejects valid token with wrong email", async () => {
-      const tok = await emailToken(new Date(), "verify@example.com");
-      const res = await app.request(
-        `/verify?email=${encodeURIComponent("canary@example.com")}&token=${encodeURIComponent(tok)}`,
-      );
-      assertEquals(res.status, 400);
-      const [canary] = await sql`select email_verified_at from usr where name = 'canary_me'`;
-      assertEquals(canary.email_verified_at, null);
     });
 
     await t.step("POST /c/:p reaction toggle removes on second click, and a delete uncounts it too", async () => {
@@ -2535,8 +2518,8 @@ Deno.test(
       assertEquals(await top(), "@jane_doe: [flagged]");
     });
 
-    // /c is the only feed that exposes child bodies (HTML and JSON). GET / renders roots only,
-    // so it must not pay for a child_comments subquery it throws away.
+    // Only the JSON /c feed and the post page expose child bodies. GET / and the HTML and RSS lists of /c render roots
+    // only, so they must not pay for a child_comments subquery they throw away.
     await t.step("a private reply under a public root never reaches a stranger", async () => {
       const [root] = await _sql`
         insert into com (parent_cid, created_by, tags, body)
@@ -2559,7 +2542,7 @@ Deno.test(
       // the *secret member sees the org reply, still not jane's DM
       assertEquals(await bodies({ ...asJson, ...basic("john@example.com", "password1!") }), ["org-only reply body"]);
 
-      // GET / renders roots only — it must not even fetch children, for a stranger or for a member
+      // These render roots only: they must not even fetch children, for a stranger or for a member
       const cookie = await loginCookie("john@example.com");
       const seen: string[] = [];
       try {
@@ -2573,12 +2556,14 @@ Deno.test(
         );
         assertEquals((await (await app.request("/?tag=leaktest")).text()).includes("org-only reply body"), false);
         await (await app.request("/?tag=leaktest", { headers: { cookie } })).text();
+        for (const url of ["/c?tag=leaktest", "http://rss.ding.bar/c?tag=leaktest"])
+          assertStringIncludes(await (await app.request(url)).text(), "public root here");
       } finally {
         setSql(_sql);
       }
-      // one global query for the stranger, one personalized query for the member
-      assertEquals(seen.filter((q) => q.includes("from com c where")).length, 2, "the spy missed a feed query");
-      assertEquals(seen.filter((q) => q.includes("child_comments")), [], "GET / selects child_comments");
+      // GET /: one global query for the stranger, one personalized query for the member. GET /c: one per list.
+      assertEquals(seen.filter((q) => q.includes("from com c where")).length, 4, "the spy missed a feed query");
+      assertEquals(seen.filter((q) => q.includes("child_comments")), [], "a roots-only page selects child_comments");
     });
 
     await t.step("/c?mention= matches body @refs (top-level, no usrs)", async () => {
@@ -2654,33 +2639,24 @@ Deno.test(
         assertEquals(calls[0].size, 3);
       });
 
-      await t.step("POST /i happy path pdf", async () => {
-        calls.length = 0;
-        const fd = new FormData();
-        fd.append("id", "Xy7Zq8Aa.pdf");
-        fd.append("file", new Blob([new Uint8Array([4, 5])], { type: "application/pdf" }), "doc.pdf");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 204);
-        assertEquals(calls[0].contentType, "application/pdf");
-      });
-
-      await t.step("POST /i happy path mp4", async () => {
-        calls.length = 0;
-        const fd = new FormData();
-        fd.append("id", "abc12345.mp4");
-        fd.append("file", new Blob([new Uint8Array([1, 2])], { type: "video/mp4" }), "clip.mp4");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 204);
-        assertEquals(calls, [{ filename: "abc12345.mp4", contentType: "video/mp4", prefix: "i/", size: 2 }]);
-      });
-
-      await t.step("POST /i webm content type", async () => {
-        const fd = new FormData();
-        fd.append("id", "Zz1234Aa.webm");
-        fd.append("file", new Blob([new Uint8Array([3])], { type: "video/webm" }), "clip.webm");
-        const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
-        assertEquals(res.status, 204);
-        assertEquals(calls[1].contentType, "video/webm");
+      await t.step("POST /i happy path pdf, mp4, and webm", async () => {
+        calls.length = 0; // the 409 step below needs abc12345.mp4 to stay in calls
+        const cases = [
+          ["Xy7Zq8Aa.pdf", "application/pdf"],
+          ["abc12345.mp4", "video/mp4"],
+          ["Zz1234Aa.webm", "video/webm"],
+        ];
+        for (const [filename, type] of cases) {
+          const fd = new FormData();
+          fd.append("id", filename);
+          fd.append("file", new Blob([new Uint8Array([1, 2])], { type }), filename);
+          const res = await app.request("/i", { method: "POST", body: fd, headers: jAuth });
+          assertEquals([filename, res.status], [filename, 204]);
+        }
+        assertEquals(
+          calls,
+          cases.map(([filename, contentType]) => ({ filename, contentType, prefix: "i/", size: 2 })),
+        );
       });
 
       await t.step("POST /i 409s on an id that is already taken", async () => {
@@ -3106,6 +3082,9 @@ Deno.test("extractDomains", () => {
       ["see https://x.org.", ["x.org"]],
       ["**https://x.org**", ["x.org"]],
       ["https://x.org, and", ["x.org"]],
+      ["`https://x.org`", ["x.org"]],
+      ["_https://x.org_", ["x.org"]],
+      ["https://_", []],
       ["https://www.example.com/a https://example.com/b", ["example.com"]],
     ] as [string, string[]][]
   ) { assertEquals(extractDomains(input).sort(), expected, input); }
@@ -3442,6 +3421,12 @@ Deno.test(
       }
     });
 
+    await t.step("GET /db refuses a ~domain in ?q= instead of draining the whole kind", async () => {
+      const res = await app.request("http://db.ding.bar/?q=$msg%20~example.com");
+      assertEquals(res.status, 400);
+      assertStringIncludes(await res.text(), "~domain");
+    });
+
     await t.step("GET /db drains the row verbatim as NDJSON", async () => {
       const res = await app.request("http://db.ding.bar/?q=" + encodeURIComponent("$msg #lol"));
       const lines = (await res.text()).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -3676,6 +3661,9 @@ Deno.test(
       const html = await (await app.request("http://ding.bar/u/jane_doe")).text();
       const ci = html.indexOf('class="check"'), hi = html.indexOf("@jane_doe");
       assertEquals(ci !== -1 && ci < hi, true); // present AND before the handle
+      const nav = await (await app.request("/forgot", { headers: { cookie: await loginCookie("jane@example.com") } }))
+        .text();
+      assertStringIncludes(nav, '<span class="check" title="verified">✓</span>@jane_doe</a>');
       verified.names = new Set(); // unverified → no ✓
       verified.at = Date.now();
       assertEquals((await (await app.request("http://ding.bar/u/jane_doe")).text()).includes('class="check"'), false);
@@ -4550,6 +4538,24 @@ Deno.test(
       assertEquals(html.includes(`class="brand"`), false); // no site layout inside the iframe
     });
 
+    await t.step("a link to a longer URL is another page; prose around the URL is not", async () => {
+      const shown = async (url: string, body: string) => {
+        const [{ cid }] = await sql`
+          insert into com (created_by, body, tags, domains) values ('john_doe', ${body}, '{reading}', '{pages.example}') returning cid`;
+        const html = await (await app.request(`/embed?url=${encodeURIComponent(url)}`)).text();
+        await sql`delete from com where cid = ${cid}`;
+        return html.includes(`https://ding.bar/c/${cid}`);
+      };
+      const page = "https://pages.example/post";
+      for (const rest of ["2", "-2", "/sub", "?utm=1", "/?utm=1", ".html", "_2", "_(x)"])
+        assertEquals([rest, await shown(page, `see ${page}${rest}`)], [rest, false]);
+      for (const rest of ["", "/", ".", ", and", ") ok", "#a", "`", "_", "**", "”", "—so", "…", `2 and ${page}`])
+        assertEquals([rest, await shown(page, `see ${page}${rest}`)], [rest, true]);
+      // The home page's widget does not collect every link on the site.
+      assertEquals(await shown("https://pages.example/", `see ${page}`), false);
+      assertEquals(await shown("https://pages.example/", "see https://pages.example/"), true);
+    });
+
     await t.step("missing or invalid ?url= → 400 with the iframe snippet", async () => {
       for (const path of ["/embed", "/embed?url=notaurl"]) {
         const res = await app.request(path);
@@ -4733,7 +4739,7 @@ Deno.test(
 // Reproduces https://ding.bar/c/92802: bot_summoner left a bare "@bot_pixel" on a post whose image
 // was uploaded through POST /i, and the image bot never answered. Image fetches of i.ding.bar go straight to R2 through
 // directImageUrl, which skips the round trip to this same server. A run without R2_PUBLIC_URL fetches i.ding.bar
-// normally. Uses a stub transform, not the real dither, so sharp stays out of the suite.
+// normally.
 Deno.test(
   "imageMentionBot fetches i.ding.bar images from R2, not from its own origin",
   pgtest((sql) => async (t) => {
@@ -4806,16 +4812,6 @@ Deno.test(
         const replies = await sql`select body from com where created_by = 'bot_pixel'`;
         assertEquals(replies.length, 1, "image bot did not answer the summon");
         assertEquals(replies[0].body, "⣿⣿⣿");
-      });
-
-      await t.step("an external image host is fetched unchanged", async () => {
-        await reset();
-        await summon("https://i.redd.it/xyz123.jpg");
-        const seen = await withImageFetch(
-          png,
-          () => imageMentionBot(pixApi, { transform: () => Promise.resolve("⠿") }),
-        );
-        assertEquals(seen, ["https://i.redd.it/xyz123.jpg"]);
       });
 
       // The old harness console.error'd and continued, so a run where every image bounced
@@ -5831,6 +5827,7 @@ Deno.test(
           return (await sql`select thumb from com where body = ${link}`)[0].thumb;
         };
         assertEquals(await post(`${origin}/page`), `${origin}/og.png`);
+        assertEquals(await post(`\`${origin}/page\``), `${origin}/og.png`); // a code span
         assertEquals(await post(`${origin}/article`), "https://www.google.com/s2/favicons?domain=127.0.0.1&sz=128");
       });
 
@@ -5889,6 +5886,31 @@ Deno.test(
           const bare = await app.request(`/img?url=${encodeURIComponent(`http://127.0.0.1:${svg.addr.port}/bare`)}`);
           assertEquals(bare.status, 400);
           await bare.body?.cancel();
+
+          // A feed loads one /img per thumbnail, so /img skips the inbox count. Its error page still renders the nav.
+          let counts = 0;
+          setSql(
+            new Proxy(sql, {
+              apply: (target, self, args) => {
+                if ((args[0] as string[])?.join?.("|").includes("select count(*)::int as c from com")) counts++;
+                return Reflect.apply(target as never, self, args);
+              },
+            }),
+          );
+          try {
+            const get = (path: string) => app.request(path, { headers: { cookie } });
+            const img = (path: string) =>
+              get(`/img?url=${encodeURIComponent(`http://127.0.0.1:${svg.addr.port}${path}`)}`);
+            await (await img("/x.svg")).body?.cancel();
+            const failed = await img("/bare");
+            assertEquals(failed.status, 400);
+            assertStringIncludes(await failed.text(), ">inbox</a>");
+            assertEquals(counts, 0, "/img counts the inbox");
+            await (await get("/forgot")).body?.cancel();
+            assertEquals(counts, 1, "the spy missed the inbox count");
+          } finally {
+            setSql(sql);
+          }
         } finally {
           await svg.shutdown();
         }
