@@ -111,6 +111,34 @@ Deno.test("atomTitleLink reads a rel without quotes", () => {
   );
 });
 
+Deno.test("elements unwraps CDATA; a stylesheet link is not the entry's link", () => {
+  assertEquals(elements("category", "<category><![CDATA[cs.AI]]></category><category>cs.PL</category>"), [
+    "cs.AI",
+    "cs.PL",
+  ]);
+  assertEquals(
+    atomTitleLink(
+      '<link rel="alternate stylesheet" href="https://a.example/x"/><link rel="alternate" href="https://a.example/1"/>',
+    )
+      .link,
+    "https://a.example/1",
+  );
+});
+
+Deno.test("rssBot: a feed that changed from RSS to Atom, or back, throws", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (url) =>
+    Promise.resolve(
+      new Response(/bubbles|kagi/.test(String(url)) ? "<rss><item></item></rss>" : "<feed><entry></entry></feed>"),
+    );
+  try {
+    for (const bot of [hn, ooh, bubbles, smallweb])
+      await assertRejects(() => bot(fakeApi([])), Error, "expected at least 1 item");
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
 Deno.test("a feed of tags that never close is parsed in linear time", () => {
   const t0 = performance.now();
   for (const tag of ["<item>", "<title>", "<link ", "<link>", "<link/>", "<pubDate>", "<updated>", "<name>", "<"]) {

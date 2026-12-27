@@ -27,11 +27,11 @@ const LOW_SIGNAL_TITLE = /^(mastodon post|note|micropost|untitled)\b|^\d{4}-\d{2
 
 const parseItems = (xml: string, b: Blog): Item[] => {
   const out: Item[] = [];
-  const parsed = [
-    ...elements("entry", xml).map((x) => ({ ...atomTitleLink(x), pub: extractPubDate(x) })),
-    ...elements("item", xml).map((x) => ({ ...parseTitleLinkComments(x), pub: extractPubDate(x) })),
-  ];
-  for (const { title, link, pub } of parsed) {
+  // The first tag tells the format. A post about feeds can hold the other tag in its text.
+  const atom = /<(item|entry)[\s>]/i.exec(xml)?.[1].toLowerCase() === "entry";
+  for (const x of elements(atom ? "entry" : "item", xml)) {
+    const { title, link } = atom ? atomTitleLink(x) : parseTitleLinkComments(x);
+    const pub = extractPubDate(x);
     if (!title || !link || !pub) continue;
     const pubDate = new Date(pub);
     if (isNaN(+pubDate)) continue;

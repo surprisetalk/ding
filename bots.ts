@@ -247,21 +247,20 @@ export const decodeEntities = (s: string) => {
   return s;
 };
 
-// The content of each element with this name. `tag` is a regex source, such as "item|entry". It splits at the closing
+// The content of each element with this name. `tag` is a regex source, such as "pubDate|published". It splits at the closing
 // tags, because <tag>[\s\S]*?</tag> is quadratic on tags that never close, and a feed may be 10 MB. A bot runs inside the
 // server, so that one feed stops every page. A self-closing tag, as in <link href="…"/>, has no content.
-export const elements = (tag: string, xml: string): string[] =>
-  xml.split(new RegExp(`</(?:${tag})>`, "i")).slice(0, -1).flatMap((part) => {
-    const open = new RegExp(`<(?:${tag})(?:\\s[^<>]*)?(?<!/)>`, "i").exec(part);
-    return open ? [part.slice(open.index + open[0].length)] : [];
+// NOTE: A raw < in an attribute hides its element. XML forbids it there. Alternative: read quoted values. A quote that
+// never closes makes that quadratic again.
+export const elements = (tag: string, xml: string): string[] => {
+  const openRe = new RegExp(`<(?:${tag})(?:\\s[^<>]*)?(?<!/)>`, "i");
+  return xml.split(new RegExp(`</(?:${tag})>`, "i")).slice(0, -1).flatMap((part) => {
+    const open = openRe.exec(part);
+    return open ? [part.slice(open.index + open[0].length).replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1")] : [];
   });
+};
 
-// The text of an element, plain or CDATA.
-export const tagText = (tag: string, xml: string) =>
-  decodeEntities(
-    (elements(tag, xml)[0] ?? "")
-      .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1"),
-  ).trim();
+export const tagText = (tag: string, xml: string) => decodeEntities(elements(tag, xml)[0] ?? "").trim();
 
 // Dedup reads the URLs in past posts up to the first space, so a link that holds one is posted with it encoded.
 const encodeSpaces = (url: string) => url.trim().replace(/\s/g, encodeURIComponent);
@@ -272,7 +271,8 @@ export const atomTitleLink = (entry: string) => ({
   link: encodeSpaces(decodeEntities(firstMatch(
     /href=["']([^"']+)["']/,
     [...entry.matchAll(/<link\s([^<>]*)>/g)].map((x) => x[1])
-      .find((a) => /href=/.test(a) && (!/(^|\s)rel=/.test(a) || /(^|\s)rel=["']?alternate(?![\w-])/i.test(a))) ?? "",
+      .find((a) => /href=/.test(a) && (!/(^|\s)rel=/.test(a) || /(^|\s)rel=(["']?)alternate\2(?=[\s/]|$)/i.test(a))) ??
+      "",
   ))),
 });
 
@@ -469,6 +469,7 @@ export const extractPubDate = (itemXml: string): string | null =>
 
 export async function rssBot(api: Api, opts: {
   feedUrl: string;
+  itemTag?: string; // "entry" in Atom
   parseItem: (xml: string) => FeedItem | null;
   max?: number;
 }) {
@@ -476,7 +477,7 @@ export async function rssBot(api: Api, opts: {
   // against runaway re-posts, but a stale URL can still resurface with a fresh pubDate
   // (HN front-page churn, etc.) so dedup must be wider than the cutoff.
   const xml = await fetchFeedText(opts.feedUrl, BOT_UA, "*/*", 15_000);
-  const rawItems = elements("item|entry", xml);
+  const rawItems = elements(opts.itemTag ?? "item", xml);
   if (!rawItems.length) {
     throw new Error(
       `rssBot: expected at least 1 item from ${opts.feedUrl}, received none in ${

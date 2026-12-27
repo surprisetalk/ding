@@ -3,6 +3,7 @@ import { type Api, atomTitleLink, elements, firstMatch as m, rssBot, tagText } f
 export default (api: Api) =>
   rssBot(api, {
     feedUrl: "https://bubbles.town/feed",
+    itemTag: "entry",
     parseItem: (x) => {
       const { title, link } = atomTitleLink(x);
       if (!title || !link) return null;
