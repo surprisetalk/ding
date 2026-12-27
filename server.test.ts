@@ -1001,6 +1001,12 @@ Deno.test(
     });
 
     await t.step("GET /u with valid credentials", async () => {
+      const saved = await app.request("http://api.ding.bar/u", {
+        method: "POST",
+        headers: basic("john@example.com", "password1!"),
+        body: fd({ bio: "sample bio" }),
+      });
+      assertEquals(saved.status, 204);
       const res = await app.request("/u", { headers: basic("john@example.com", "password1!") });
       assertEquals(res.status, 200);
       assertStringIncludes(await res.text(), `action="/logout"`); // the login form is a 200 too
@@ -5850,7 +5856,9 @@ Deno.test(
     await t.step("a link to a longer URL is another page; prose around the URL is not", async () => {
       const shown = async (url: string, body: string) => {
         const [{ cid }] = await sql`
-          insert into com (created_by, body, tags, domains) values ('john_doe', ${body}, '{reading}', '{pages.example}') returning cid`;
+          insert into com (created_by, body, tags, domains) values ('john_doe', ${body}, '{reading}', ${
+          extractDomains(body)
+        }) returning cid`;
         const html = await (await app.request(`/embed?url=${encodeURIComponent(url)}`)).text();
         await sql`delete from com where cid = ${cid}`;
         return html.includes(`https://ding.bar/c/${cid}`);
@@ -5899,6 +5907,8 @@ Deno.test(
       // The home page's widget does not collect every link on the site.
       assertEquals(await shown("https://pages.example/", `see ${page}`), false);
       assertEquals(await shown("https://pages.example/", "see https://pages.example/"), true);
+      // The post is stored under dot.example, so the read must drop the dot too.
+      assertEquals(await shown("https://dot.example./a", "see https://dot.example./a"), true);
     });
 
     await t.step("missing or invalid ?url= → 400 with the iframe snippet", async () => {

@@ -140,10 +140,10 @@ const extractMentions = (b: string) => [
   ),
 ];
 
-// `com.domains` holds bare lowercase hostnames with `www.` stripped, so every path that
+// `com.domains` holds bare lowercase hostnames with `www.` and a final dot stripped, so every path that
 // compares against it — the ?www= filter, a ~domain pref — must speak the same form or it
 // silently matches nothing. normHost is that single definition; HOST_RE is what it accepts.
-const normHost = (h: string) => h.trim().toLowerCase().replace(/^www\./, "");
+const normHost = (h: string) => h.trim().toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
 // NOTE: The hosts of the links that formatBody renders, so a ~domain page lists only posts that link there.
@@ -151,7 +151,7 @@ const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)
 export const extractDomains = (b: string): string[] => {
   const hrefs: string[] = [];
   formatBody(b, hrefs);
-  const hosts = hrefs.map((href) => normHost(URL.parse(href)?.hostname.replace(/\.$/, "") ?? ""));
+  const hosts = hrefs.map((href) => normHost(URL.parse(href)?.hostname ?? ""));
   return [...new Set(hosts.filter((h) => HOST_RE.test(h) || h.startsWith("[")))];
 };
 
@@ -1637,9 +1637,7 @@ const inSeatTurn = async <T,>(org: string, f: () => Promise<T>): Promise<T> => {
 
 const authed = some(
   createMiddleware<{ Variables: { name: string } }>(async (c, next) => {
-    const n = await getSignedCookie(c, cookieSecret, "name");
-    if (!n) throw new HTTPException(401);
-    c.set("name", n);
+    if (!c.get("name")) throw new HTTPException(401); // the "*" middleware sets it from the signed cookie
     await next();
   }),
   basicAuth({
@@ -1796,7 +1794,7 @@ const checkPassword = async (c: Context, who: Frag, password: string) => {
   }
 };
 
-// Public POST /db ingest rate limits (in-memory, per-isolate like postRate — tune for prod).
+// db.ding.bar ingest rate limits (in-memory, per-isolate like postRate — tune for prod).
 // `ip` bounds a single source (incl. sybil key-minting + verify-CPU); `key` bounds per-identity
 // DHT bloat. Per-pubkey alone is sybil-bypassable (keys are free) — a future "require a checkmark
 // to gossip" closes that. Limits live on the object so they're tunable / overridable in tests.
@@ -3406,7 +3404,7 @@ app.post("/u", authed, async (c) => {
     data.bio ?? null
   }::text, bio), pref_weight = coalesce(${w}::real, pref_weight)
     where name = ${c.get("name")!}`;
-  return c.redirect("/u");
+  return ok(c);
 });
 
 app.get("/n", authed, async (c) => {
@@ -4268,14 +4266,15 @@ app.post("/p", async (c) => {
     });
   }
   const kind = picked[0];
-  let val = kind === "www" ? normHost(l.www[0]) : l[kind][0];
+  let val = l[kind][0];
   if (!val) throw new HTTPException(400, { message: `"${raw}" has a sigil but no label after it.` });
 
   // ~domain has a closed vocabulary — extractDomains only ever produces bare hostnames — so
   // anything else is a pref that could never match a post. #tag is free-form by design.
+  if (kind === "www") val = normHost(val);
   if (kind === "www" && !HOST_RE.test(val)) {
     throw new HTTPException(400, {
-      message: `~${val} is not a hostname. Use the bare host, e.g. ~arxiv.org — not a URL, path, or scheme.`,
+      message: `${raw} is not a hostname. Use the bare host, e.g. ~arxiv.org — not a URL, path, or scheme.`,
     });
   }
 
@@ -5034,7 +5033,7 @@ const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
   },
   {
     cond: "The dht ingested a row in the past 24h.",
-    fix: "no signed row arrived: check `journalctl -u ding` on pc for POST /db errors and bots/checkmark.ts",
+    fix: "no signed row arrived: check `journalctl -u ding` on pc for 'dht ingest drop' and 'checkmark:' lines",
     // Newest row by the seq index. count(*) would scan the whole log.
     grade: async () => {
       const [row] = await sql<{ age: number }[]>`
