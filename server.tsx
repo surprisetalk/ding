@@ -288,6 +288,8 @@ const deriveBody = async (body: string, isRoot: boolean) => {
 const NAME_PATTERN = "^[0-9a-zA-Z_]{4,32}$";
 const NAME_RE = new RegExp(NAME_PATTERN);
 
+// Every reader of a feed renders each label of a post as a link.
+const MAX_LABELS = 100;
 const SYM: Record<string, string> = Object.fromEntries(Object.entries(PFX).map(([sym, k]) => [k, sym]));
 
 export const decodeLabels = (p: URLSearchParams) => {
@@ -531,6 +533,14 @@ const ingestMsg = async (
   const tags = (payload.tags as string[]) ?? [];
   const orgs = (payload.orgs as string[]) ?? [];
   const usrs = (payload.usrs as string[]) ?? [];
+  const labelCount = tags.length + orgs.length + usrs.length;
+  if (kind === "msg" && labelCount > MAX_LABELS) {
+    throw new DhtReject(
+      `row ${
+        k.slice(0, 8)
+      }…: expected at most ${MAX_LABELS} labels, received ${labelCount}. fix: remove some tags, orgs or usrs.`,
+    );
+  }
   const target = (payload.target as string) ?? (payload.subject as string) ?? null;
   if (kind === "msg") {
     // Private *org / @recipients are ids (names aren't key-bound, so couldn't be auth-gated).
@@ -1180,11 +1190,7 @@ const ActiveFilters = ({
       <div class="active-filters">
         {f.map((x) => {
           const n = new URLSearchParams(params);
-          n.delete(x.param);
-          params
-            .getAll(x.param)
-            .filter((v) => v !== x.value)
-            .forEach((v) => n.append(x.param, v));
+          n.delete(x.param, x.value);
           n.delete("p");
           return (
             <a
@@ -1974,6 +1980,15 @@ app.use("*", async (c, next) => {
   if (aiBotRe.test(ua)) return c.text("Forbidden", 403);
   if (url.searchParams.getAll("tag").length > 3)
     throw new HTTPException(400, { message: "Too many tags. Use 3 or fewer." });
+  // NOTE: ActiveFilters links each filter to the rest of the query, so its cost is the square of their count. Alternative:
+  // show the first few pills. The page then hides a filter that still applies.
+  const filters = ["org", "usr", "www", "mention"].reduce((n, k) => n + url.searchParams.getAll(k).length, 0);
+  if (filters > 10) {
+    throw new HTTPException(400, {
+      message:
+        `Too many filters in the URL. expected: at most 10 *orgs, @users, ~domains and mentions. received: ${filters}. fix: remove some.`,
+    });
+  }
   if (url.search && botRe.test(ua)) return c.text("Forbidden", 403);
   const n = await getSignedCookie(c, cookieSecret, "name");
   if (n) c.set("name", n);
@@ -3815,14 +3830,13 @@ const createPost = async (
     created_by: string;
     prm_parent: number | null;
     prm_hash: string | null;
-    domains: string[];
   };
   let prm: Prm | undefined;
 
   if (pid) {
     [prm] = await sql<
       Prm[]
-    >`select tags, orgs, usrs, created_by, parent_cid as prm_parent, hash as prm_hash, domains from com where cid = ${pid}`;
+    >`select tags, orgs, usrs, created_by, parent_cid as prm_parent, hash as prm_hash from com where cid = ${pid}`;
     if (!prm) throw new HTTPException(404, { message: "Parent post not found." });
     if (
       !prm.orgs.every((t) => usr.orgs_r.includes(t)) ||
@@ -3870,6 +3884,13 @@ const createPost = async (
           `This post has no #tag or @user. expected: at least one #tag or @user (an *org post needs a #tag too). received: labels ${
             JSON.stringify(opts.labels ?? "")
           }. fix: add a #tag.`,
+      });
+    }
+    const count = l.tag.length + l.org.length + l.usr.length;
+    if (count > MAX_LABELS) {
+      throw new HTTPException(400, {
+        message:
+          `This post has too many labels. expected: at most ${MAX_LABELS} #tags, *orgs and @users. received: ${count}. source: the labels. fix: remove some.`,
       });
     }
     // com_tags_idx refuses only a #tag of about 2,700 bytes, and its error names the index, not the #tag.
@@ -4406,20 +4427,25 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
 
 app.get("/img", async (c) => {
   const url = c.req.query("url");
-  if (!url) throw new HTTPException(400, { message: "missing ?url=" });
-  if (!/^https?:\/\//.test(url))
-    throw new HTTPException(400, { message: "invalid url" });
-  const res = await fetchPublic(url, { headers: { "User-Agent": "ding/1.0" }, signal: AbortSignal.timeout(5000) })
-    .catch((e) => {
-      // The detail goes to the log only: the response must not tell a caller which hosts and ports answer.
-      console.error(`/img ${url}: ${e instanceof Error ? e.message : e}`);
-      throw new HTTPException(502, {
-        message: "could not fetch that image. expected: a public http or https image. fix: check the link.",
-      });
+  if (!url || !/^https?:\/\//.test(url)) {
+    throw new HTTPException(400, {
+      message: `GET /img ?url=: expected an http or https image URL, received ${
+        url ? JSON.stringify(url.slice(0, 80)) : "none"
+      }. fix: pass ?url=https://...`,
     });
+  }
+  // The detail goes to the log only: the response must not tell a caller which hosts and ports answer.
+  const refuse = (why: string): never => {
+    console.error(`/img ${url}: ${why}`);
+    throw new HTTPException(502, {
+      message: "could not fetch that image. expected: a public http or https image. fix: check the link.",
+    });
+  };
+  const res = await fetchPublic(url, { headers: { "User-Agent": "ding/1.0" }, signal: AbortSignal.timeout(5000) })
+    .catch((e) => refuse(e instanceof Error ? e.message : e));
   if (!res.ok) {
     await res.body?.cancel();
-    throw new HTTPException(502, { message: `upstream ${res.status}` });
+    refuse(`HTTP ${res.status}`);
   }
   const ct = res.headers.get("content-type") ?? "";
   if (!ct.startsWith("image/")) {
@@ -4461,7 +4487,8 @@ app.get("/embed", async (c) => {
               </body>
       </html>
     `;
-  const url = (c.req.query("url") || "").trim().replace(/\/+$/, "");
+  // The lookbehind keeps this linear: /\/+$/ alone is quadratic in a run of slashes that does not end the string.
+  const url = (c.req.query("url") || "").trim().replace(/(?<!\/)\/+$/, "");
   let domain: string;
   try {
     if (!/^https?:\/\//.test(url)) throw new Error("not http(s)");

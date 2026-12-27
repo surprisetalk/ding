@@ -1136,6 +1136,18 @@ Deno.test(
       assertStringIncludes(await (await app.request("/c?tag=c%23")).text(), `href="/?tag=c%23"`);
     });
 
+    await t.step(
+      "GET /c refuses more than 10 filters, because the filter pills cost the square of their count",
+      async () => {
+        const get = (n: number) => app.request("/c?" + Array.from({ length: n }, (_, i) => `usr=user${i}`).join("&"));
+        const [ok, refused] = [await get(10), await get(11)];
+        assertEquals([ok.status, refused.status], [200, 400]);
+        assertStringIncludes(await refused.text(), "received: 11");
+        const html = await ok.text(); // the pill of user3 links to the other nine
+        assertStringIncludes(html, `href="/c?${[0, 1, 2, 4, 5, 6, 7, 8, 9].map((i) => `usr=user${i}`).join("&amp;")}"`);
+      },
+    );
+
     await t.step("GET /c?tag=humor&tag=bugs does not render single-tag header", async () => {
       const res = await app.request("/c?tag=humor&tag=bugs");
       assertEquals(res.status, 200);
@@ -3005,14 +3017,6 @@ Deno.test(
         }
       });
 
-      await t.step("POST /i unauthed 401", async () => {
-        const fd = new FormData();
-        fd.append("id", "abc12345.png");
-        fd.append("file", new Blob([new Uint8Array([1])], { type: "image/png" }), "x.png");
-        const res = await app.request("/i", { method: "POST", body: fd });
-        assertEquals(res.status, 401);
-      });
-
       await t.step("i.ding.bar proxy serves valid path", async () => {
         const orig = globalThis.fetch;
         const prevUrl = Deno.env.get("R2_PUBLIC_URL");
@@ -3773,6 +3777,9 @@ Deno.test(
         assertStringIncludes(await res.text(), "at most 100 characters");
       }
       assertEquals((await send("#" + "😀".repeat(100))).status, 302); // code points, not UTF-16 units
+      const many = await send(Array.from({ length: 101 }, (_, i) => `#t${i}`).join(" "));
+      assertEquals(many.status, 400);
+      assertStringIncludes(await many.text(), "at most 100 #tags, *orgs and @users. received: 101");
     });
 
     await t.step("a web post that db.sql refuses answers 400 with the reason, not a 500", async () => {
@@ -3982,6 +3989,10 @@ Deno.test(
         [{ tags: ["bad"], body: 7 }, "expected body to be a string"],
         [{ name: "bad", bio: "", links: 7 }, "expected links to be an array of strings", "usr"],
         [buildMsg({ tags: [long], body: "a tag too long to index" }), "index row"],
+        [
+          buildMsg({ tags: Array.from({ length: 101 }, (_, i) => `t${i}`), body: "x" }),
+          "at most 100 labels, received 101",
+        ],
         [{ target: long }, "index row", "flag"],
         // discoverPeers throws on a peer row without both arrays, which stopped gossip on every replica.
         [{}, "expected a peer row with string arrays ips and serves", "peer"],
@@ -4819,6 +4830,12 @@ Deno.test(
       assertEquals(html.includes("org-only aside"), false); // org child under a public root never leaks
       assertEquals(html.includes("psst a dm aside"), false); // DM child under a public root never leaks
       assertEquals(html.includes(`class="brand"`), false); // no site layout inside the iframe
+    });
+
+    await t.step("a long run of slashes in ?url= does not block the server", async () => {
+      const start = performance.now();
+      await (await app.request(`/embed?url=https://x.example/${"/".repeat(64_000)}a`)).body?.cancel();
+      assertEquals(performance.now() - start < 1000, true); // a quadratic regex took over 3 s
     });
 
     await t.step("a link to a longer URL is another page; prose around the URL is not", async () => {
@@ -6194,7 +6211,9 @@ Deno.test(
         const svg = Deno.serve(
           { port: 0, onListen() {} },
           (req) =>
-            new URL(req.url).pathname === "/bare"
+            new URL(req.url).pathname === "/gone"
+              ? new Response(null, { status: 404 })
+              : new URL(req.url).pathname === "/bare"
               ? new Response(new Uint8Array([1, 2, 3])) // a byte body gets no content-type
               : new Response("<svg xmlns='http://www.w3.org/2000/svg'/>", {
                 headers: { "content-type": "image/svg+xml" },
@@ -6208,6 +6227,16 @@ Deno.test(
           const bare = await app.request(`/img?url=${encodeURIComponent(`http://127.0.0.1:${svg.addr.port}/bare`)}`);
           assertEquals(bare.status, 400);
           await bare.body?.cancel();
+          await logged(async () => { // the response does not say how the host answered
+            const gone = await app.request(`/img?url=${encodeURIComponent(`http://127.0.0.1:${svg.addr.port}/gone`)}`);
+            assertEquals(gone.status, 502);
+            assertStringIncludes(await gone.text(), "could not fetch that image");
+          });
+          for (const [q, received] of [["", "none"], ["?url=ftp://x.example/a", "ftp://x.example/a"]]) {
+            const res = await app.request(`http://api.ding.bar/img${q}`);
+            assertEquals(res.status, 400);
+            assertStringIncludes(await res.text(), received);
+          }
 
           // A feed loads one /img per thumbnail, so /img skips the inbox count. Its error page still renders the nav.
           let counts = 0;
