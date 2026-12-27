@@ -1258,7 +1258,7 @@ type BodyNode = any;
 // A markdown link's URL runs to the ")" that balances its parentheses, or else to the first ")".
 // The lookahead fails a URL without a ")" in one scan, so a body of "[" costs no more than its labels do.
 const INLINE_RE = new RegExp(
-  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))/
+  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\[\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))/
     .source +
     `|(${BARE_URL.source})`,
   "gu",

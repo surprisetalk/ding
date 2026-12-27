@@ -3495,6 +3495,14 @@ const linkedHosts = (body: string): string[] =>
     ),
   ].sort();
 
+// Each "[" once scanned the rest of the line for its "]", so 30 such replies held their page for seconds.
+Deno.test("formatBody: a body of open brackets costs no more than other text", () => {
+  const t = performance.now();
+  for (let i = 0; i < 30; i++) formatBody("https://x.org—" + "[".repeat(4080));
+  const ms = performance.now() - t;
+  assertEquals(ms < 1000, true, `expected 30 bodies in under 1000 ms, received ${Math.round(ms)} ms`);
+});
+
 Deno.test("extractDomains: the hosts of the links that formatBody renders", () => {
   for (
     const [input, expected] of [
