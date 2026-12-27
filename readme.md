@@ -31,7 +31,8 @@ https -a you@x.org:pw api.ding.bar/n
 ## content negotiation
 
 - `api.ding.bar` or `Accept: application/json` returns JSON.
-- `rss.ding.bar` or `Accept: application/xml` returns RSS/XML.
+- `rss.ding.bar` or `Accept: application/xml` returns RSS/XML. `/c/:cid` is a flat feed of the thread, newest first,
+  with at most `?limit=` items (default 25, at most 100).
 - Default returns HTML.
 
 Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body with `form()`, so a JSON body is a 400.
@@ -39,13 +40,14 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - `POST /c` returns 201 and the `GET /c/:cid` row array on create. It returns 200 `{kind,parent_cid}` for unreact and
   flag.
 - `POST /p` returns 200 `{label,vote,ups}`. `vote: null` means cleared.
+- `POST /invite` returns 204, or 409 for an email that already has an account or a pending invite.
 - No viewer returns 401 `{error}`. `app.onError` turns every `HTTPException` on api into `{error: message}`.
 
 ## authentication
 
 - Signed cookies for browser sessions, `Secure` and `HttpOnly`. A plain-http GET of `ding.bar` gets a 301 to https, by
   the `x-forwarded-proto` header that cloudflared passes on. An https answer carries HSTS for `ding.bar` alone.
-- Basic Auth for API access (bots).
+- Basic Auth for API access (bots) and feed readers. A read with bad Basic credentials is a 401 on every host.
 - `authed` middleware protects private routes. `some()` allows either method.
 - `checkPassword` is the one password check for `POST /login` and Basic Auth. `loginRate` allows 30 wrong passwords per
   `clientIp(c)` in 10 minutes, then a 429. A right password and a login cookie never count. `botApi` checks its own
@@ -199,7 +201,8 @@ An unreadable page prefills the bare link and says that it could not read the pa
 - A thumbnail click copies the image. `client.js` POSTs `url` to `POST /i`. The server fetches through `fetchPublic`,
   takes the extension from `content-type`, draws the id, uploads with `noOverwrite`, and answers the `i.ding.bar` URL.
   On refusal (SVG, over 25 MB, dead or private host) the client adds the original link. Refusals answer one generic
-  line. The detail goes to the log. A copy counts against `postRate`. The button keeps the copy in `data-mirror`.
+  line. The detail goes to the log. The download has 30 s in all. A copy counts against `postRate`. The button keeps the
+  copy in `data-mirror`.
 - The tagger is one Haiku call (`claude()`, 3s, temperature 0) after Readability. It picks only candidates: the top 150
   `stat_tag` tags by `human_posts` (at least 2), the viewer's 50 latest public tags, the 30 tags humans use most on the
   same ~domain, and the viewer's ▲ tags, minus ▼ tags. It drops and logs other words. It never picks `*org` or `@user`.

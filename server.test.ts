@@ -872,11 +872,11 @@ Deno.test(
       const ip = "203.0.113.8";
       for (let i = 0; i < 40; i++) assertEquals((await at(ip, "/n", { headers: good })).status, 200);
       for (let i = 0; i < 5; i++) assertEquals((await login(ip, "password1!")).headers.get("location"), "/u");
-      // Sent together, so a count taken after the check would let all of them through. The three doors share one count.
+      // Sent together, so a count taken after the check would let all of them through. The four doors share one count.
       const tries = await Promise.all(
         Array.from(
           { length: 36 },
-          (_, i) => i % 3 === 0 ? login(ip, "nope") : at(ip, i % 3 === 1 ? "/n" : "/u", { headers: bad }),
+          (_, i) => i % 4 === 0 ? login(ip, "nope") : at(ip, ["/n", "/u", "/c"][i % 4 - 1], { headers: bad }),
         ),
       );
       assertEquals(tries.filter((r) => r.status === 429).length, 6);
@@ -1332,6 +1332,7 @@ Deno.test(
       assertEquals(res.headers.get("content-type")?.includes("xml"), true);
       const body = await res.text();
       assertEquals(body.startsWith("<?xml"), true);
+      assertStringIncludes(body, "<link>https://ding.bar/</link><description>"); // RSS 2.0 requires it
     });
 
     await t.step("RSS drops the characters that XML 1.0 forbids", async () => {
@@ -1364,17 +1365,30 @@ Deno.test(
       },
     );
 
-    await t.step("GET /u/:name JSON hides orgs_r/orgs_w from anonymous and bad credentials", async () => {
-      for (
-        const [who, auth] of [["anonymous", {}], ["bad credentials", basic("john@example.com", "wrong!")]] as const
-      ) {
-        const res = await app.request("/u/john_doe", { headers: { Accept: "application/json", ...auth } });
-        assertEquals(res.status, 200, who);
-        const body = await res.json();
-        assertEquals(body.name, "john_doe", who);
-        assertEquals("orgs_r" in body, false, who);
-        assertEquals("orgs_w" in body, false, who);
+    await t.step("GET /u/:name JSON hides orgs_r/orgs_w from anonymous", async () => {
+      const body = await (await app.request("/u/john_doe", { headers: { Accept: "application/json" } })).json();
+      assertEquals([body.name, "orgs_r" in body, "orgs_w" in body], ["john_doe", false, false]);
+    });
+
+    await t.step("a read with bad Basic credentials is a 401 on every host, not an anonymous page", async () => {
+      const good = basic("john@example.com", "password1!"), bad = basic("john@example.com", "wrong!");
+      const get = (url: string, headers: Record<string, string>, method = "GET") =>
+        app.request(url, { method, headers: { "cf-connecting-ip": "203.0.113.24", ...headers } });
+      for (const host of ["http://api.ding.bar", "http://rss.ding.bar", ""]) {
+        // 355 is a secret post, which john reads.
+        for (const path of ["/c", "/c/301", "/c/355", "/u/john_doe"]) {
+          const res = await get(host + path, bad), text = await res.text();
+          assertEquals([host, path, res.status], [host, path, 401]);
+          assertStringIncludes(text, "expected Basic Auth");
+          if (host) assertStringIncludes(res.headers.get("www-authenticate") ?? "", "Basic");
+          else assertEquals(res.headers.get("cache-control"), "private, no-cache");
+        }
+        assertEquals((await get(`${host}/c`, bad, "HEAD")).status, 401);
+        assertEquals((await get(`${host}/c/355`, good)).status, 200);
       }
+      // A login cookie wins over the header, and a header of another scheme is no credential for a page.
+      assertEquals((await get("/c/355", { ...bad, cookie: await loginCookie("john@example.com") })).status, 200);
+      assertEquals((await get("/c", { Authorization: "Bearer abc" })).status, 200);
     });
 
     await t.step("GET /u/:name JSON as owner via Basic Auth exposes orgs_r/orgs_w", async () => {
@@ -2655,8 +2669,46 @@ Deno.test(
         assertEquals(html.split("[deleted by author]").length - 1, 5);
         assertStringIncludes(html, "first survivor");
         assertEquals(html.includes("private answer"), false);
+
+        // The feed of a thread holds what its page shows the same reader, markers and flagged replies included.
+        const [{ cid: flagged }] = await sql`insert into com (parent_cid, created_by, body, tags, c_flags)
+          values (${live}, 'jane_doe', 'flagged words', '{marker}', 3) returning cid`;
+        const both = async (headers: Record<string, string>) => {
+          const get = async (origin: string) => await (await app.request(`${origin}/c/${root}`, { headers })).text();
+          const page = [...(await get("")).matchAll(
+            /class="comment" id="(\d+)">(?:(?!class="comment").)*?<div class="body">(.*?)<\/div>/gs,
+          )].map((m) => [+m[1], m[2].replace(/<[^>]*>/g, "").trim()]);
+          const feed = [...(await get("http://rss.ding.bar")).matchAll(
+            /<item><title>(.*?)<\/title><link>https:\/\/ding\.bar\/c\/(\d+)<\/link>/g,
+          )].map((m) => [+m[2], m[1]]);
+          const byCid = (rows: (string | number)[][]) => rows.sort((a, b) => +a[0] - +b[0]);
+          assertEquals(byCid(feed), byCid([[root, "marker root"], ...page]));
+          return new Map(feed as [number, string][]);
+        };
+        const anon = await both({});
+        assertEquals(
+          [survivor, gone, flagged, answer].map((cid) => anon.get(cid)),
+          ["first survivor", "[deleted by author]", "[flagged]", undefined],
+        );
+        const john = await both(basic("john@example.com", "password1!"));
+        assertEquals([john.get(answer), john.get(flagged)], ["private answer", "[flagged]"]);
+        assertEquals((await both(jane)).get(flagged), "flagged words");
       },
     );
+
+    await t.step("the feed of a long thread holds its newest items, at most ?limit= of them", async () => {
+      const [{ cid }] = await sql`insert into com (created_by, body, tags, created_at)
+        values ('john_doe', 'long root', '{long}', now() - interval '1 day') returning cid`;
+      await sql`insert into com (parent_cid, created_by, body, tags, created_at)
+        select ${cid}, 'jane_doe', 'long ' || i, '{long}', now() - i * interval '1 minute' from generate_series(1, 200) i`;
+      const titles = async (query: string) =>
+        [...(await (await app.request(`http://rss.ding.bar/c/${cid}${query}`)).text()).matchAll(
+          /<item><title>(.*?)<\/title>/g,
+        )].map((m) => m[1]);
+      const newest = Array.from({ length: 100 }, (_, i) => `long ${i + 1}`);
+      assertEquals(await titles(""), newest.slice(0, 25));
+      assertEquals(await titles("?limit=1000"), newest);
+    });
 
     await t.step("POST /c with no or malformed Basic Auth redirects to login", async () => {
       const cases: Record<string, string>[] = [
@@ -4864,7 +4916,9 @@ Deno.test(
       const row = await signRow("msg", nowSec(), buildMsg({ tags: ["infra"], body: "stored later" }), priv, pub);
       await sql`alter table dht rename to dht_away`;
       try {
-        assertEquals((await postDb([row])).status, 500);
+        const res = await postDb([row]), text = await res.text();
+        assertEquals(res.status, 500);
+        assertEquals([text.startsWith("Something broke on our end."), text.includes("<")], [true, false], text);
       } finally {
         await sql`alter table dht_away rename to dht`;
       }
@@ -5738,6 +5792,13 @@ Deno.test(
       assertEquals(res.headers.get("location"), "/u?error=already_invited");
       const hub = await app.request("/u?error=already_invited", { headers: { cookie } });
       assertEquals((await hub.text()).includes("already has an account"), true);
+      const api = await app.request("http://api.ding.bar/invite", {
+        method: "POST",
+        body: fd({ email: "jane@example.com" }),
+        headers: { cookie },
+      });
+      assertEquals(api.status, 409);
+      assertStringIncludes((await api.json()).error, "already has an account");
     });
   }),
 );
@@ -6991,6 +7052,48 @@ Deno.test(
           assertEquals(calls.length, 1);
         } finally {
           r2.uploadToR2 = orig;
+        }
+      });
+
+      await t.step("an image copy whose body takes longer than 5 s still lands", async () => {
+        const started = Promise.withResolvers<void>(), send = Promise.withResolvers<void>();
+        const slow = Deno.serve({ port: 0, onListen() {} }, () =>
+          new Response(
+            new ReadableStream({
+              async start(ctl) {
+                ctl.enqueue(new TextEncoder().encode("first "));
+                started.resolve();
+                await send.promise;
+                try {
+                  ctl.enqueue(new TextEncoder().encode("last"));
+                  ctl.close();
+                } catch { /* the reader is gone */ }
+              },
+            }),
+            { headers: { "content-type": "image/png" } },
+          ));
+        const { timeout } = AbortSignal, orig = r2.uploadToR2, bounds: { ms: number; ctl: AbortController }[] = [];
+        let stored = "";
+        AbortSignal.timeout = (ms) => {
+          const ctl = new AbortController();
+          bounds.push({ ms, ctl });
+          return ctl.signal;
+        };
+        r2.uploadToR2 = (data) => (stored = new TextDecoder().decode(data as Uint8Array), Promise.resolve(""));
+        try {
+          const body = fd({ url: `http://127.0.0.1:${slow.addr.port}/slow.png` });
+          const copy = app.request("/i", { method: "POST", body, headers: { cookie } });
+          await started.promise;
+          assertEquals(bounds.length > 0, true, "the copy has no time bound");
+          bounds.filter((b) => b.ms <= 5000).forEach((b) => b.ctl.abort(new Error("bound")));
+          send.resolve();
+          assertEquals([(await copy).status, stored], [200, "first last"]);
+        } finally {
+          AbortSignal.timeout = timeout;
+          r2.uploadToR2 = orig;
+          postRate.clear();
+          send.resolve();
+          await slow.shutdown();
         }
       });
 

@@ -942,3 +942,11 @@ body.embed {
   margin: 0;
   font-size: var(--text-xs);
 }
+
+/* Only client.js reads these controls. Keep this last: it overrides display rules of the same specificity. */
+@media (scripting: none) {
+  .upload-btn,
+  .share-images {
+    display: none;
+  }
+}

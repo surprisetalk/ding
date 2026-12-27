@@ -1595,9 +1595,18 @@ const basicAuthName = async (c: Context): Promise<string | null> => {
   return usr?.ok ? usr.name : null;
 };
 
-// Optionally-authed viewer: session cookie if present, else Basic auth, else anonymous.
-const viewer = async (c: Context): Promise<string | undefined> =>
-  c.get("name") ?? (await basicAuthName(c)) ?? undefined;
+// Optionally-authed viewer: session cookie if present, else Basic auth, else anonymous. A read with bad Basic
+// credentials is a 401. A write gets undefined, because each write route has its own answer to a stranger.
+const viewer = async (c: Context): Promise<string | undefined> => {
+  const name = c.get("name") ?? (await basicAuthName(c)) ?? undefined;
+  if (!name && /^(GET|HEAD)$/.test(c.req.method) && /^basic /i.test(c.req.header("Authorization") ?? "")) {
+    throw new HTTPException(401, {
+      message: noAuthMsg,
+      res: new Response(noAuthMsg, { headers: { "WWW-Authenticate": 'Basic realm="ding"' } }),
+    });
+  }
+  return name;
+};
 
 const getOrg = async (c: Context) => {
   const [org] = await sql`select * from org where name = ${c.req.param("name") ?? ""}`;
@@ -2271,7 +2280,7 @@ app.onError((err, c) => {
   }
   if (http && h) return err.getResponse();
   if (h === "api") return c.json({ error: errCopy[500] }, 500);
-  if (h === "rss") return c.text(errCopy[500], 500);
+  if (h) return c.text(errCopy[500], 500);
   c.status(status);
   return c.render(
     <section>
@@ -3046,7 +3055,14 @@ app.post("/invite", authed, async (c) => {
     return await sql`insert into usr (name, email, bio, invited_by) values (${n}, ${e}, '...', ${me})
       on conflict do nothing returning email`;
   });
-  if (!u) return c.redirect("/u?error=already_invited");
+  if (!u) {
+    if (host(c) !== "api") return c.redirect("/u?error=already_invited");
+    throw new HTTPException(409, {
+      message: `cannot invite ${
+        JSON.stringify(e)
+      }: expected an email with no account, received one that already has an account or a pending invite. fix: invite another address.`,
+    });
+  }
   try {
     await sendVerify(u.email);
   } catch (err) {
@@ -3156,14 +3172,7 @@ const uErrMsg: Record<string, BodyNode> = {
 };
 
 app.get("/u", async (c) => {
-  // Not viewer(c): a bad Basic header must 401 here, not fall through to the login page.
-  const name: string | undefined = c.get("name") ??
-    (c.req.header("Authorization")?.startsWith("Basic ")
-      ? (await basicAuthName(c)) ?? (() => {
-        throw new HTTPException(401, { message: "Invalid credentials." });
-      })()
-      : undefined);
-
+  const name = await viewer(c);
   const next = c.req.query("next") ?? "";
 
   if (!name) {
@@ -4364,13 +4373,20 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
   if (cid && !items[0]) return notFound();
   if (host(c) === "api") return c.json(items);
   if (host(c) === "rss") {
+    // NOTE: A thread's feed is flat, newest first, at most `lim` items, with the text that its page shows this reader.
+    // Alternative: every reply. A thread of thousands then sends them all on each poll.
+    const replies = items[0]?.child_comments ?? [];
+    const rows = cid
+      ? [items[0], ...replies, ...replies.flatMap((r) => r.child_comments ?? [])]
+        .sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at)).slice(0, lim)
+      : items;
     return c.text(
-      `<?xml version="1.0"?><rss version="2.0"><channel><title>ding</title><link>https://ding.bar/</link>${
-        items
+      `<?xml version="1.0"?><rss version="2.0"><channel><title>ding</title><link>https://ding.bar/</link><description>ding posts</description>${
+        rows
           .map(
             (i) =>
               `<item><title>${
-                escapeXml(shownBody(i).slice(0, 60))
+                escapeXml(((i.created_by === n ? i.body : shownBody(i)) || "[deleted by author]").slice(0, 60))
               }</title><link>https://ding.bar/c/${i.cid}</link><pubDate>${
                 new Date(
                   i.created_at,
@@ -4766,7 +4782,7 @@ app.post("/i", authed, capBody(MAX_UPLOAD_BYTES + MB / 16), async (c) => {
         message: `too many posts and image copies. expected: at most ${POST_RATE_MAX} a minute. fix: wait a minute.`,
       });
     }
-    const res = await fetchPublic(src, { headers: { "User-Agent": "ding/1.0" }, signal: AbortSignal.timeout(5000) })
+    const res = await fetchPublic(src, { headers: { "User-Agent": "ding/1.0" }, signal: AbortSignal.timeout(30_000) })
       .catch((e) => refuse(502, e instanceof Error ? e.message : String(e)));
     const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     const ext = Object.keys(MIME_BY_EXT).find((e) => MIME_BY_EXT[e] === type && type.startsWith("image/"));
