@@ -1,6 +1,7 @@
 import {
   type Api,
   atomTitleLink,
+  elements,
   extractPubDate,
   fetchFeedText,
   firstMatch as m,
@@ -49,7 +50,7 @@ export default async (api: Api) => {
 
   const parseEntries = (xml: string, ch: Channel): Item[] => {
     const out: Item[] = [];
-    for (const c of xml.match(/<entry[\s>][\s\S]*?<\/entry>/g) || []) {
+    for (const c of elements("entry", xml)) {
       const { title, link } = atomTitleLink(c);
       const videoId = m(/<yt:videoId>([^<]+)<\/yt:videoId>/, c) ||
         m(/[?&]v=([A-Za-z0-9_-]{6,})/, link);

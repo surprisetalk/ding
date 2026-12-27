@@ -1,12 +1,11 @@
-import { type Api, atomTitleLink, decodeEntities, rssBot } from "../bots.ts";
+import { type Api, atomTitleLink, elements, rssBot, tagText } from "../bots.ts";
 
 export default (api: Api) =>
   rssBot(api, {
     feedUrl: "https://kagi.com/api/v1/smallweb/feed",
-    itemRe: /<entry[^>]*>[\s\S]*?<\/entry>/g,
     parseItem: (x) => {
       const { title, link } = atomTitleLink(x);
-      const author = decodeEntities(x.match(/<author>[\s\S]*?<name>(.*?)<\/name>/)?.[1] || "");
+      const author = tagText("name", elements("author", x)[0] ?? "");
       if (!title || !link) return null;
       const attribution = author ? `via ${author} on Kagi Small Web` : "via Kagi Small Web";
       return {

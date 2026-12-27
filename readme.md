@@ -47,7 +47,8 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 
 - Signed cookies for browser sessions, `Secure` and `HttpOnly`. A plain-http GET of `ding.bar` gets a 301 to https, by
   the `x-forwarded-proto` header that cloudflared passes on. An https answer carries HSTS for `ding.bar` alone.
-- Basic Auth for API access (bots) and feed readers. A read with bad Basic credentials is a 401 on every host.
+- Basic Auth for API access (bots) and feed readers. With bad Basic credentials, `/c`, `/u`, `/n`, `/key` and `/o` are
+  a 401. The other pages show nothing private and do not read them.
 - `authed` middleware protects private routes. `some()` allows either method.
 - `checkPassword` is the one password check for `POST /login` and Basic Auth. `loginRate` allows 30 wrong passwords per
   `clientIp(c)` in 10 minutes, then a 429. A right password and a login cookie never count. `botApi` checks its own

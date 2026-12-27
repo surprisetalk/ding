@@ -475,8 +475,11 @@ const ingestMsg = async (
     }
   }
   // Anyone can replay a public row, so a stored one returns before it uses up its signer's rate limit or fetches a page.
+  // A key's newer peer row deletes its older ones, so an older one counts as stored.
   const [stored] = await sql<{ cid: number | null }[]>`
-    select (select cid from com where hash = dht.k) as cid from dht where k = ${row.k}`;
+    select (select cid from com where hash = dht.k) as cid from dht
+    where k = ${row.k} or (${row.kind} = 'peer' and kind = 'peer' and pubkey = ${row.pubkey} and ts > ${row.ts})
+    limit 1`;
   if (stored) return { cid: stored.cid, isNew: false };
   opts.gate?.(row.pubkey); // post-verify policy hook (rate-limit); throws DhtReject to drop the row
   const { k, kind, pubkey, ts, sig, ...payload } = row;
@@ -4894,9 +4897,12 @@ export const botApi = async (envPrefix: string): Promise<Api | null> => {
       // as text would silently stop matching.
       // A bot reposts what it reads, so it reads a flagged post as a visitor does. Its own rows stay whole: welcome reads
       // the names of those it has greeted from them.
-      return JSON.parse(
-        JSON.stringify(rows.map((r) => r.created_by === usr.name ? r : { ...r, body: shownBody(r) })),
-      );
+      const shown = <T extends Com | ChildCom>(r: T): T => ({
+        ...r,
+        body: r.created_by === usr.name ? r.body : shownBody(r),
+        child_comments: r.child_comments?.map((ch) => shown(ch)),
+      });
+      return JSON.parse(JSON.stringify(rows.map(shown)));
     },
     post: async (body, o) => {
       try {

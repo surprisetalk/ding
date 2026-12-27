@@ -4953,6 +4953,16 @@ Deno.test(
         );
         assertEquals((await (await postDb([a, a, a, b])).json()).bad, 0);
         assertEquals((await sql`select 1 from dht where k = ${b.k}`).length, 1);
+        // A newer peer row deletes the older one, so a replay of the older one finds no stored k.
+        const peer = await mkKey();
+        const [old, newer, fresh] = await Promise.all(
+          [30, 20, 10].map((ago) =>
+            signRow("peer", now - ago, { ips: [`https://p${ago}.example`], serves: ["$msg"] }, peer.priv, peer.pub)
+          ),
+        );
+        assertEquals((await (await postDb([old, newer])).json()).bad, 0);
+        assertEquals((await (await postDb([old, old, old, fresh])).json()).bad, 0);
+        assertEquals((await sql`select k from dht where pubkey = ${peer.pub}`).map((r) => r.k), [fresh.k]);
       } finally {
         dbIngestRate.rowsPerKeyPerMin = saved;
       }
@@ -5487,6 +5497,13 @@ Deno.test(
         ["jane_doe", "[flagged]"],
         ["john_doe", "flagged but mine"],
       ]);
+      const [{ cid }] = await sql`select cid from com where body = 'flagged but mine'`;
+      await sql`insert into com (parent_cid, created_by, body, c_flags) values (${cid}, 'jane_doe', 'flagged reply', 3)`;
+      const [mine] = await api.feed({ tags: ["flagfeed"], usrs: ["john_doe"] }) as {
+        child_comments: { body: string }[];
+      }[];
+      assertEquals(mine.child_comments.map((r) => r.body), ["[flagged]"]);
+      await sql`delete from com where parent_cid = ${cid}`;
       await sql`delete from com where 'flagfeed' = any(tags)`;
     });
 

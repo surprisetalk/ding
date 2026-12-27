@@ -2,6 +2,7 @@ import {
   type Api,
   BOT_UA,
   dailyPostBot,
+  elements,
   extractPubDate,
   fetchFeedText,
   isFresh,
@@ -29,7 +30,7 @@ async function fetchArxivFeed(): Promise<ArxivItem[]> {
   }
   const items: ArxivItem[] = [];
   let stale = 0, undated = 0;
-  for (const itemXml of xml.match(/<item>[\s\S]*?<\/item>/g) || []) {
+  for (const itemXml of elements("item", xml)) {
     const pubDate = extractPubDate(itemXml);
     if (!pubDate) {
       undated++;
@@ -40,7 +41,7 @@ async function fetchArxivFeed(): Promise<ArxivItem[]> {
       continue;
     }
     const { title, link } = parseTitleLinkComments(itemXml);
-    const cats = [...itemXml.matchAll(/<category>([^<]+)<\/category>/g)].map((m) => m[1].trim()).filter(Boolean);
+    const cats = elements("category", itemXml).map((c) => c.trim()).filter(Boolean);
     const categories = [...new Set(cats.length ? cats : [category])];
     if (title && link) items.push({ title, link, categories });
   }

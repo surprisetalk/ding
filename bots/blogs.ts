@@ -1,6 +1,7 @@
 import {
   type Api,
   atomTitleLink,
+  elements,
   extractPubDate,
   fetchFeedText,
   getPostedUrls,
@@ -26,9 +27,11 @@ const LOW_SIGNAL_TITLE = /^(mastodon post|note|micropost|untitled)\b|^\d{4}-\d{2
 
 const parseItems = (xml: string, b: Blog): Item[] => {
   const out: Item[] = [];
-  for (const c of xml.match(/<item[\s>][\s\S]*?<\/item>|<entry[\s>][\s\S]*?<\/entry>/gi) || []) {
-    const { title, link } = /^<entry/i.test(c) ? atomTitleLink(c) : parseTitleLinkComments(c);
-    const pub = extractPubDate(c);
+  const parsed = [
+    ...elements("entry", xml).map((x) => ({ ...atomTitleLink(x), pub: extractPubDate(x) })),
+    ...elements("item", xml).map((x) => ({ ...parseTitleLinkComments(x), pub: extractPubDate(x) })),
+  ];
+  for (const { title, link, pub } of parsed) {
     if (!title || !link || !pub) continue;
     const pubDate = new Date(pub);
     if (isNaN(+pubDate)) continue;

@@ -1,9 +1,11 @@
-import { assertEquals, assertMatch, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   type Api,
+  atomTitleLink,
   claude,
   dailyPostBot,
   decodeEntities,
+  elements,
   extractPubDate,
   firstLink,
   imageMentionBot,
@@ -12,6 +14,7 @@ import {
   MAX_AGE_MS,
   mentionResponderBot,
   myRecent,
+  parseTitleLinkComments,
   pickCandidates,
   type Post,
   R2Conflict,
@@ -98,6 +101,27 @@ Deno.test("extractPubDate: pubDate, published, or dc:date, else updated, else nu
     "2019-01-01",
   );
   assertEquals(extractPubDate("<entry><updated>2026-02-02</updated></entry>"), "2026-02-02");
+});
+
+Deno.test("atomTitleLink reads a rel without quotes", () => {
+  assertEquals(
+    atomTitleLink('<link rel=self href="https://a.example/feed"/><link rel=alternate href="https://a.example/1"/>')
+      .link,
+    "https://a.example/1",
+  );
+});
+
+Deno.test("a feed of tags that never close is parsed in linear time", () => {
+  const t0 = performance.now();
+  for (const tag of ["<item>", "<title>", "<link ", "<link>", "<link/>", "<pubDate>", "<updated>", "<name>", "<"]) {
+    const xml = tag.repeat(400_000 / tag.length);
+    assertEquals(elements("item|entry", xml), []);
+    assertEquals(parseTitleLinkComments(xml + "</item>").title, "");
+    assertEquals(atomTitleLink(xml).title, "");
+    assertEquals(extractPubDate(xml), null);
+  }
+  const ms = performance.now() - t0;
+  assert(ms < 3_000, `expected under 3 s for 3.6 MB of open tags, took ${Math.round(ms)} ms`);
 });
 
 Deno.test("decodeEntities: named, decimal, hex, double-encoded; unknown, out of range and plain text unchanged", () => {

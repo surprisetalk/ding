@@ -247,10 +247,19 @@ export const decodeEntities = (s: string) => {
   return s;
 };
 
-// The text of an element, plain or CDATA. A self-closing tag, as in <link href="…"/>, holds no text.
-const tagText = (tag: string, xml: string) =>
+// The content of each element with this name. `tag` is a regex source, such as "item|entry". It splits at the closing
+// tags, because <tag>[\s\S]*?</tag> is quadratic on tags that never close, and a feed may be 10 MB. A bot runs inside the
+// server, so that one feed stops every page. A self-closing tag, as in <link href="…"/>, has no content.
+export const elements = (tag: string, xml: string): string[] =>
+  xml.split(new RegExp(`</(?:${tag})>`, "i")).slice(0, -1).flatMap((part) => {
+    const open = new RegExp(`<(?:${tag})(?:\\s[^<>]*)?(?<!/)>`, "i").exec(part);
+    return open ? [part.slice(open.index + open[0].length)] : [];
+  });
+
+// The text of an element, plain or CDATA.
+export const tagText = (tag: string, xml: string) =>
   decodeEntities(
-    firstMatch(new RegExp(`<${tag}(?:\\s[^>]*)?(?<!/)>([\\s\\S]*?)</${tag}>`), xml)
+    (elements(tag, xml)[0] ?? "")
       .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1"),
   ).trim();
 
@@ -262,8 +271,8 @@ export const atomTitleLink = (entry: string) => ({
   title: tagText("title", entry),
   link: encodeSpaces(decodeEntities(firstMatch(
     /href=["']([^"']+)["']/,
-    [...entry.matchAll(/<link\s+([^>]*?)\/?>/g)].map((x) => x[1])
-      .find((a) => /href=/.test(a) && (!/(^|\s)rel=/.test(a) || /(^|\s)rel=["']alternate["']/i.test(a))) ?? "",
+    [...entry.matchAll(/<link\s([^<>]*)>/g)].map((x) => x[1])
+      .find((a) => /href=/.test(a) && (!/(^|\s)rel=/.test(a) || /(^|\s)rel=["']?alternate(?![\w-])/i.test(a))) ?? "",
   ))),
 });
 
@@ -379,7 +388,7 @@ const extractRedditImage = (html: string): string | null => {
   const u = decodeEntities(html);
   return u.match(/https:\/\/i\.redd\.it\/[^\s"'<>]+/)?.[0] ??
     u.match(/https:\/\/i\.imgur\.com\/[^\s"'<>]+/)?.[0] ??
-    u.match(/<img[^>]+src="([^"]+)"/)?.[1] ??
+    u.match(/<img[^<>]+src="([^"]+)"/)?.[1] ??
     null;
 };
 
@@ -387,14 +396,11 @@ type RedditItem = { title: string; link: string; imageUrl: string | null; author
 
 const parseRedditEntries = (xml: string): RedditItem[] => {
   const items: RedditItem[] = [];
-  for (const entry of xml.match(/<entry>[\s\S]*?<\/entry>/g) || []) {
-    const title = decodeEntities(entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "").trim();
-    const link = decodeEntities(entry.match(/<link[^>]+href="([^"]+)"/)?.[1] || "");
-    const content = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/)?.[1] || "";
-    const author = entry.match(/<author>[\s\S]*?<name>([^<]+)<\/name>/)?.[1]?.trim() || "";
-    const pubStr = entry.match(/<published>([^<]+)<\/published>/)?.[1] ??
-      entry.match(/<updated>([^<]+)<\/updated>/)?.[1] ?? "";
-    const published = pubStr ? +new Date(pubStr) : 0;
+  for (const entry of elements("entry", xml)) {
+    const { title, link } = atomTitleLink(entry);
+    const content = elements("content", entry)[0] ?? "";
+    const author = tagText("name", elements("author", entry)[0] ?? "");
+    const published = +new Date(extractPubDate(entry) ?? 0);
     if (title && link) items.push({ title, link, imageUrl: extractRedditImage(content), author, published });
   }
   return items;
@@ -459,12 +465,10 @@ type FeedItem = { link: string; commentsUrl?: string; body: string; tags: string
 
 // <updated> counts only without a publication date, so an edited old entry is not new.
 export const extractPubDate = (itemXml: string): string | null =>
-  (firstMatch(/<(?:pubDate|published|dc:date)>([\s\S]*?)<\/(?:pubDate|published|dc:date)>/i, itemXml) ||
-    firstMatch(/<updated>([\s\S]*?)<\/updated>/i, itemXml)).trim() || null;
+  tagText("pubDate|published|dc:date", itemXml) || tagText("updated", itemXml) || null;
 
 export async function rssBot(api: Api, opts: {
   feedUrl: string;
-  itemRe?: RegExp;
   parseItem: (xml: string) => FeedItem | null;
   max?: number;
 }) {
@@ -472,7 +476,7 @@ export async function rssBot(api: Api, opts: {
   // against runaway re-posts, but a stale URL can still resurface with a fresh pubDate
   // (HN front-page churn, etc.) so dedup must be wider than the cutoff.
   const xml = await fetchFeedText(opts.feedUrl, BOT_UA, "*/*", 15_000);
-  const rawItems = xml.match(opts.itemRe ?? /<item>[\s\S]*?<\/item>/g) || [];
+  const rawItems = elements("item|entry", xml);
   if (!rawItems.length) {
     throw new Error(
       `rssBot: expected at least 1 item from ${opts.feedUrl}, received none in ${
@@ -900,8 +904,7 @@ export const categoryRssBot = (
     parseItem: (x) => {
       const { title, link, comments } = parseTitleLinkComments(x);
       if (!title || !link) return null;
-      const cats = (x.match(/<category>(.*?)<\/category>/g) || [])
-        .map((t) => t.replace(/<\/?category>/g, "").toLowerCase().replace(/\s+/g, "-"));
+      const cats = elements("category", x).map((t) => t.toLowerCase().replace(/\s+/g, "-"));
       return {
         link,
         commentsUrl: comments,

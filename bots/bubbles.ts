@@ -1,13 +1,12 @@
-import { type Api, atomTitleLink, decodeEntities, firstMatch as m, rssBot } from "../bots.ts";
+import { type Api, atomTitleLink, elements, firstMatch as m, rssBot, tagText } from "../bots.ts";
 
 export default (api: Api) =>
   rssBot(api, {
     feedUrl: "https://bubbles.town/feed",
-    itemRe: /<entry[^>]*>[\s\S]*?<\/entry>/g,
     parseItem: (x) => {
       const { title, link } = atomTitleLink(x);
       if (!title || !link) return null;
-      const author = decodeEntities(m(/<author>[\s\S]*?<name>([\s\S]*?)<\/name>/, x)).replace(/\s+/g, " ").trim();
+      const author = tagText("name", elements("author", x)[0] ?? "").replace(/\s+/g, " ");
       const permalink = m(/(https:\/\/bubbles\.town\/entry\/\d+)/, x);
       return {
         link,
