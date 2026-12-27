@@ -503,6 +503,33 @@ Deno.test("scanBot: bot authors and stale posts are skipped", async () => {
   assertEquals(replies.map((r) => r.cid), [3]);
 });
 
+// A foreign author has no usr row, so created_by is null.
+Deno.test("scanBot, summoner, remind, estimation: a foreign author does not crash the run or read as @null", async () => {
+  const s = scanApi([scanPost(1, "x", { created_by: null })]);
+  await scanBot(s.api, { match: () => "hi" });
+  assertEquals(s.replies, [{ cid: 1, body: "hi" }]);
+
+  const m = scanApi([{
+    ...scanPost(1, "some words"),
+    child_comments: [{ body: "hi", created_by: null }],
+  } as Partial<Post>]);
+  await summoner(m.api);
+  assertEquals(m.replies.map((r) => r.cid), [1]);
+
+  const r = scanApi([{
+    ...scanPost(1, "1h tea", { created_by: null, created_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }),
+    child_comments: [{ body: "Got it, …", created_by: "bot_test" }],
+  } as Partial<Post>]);
+  await remind(r.api);
+  assertEquals(r.replies, [{ cid: 1, body: "Reminder: tea" }]);
+
+  const { api, posts } = postingApi();
+  const created_at = new Date(Date.now() - 86_400_000).toISOString();
+  const child_comments = [{ cid: 2, body: "300", created_by: null }];
+  await estimation({ ...api, feed: () => Promise.resolve([{ cid: 1, created_at, child_comments }]) });
+  assertStringIncludes(posts[0], "Closest guess: anonymous with 300 (");
+});
+
 Deno.test("scanBot: at most 3 replies per run", async () => {
   const { api, replies } = scanApi([scanPost(1, "x"), scanPost(2, "x"), scanPost(3, "x"), scanPost(4, "x")]);
   await scanBot(api, { match: () => "hi" });

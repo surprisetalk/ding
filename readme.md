@@ -46,6 +46,9 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - Signed cookies for browser sessions.
 - Basic Auth for API access (bots).
 - `authed` middleware protects private routes. `some()` allows either method.
+- `checkPassword` is the one password check for `POST /login` and Basic Auth. `loginRate` allows 30 wrong passwords per
+  `clientIp(c)` in 10 minutes, then a 429. A right password and a login cookie never count. `botApi` checks its own
+  password, outside the limit.
 
 ## signup anti-spam
 
@@ -59,7 +62,8 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - `badSignupEmail(email)`: rejects throwaway domains (`disposable-domains.txt`) and domains with no MX/A record
   (`hasMailExchange`, `Deno.resolveDns`). It fails open on non-`NotFound` resolver errors.
 - Posting needs a verified email. `GET /us` lists verified accounts only. The `ding-prune-unverified` cron deletes
-  unverified self-signups older than 7 days (`invited_by = name`) that are in no org.
+  unverified self-signups older than 7 days (`invited_by = name`) that are in no org and that no DM names: the next
+  holder of a freed name could read its DMs.
 - Tests stub `Deno.resolveDns` (`fakeResolveDns`) and raise `signupRate.perHour`.
 
 ## labels
@@ -136,13 +140,13 @@ Supported: `_italic_`, `**bold**`, `` `code` ``, `[text](https://...)`, `# headi
 `1. item` lists, fenced and 4-space code blocks. Only code blocks use monospace. Styles: `.body`, `.body pre`,
 `.body blockquote`, `.body-list` in `public/style.css`.
 
-- `POST /i` checks the declared `content-length` before it reads the body. A client that drops mid-upload makes
-  `c.req.formData()` throw. The handler returns 400.
+- `capBody` caps every request body at 1 MB, and `POST /i` at 25 MB plus framing once the user is known (`db.ding.bar`
+  has its own cap). It refuses an over-cap `content-length` unread, and counts the bytes of a chunked body as they
+  stream: both are a 413. A client that drops mid-upload gets a 400.
 - The upload id comes from the client. `POST /i` uploads with `noOverwrite` (R2 `If-None-Match: *`) and maps the 412 to
   409. `uploadToR2` overwrites by default, because bots reuse keys (`clipart-<date>.svg`).
 - Bare or linked `.mp4`/`.webm` URLs render as muted looping autoplay `<video class="pre-img">` above the link. No
   transcoding. `POST /i` accepts the same extensions (`IMG_EXT_RE`/`MIME_BY_EXT`). `resolveThumbnail` skips video URLs.
-- `/c` and `/c/:cid` fetch two levels of comments. `/` renders roots only.
 
 ## account hub (/u)
 
@@ -368,7 +372,8 @@ http  ding.bar/key                           # download your custodial key (POST
 
 ## hosting
 
-- `ding-pull` fetches each minute. `ding-restart` restarts the unit when HEAD moves.
+- `ding-pull` fetches each minute. When main moves, it moves `~/ding` and writes `~/ding/.jj/ding-deployed`, and
+  `ding-restart`, which watches that file, restarts the unit. A checkout made by hand restarts nothing.
 - `ding-backup` dumps nightly to `~/Developer/ding/nightly.dump`. `r2-backup` copies it to R2.
 - Client JS lives in `public/client.js` and is not inlined. Server data reaches it as `data-` attributes on `<body>`
   (`data-unread`, logged in only).

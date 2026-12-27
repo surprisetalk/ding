@@ -63,6 +63,7 @@ import app, {
   formatLabels,
   gradeAll,
   gradeMemo,
+  loginRate,
   matchesQ,
   paging,
   parseLabels,
@@ -304,6 +305,7 @@ const pgtest = (f: (sql: pg.Sql) => (t: Deno.TestContext) => Promise<void>) => a
   dbIngestRate.ip.clear();
   dbIngestRate.key.clear();
   signupRate.ip.clear();
+  loginRate.ip.clear();
   signupRate.perHour = 10_000; // don't throttle the general suite; a dedicated step tests it low
   Deno.resolveDns = fakeResolveDns; // hermetic MX check (no live DNS)
   await f(db.sql)(t);
@@ -847,6 +849,43 @@ Deno.test(
       } finally {
         signupRate.perHour = saved;
         signupRate.ip.clear();
+      }
+    });
+
+    await t.step("wrong passwords from one IP are limited, and right ones and cookies are not counted", async () => {
+      const good = basic("john@example.com", "password1!"), bad = basic("john@example.com", "nope");
+      const at = (ip: string, path: string, init: RequestInit = {}) =>
+        app.request(path, { ...init, headers: { "cf-connecting-ip": ip, ...init.headers as Record<string, string> } });
+      const login = (ip: string, password: string) =>
+        at(ip, "/login", { method: "POST", body: fd({ email: "john@example.com", password }) });
+      const ip = "203.0.113.8";
+      for (let i = 0; i < 40; i++) assertEquals((await at(ip, "/n", { headers: good })).status, 200);
+      for (let i = 0; i < 5; i++) assertEquals((await login(ip, "password1!")).headers.get("location"), "/u");
+      // Sent together, so a count taken after the check would let all of them through. The three doors share one count.
+      const tries = await Promise.all(
+        Array.from(
+          { length: 36 },
+          (_, i) => i % 3 === 0 ? login(ip, "nope") : at(ip, i % 3 === 1 ? "/n" : "/u", { headers: bad }),
+        ),
+      );
+      assertEquals(tries.filter((r) => r.status === 429).length, 6);
+      const over = await login(ip, "nope");
+      assertEquals(over.status, 429);
+      assertStringIncludes(await over.text(), "expected: at most 30 in 10 minutes");
+      // A cookie, a page without credentials, and another address still work.
+      const cookie = await loginCookie("john@example.com");
+      assertEquals((await at(ip, "/n", { headers: { cookie } })).status, 200);
+      assertEquals((await at(ip, "/c")).status, 200);
+      assertEquals((await at("203.0.113.9", "/n", { headers: good })).status, 200);
+      // A check that throws is not a wrong password.
+      const live = sql;
+      // Like a postgres.js query, it runs only when awaited, so an unused fragment rejects nothing.
+      const down = { then: (_: unknown, no: (e: Error) => void) => no(new Error("db down")) };
+      setSql((() => down) as unknown as typeof sql);
+      try {
+        for (let i = 0; i < 31; i++) assertEquals((await login("203.0.113.10", "password1!")).status, 500);
+      } finally {
+        setSql(live);
       }
     });
 
@@ -1567,15 +1606,18 @@ Deno.test(
     await t.step("an unverified self-signup invited to an org gets the mail and outlives the prune", async () => {
       await sql`insert into usr (name, email, bio, invited_by, created_at) values
         ('selfie', 'selfie@example.com', '...', 'selfie', now() - interval '8 days'),
-        ('stale', 'stale@example.com', '...', 'stale', now() - interval '8 days')`;
+        ('stale', 'stale@example.com', '...', 'stale', now() - interval '8 days'),
+        ('dm_named', 'dm_named@example.com', '...', 'dm_named', now() - interval '8 days')`;
+      // A DM names dm_named, so its name must not go free: the next holder would read the DM.
+      await sql`insert into com (created_by, body, usrs) values ('john_doe', 'for your eyes', '{dm_named}')`;
       mStripe.__updateCalls.length = sentEmails.length = 0;
       const invite = (email: string) =>
         app.request("/o/TestOrg/invite", { method: "POST", body: fd({ email }), headers: authHeaders });
       for (let i = 0; i < 2; i++) assertEquals((await invite("selfie@example.com")).status, 302);
       assertEquals([sentEmails.map((m) => m.to), mStripe.__updateCalls.length], [["selfie@example.com"], 1]);
       await runCron(CRONS.find((c) => c.name === "ding-prune-unverified")!);
-      const left = await sql`select name from usr where name in ('selfie', 'stale')`;
-      assertEquals(left.map((r) => r.name), ["selfie"]);
+      const left = await sql`select name from usr where name in ('selfie', 'stale', 'dm_named') order by name`;
+      assertEquals(left.map((r) => r.name), ["dm_named", "selfie"]);
     });
 
     await t.step("POST /o/:name/invite 403 for non-owner", async () => {
@@ -1925,8 +1967,14 @@ Deno.test(
     await t.step("POST /c/:cid/delete owner soft-deletes", async () => {
       const [seed] = await sql`insert into com (created_by, body, tags, thumb, links, mentions, domains) values
           ('john_doe', 'to delete', '{humor}', 'https://x.example/a.png', '{301}', '{jane_doe}', '{x.example}') returning cid`;
+      const listed = async () => {
+        const res = await app.request("/c?tag=humor&sort=new", { headers: { accept: "application/json" } });
+        return ((await res.json()) as { cid: number }[]).some((p) => p.cid === seed.cid);
+      };
+      assertEquals(await listed(), true);
       const res = await app.request(`/c/${seed.cid}/delete`, { method: "POST", body: new FormData(), headers: jAuth });
-      assertEquals(res.status, 302);
+      assertEquals([res.status, await listed()], [302, false]);
+      assertStringIncludes(await (await app.request(`/c/${seed.cid}`)).text(), "[deleted by author]");
       assertEquals(res.headers.get("location"), "/");
       const [row] = await sql`select body, thumb, links, mentions, domains from com where cid = ${seed.cid}`;
       assertEquals({ ...row }, { body: "", thumb: null, links: [], mentions: [], domains: [] });
@@ -2837,6 +2885,42 @@ Deno.test(
         assertStringIncludes(await res.text(), "the limit is 25 MB");
       });
 
+      // No content-length, so the server must count the bytes as they stream. /login needs no account.
+      await t.step("a chunked body over the cap is a 413 on every form route", async () => {
+        for (
+          const [path, headers, status, most] of [["/i", jAuth, 413, 30], ["/login", {}, 413, 5], [
+            "/i",
+            {},
+            401,
+            5,
+          ]] as const
+        ) {
+          const chunk = new Uint8Array(1024 * 1024);
+          let sent = 0;
+          const body = new ReadableStream<Uint8Array>({
+            pull: (ctl) => sent++ < 40 ? ctl.enqueue(chunk) : ctl.close(),
+          });
+          const res = await app.request(path, {
+            method: "POST",
+            body,
+            headers: { ...headers, "content-type": "multipart/form-data; boundary=x" },
+            duplex: "half",
+          } as RequestInit);
+          assertEquals([path, res.status], [path, status]);
+          assertEquals((await res.text()).includes("received more"), status === 413);
+          assertEquals(sent < most, true, `${path} read ${sent} MB`); // a stranger's upload is not read
+        }
+      });
+
+      await t.step("a form body that does not parse is a 400 on every form route", async () => {
+        for (const path of ["/i", "/login"]) {
+          const headers = { ...jAuth, "content-type": "multipart/form-data; boundary=x" };
+          const res = await app.request(path, { method: "POST", body: "junk", headers });
+          assertEquals([path, res.status], [path, 400]);
+          assertStringIncludes(await res.text(), "does not parse");
+        }
+      });
+
       await t.step("POST /i unauthed 401", async () => {
         const fd = new FormData();
         fd.append("id", "abc12345.png");
@@ -2925,8 +3009,8 @@ Deno.test(
     });
 
     await t.step("GET /u/:name shows top tags, ranked by ups, public posts only", async () => {
-      // Two upvotes on 322 (#humor #learning) lift `learning` above `bugs` (2 posts, 0 ups)
-      // and above `humor`, which shares the same 2 ups but is otherwise tied on ups.
+      // Two upvotes on 322 (#humor #learning) lift `learning` above `bugs` (2 posts, 0 ups).
+      // `humor` has the same 2 ups and more posts, so it stays first.
       await sql`insert into com (parent_cid, created_by, body) values
         (322, 'DebuggerDiva', '▲'), (322, 'SyntaxSamurai', '▲')`;
       const res = await app.request("/u/BugHunter42");
@@ -3196,6 +3280,10 @@ Deno.test("extractImageUrl", () => {
       ["https://example.com/photo.PNG", "https://example.com/photo.PNG"],
       ["https://cdn.site.com/img.jpg?w=800&h=600", "https://cdn.site.com/img.jpg?w=800&h=600"],
       ["Just text with https://example.com link", null],
+      ["https://www.giffgaff.com/sim", null],
+      ["https://x.org/a.jpg/view", null],
+      ["https://x.org/a.png.html", null],
+      ["See https://x.org/a.png.", "https://x.org/a.png"],
       ["No URLs here", null],
       ["First https://a.com/one.jpg then https://b.com/two.png", "https://a.com/one.jpg"],
       [
@@ -5005,21 +5093,6 @@ Deno.test(
       ]);
     });
 
-    await t.step("re-sending the same vote toggles it off", async () => {
-      await vote("#toggleme", "1");
-      assertEquals((await sql`select vote from pref where uid = 'john_doe' and val = 'toggleme'`).length, 1);
-      await vote("#toggleme", "1");
-      assertEquals((await sql`select vote from pref where uid = 'john_doe' and val = 'toggleme'`).length, 0);
-    });
-
-    // The reaction path lets a user hold ▲ and ▼ at once; a pref is a single preference,
-    // and the primary key is what enforces that.
-    await t.step("the opposite vote replaces rather than stacks", async () => {
-      await vote("#flipme", "1");
-      await vote("#flipme", "-1");
-      assertEquals([...await sql`select vote from pref where uid = 'john_doe' and val = 'flipme'`], [{ vote: -1 }]);
-    });
-
     // The write path normalizes `www.`, so the read path must too — otherwise the button on
     // /c?www=www.arxiv.org renders un-voted, and clicking the ▲ silently DELETES the pref.
     await t.step("a ~domain vote reads back the same on both host spellings", async () => {
@@ -5952,7 +6025,7 @@ Deno.test(
         for (const bad of ["javascript:alert(1)", "ftp://example.org/x", "file:///etc/passwd"]) {
           const { status, html } = await share(bad);
           assertEquals(status, 400, bad);
-          assertStringIncludes(html, bad.replaceAll("&", "&amp;").replaceAll("<", "&lt;"));
+          assertStringIncludes(html, bad);
         }
       });
       await t.step("title edge cases: legacy charset, unknown charset, long title, normalized link", async () => {

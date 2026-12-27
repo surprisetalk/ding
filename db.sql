@@ -46,7 +46,7 @@ create table pref (
   vote smallint not null check (vote in (-1, 1)),
   created_at timestamptz not null default current_timestamp,
   -- one vote per label per user: the PK is the toggle's uniqueness, so no read-then-write
-  -- race can stack two rows (the reaction path has no such constraint and can).
+  -- race can stack two rows.
   primary key (uid, kind, val)
 );
 

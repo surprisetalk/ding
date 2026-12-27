@@ -31,10 +31,10 @@ function parseDuration(body: string): { ms: number; message: string; label: stri
 export default async (api: Api) => {
   type Post = {
     cid: number;
-    created_by: string;
+    created_by: string | null; // null for a foreign author
     body: string;
     created_at: string;
-    child_comments: { body: string; created_by: string }[];
+    child_comments: { body: string; created_by: string | null }[];
   };
   const posts = await getJson<Post[]>(api, "/c?tag=remind&sort=new&limit=100");
 
@@ -65,7 +65,8 @@ export default async (api: Api) => {
     if (!hasReminder && elapsed >= parsed.ms) {
       console.log(`Delivering reminder for cid=${post.cid}`);
       attempted++;
-      if (await reply(api, post.cid, `@${post.created_by} Reminder: ${parsed.message}`)) deliveries++;
+      if (await reply(api, post.cid, `${post.created_by ? `@${post.created_by} ` : ""}Reminder: ${parsed.message}`))
+        deliveries++;
     }
   }
 

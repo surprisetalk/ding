@@ -89,7 +89,7 @@ const utcDay = (t: number) => Math.floor(t / 86_400_000);
 const logDist = (guess: number, actual: number) => Math.abs(Math.log10(guess) - Math.log10(actual));
 
 type ThreadPost = { cid: number; created_at: string; child_comments?: ChildComment[] };
-type ChildComment = { cid: number; body: string; created_by: string };
+type ChildComment = { cid: number; body: string; created_by: string | null };
 
 export default async (api: Api) => {
   const posts = await getJson<ThreadPost[]>(api, `/c?usr=${api.botUsername}&sort=new&limit=1`);
@@ -110,7 +110,9 @@ export default async (api: Api) => {
         const guesses = playerReplies
           .map((c) => {
             const n = parseNumber(c.body);
-            return n !== null ? { user: c.created_by, guess: n, dist: logDist(n, question.a) } : null;
+            return n !== null
+              ? { user: c.created_by ? `@${c.created_by}` : "anonymous", guess: n, dist: logDist(n, question.a) }
+              : null;
           })
           .filter((g): g is { user: string; guess: number; dist: number } => g !== null);
         console.log(`Parsed ${guesses.length}/${playerReplies.length} guesses`);
@@ -120,7 +122,7 @@ export default async (api: Api) => {
 
         let reveal = `Answer: ${question.a.toLocaleString()} ${question.unit}`;
         if (winner) {
-          reveal += `\n\nClosest guess: @${winner.user} with ${winner.guess.toLocaleString()} (${
+          reveal += `\n\nClosest guess: ${winner.user} with ${winner.guess.toLocaleString()} (${
             winner.dist < 0.5
               ? "within half an order of magnitude!"
               : `${winner.dist.toFixed(1)} orders of magnitude off`

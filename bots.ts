@@ -510,7 +510,13 @@ export const requireLanded = (api: Api, what: string, attempted: number, landed:
 // Reply attempts per run for a bot that answers every candidate. createPost refuses the 11th post in a minute.
 export const MAX_REPLIES = 9;
 
-export type Post = { cid: number; parent_cid: number | null; body: string; created_by: string; created_at: string };
+export type Post = {
+  cid: number;
+  parent_cid: number | null;
+  body: string;
+  created_by: string | null;
+  created_at: string;
+};
 
 async function fetchPost(api: Api, cid: number): Promise<Post | null> {
   const items = await getJson<Post[]>(api, `/c/${cid}`);
@@ -559,7 +565,8 @@ export async function extractArticle(
 }
 
 export function extractImageUrl(body: string): string | null {
-  return body.match(/https?:\/\/[^\s]+\.(?:jpe?g|png|gif|webp|svg)(?:\?[^\s]*)?/i)?.[0] ?? null;
+  return body.match(/https?:\/\/[^\s]+\.(?:jpe?g|png|gif|webp|svg)(?:\?[^\s]*)?(?![a-z0-9\/-]|\.[a-z0-9])/i)?.[0] ??
+    null;
 }
 
 // i.ding.bar is served by this same process, which only proxies `${R2_PUBLIC_URL}/i/<seg>`. Reading R2 directly skips the
@@ -704,7 +711,7 @@ type Candidate = {
   cid: number;
   parent_cid: number | null;
   body: string;
-  created_by: string;
+  created_by: string | null; // null for a foreign author
   created_at: string;
   c_comments: number;
 };
@@ -951,7 +958,7 @@ export async function scanBot(
   let replies = 0, attempts = 0;
   for (const post of posts) {
     if (replies >= 3) break;
-    if (post.created_by.startsWith("bot_") || answered.has(post.cid) || !isFresh(post.created_at)) continue;
+    if (post.created_by?.startsWith("bot_") || answered.has(post.cid) || !isFresh(post.created_at)) continue;
     const body = opts.match(post.body.replace(/https?:\/\/\S+/g, "").replace(/@\S+/g, "").trim());
     if (!body) continue;
     console.log(`Replying to cid=${post.cid}`);

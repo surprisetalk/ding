@@ -1,6 +1,6 @@
 //// IMPORTS ///////////////////////////////////////////////////////////////////
 
-import { Context, Hono } from "@hono/hono";
+import { Context, Hono, type MiddlewareHandler } from "@hono/hono";
 import { Fragment } from "@hono/hono/jsx";
 import { HTTPException } from "@hono/hono/http-exception";
 import { some } from "@hono/hono/combine";
@@ -86,7 +86,7 @@ type ChildCom = {
 type Com = {
   cid: number;
   parent_cid: number | null;
-  created_by: string;
+  created_by: string | null;
   author_id?: string | null;
   checked?: boolean;
   tags: string[];
@@ -246,7 +246,6 @@ const fetchPage = async (url: string) => {
 const resolveThumbnail = async (url: string): Promise<string | null> => {
   // extractFirstUrl matches text like `https://?x` that URL cannot parse. The post stands; it just gets no thumbnail.
   if (!URL.canParse(url)) return null;
-  if (isImageUrl(url)) return url;
   // never fetch video files as text — fall straight to the favicon
   if (!isVideoUrl(url)) {
     try {
@@ -1466,6 +1465,13 @@ const notFound = () => {
   throw new HTTPException(404, { message: "Not found." });
 };
 // Each name in `required` must be present, so its field types as string; every other field may be undefined.
+const formData = (c: Context): Promise<FormData> =>
+  c.req.formData().catch((e) => {
+    throw new HTTPException(400, {
+      message: `expected a form body, received one that does not parse (${e.message}). fix: send it with curl -F.`,
+    });
+  });
+
 const form = async <K extends string = never>(
   c: Context,
   ...required: K[]
@@ -1481,7 +1487,7 @@ const form = async <K extends string = never>(
   }
   const f: Record<string, string> = Object.fromEntries(
     // Browsers send each textarea newline as CRLF, but maxlength counts it as one character.
-    [...(await c.req.formData()).entries()].map(([k, v]) => [k, v.toString().replace(/\r\n/g, "\n")]),
+    [...(await formData(c)).entries()].map(([k, v]) => [k, v.toString().replace(/\r\n/g, "\n")]),
   );
   // Postgres text cannot hold a NUL; the driver would raise and the caller would get an opaque 500.
   const nul = Object.keys(f).find((k) => f[k].includes("\0"));
@@ -1533,10 +1539,8 @@ const basicAuthName = async (c: Context): Promise<string | null> => {
   // Postgres text cannot hold a NUL; the query would raise a 500 instead of refusing the credentials.
   if (raw.includes("\0")) return null;
   const [u, ...rest] = raw.split(":");
-  const [usr] = await sql`select name from usr where (email=${u} or name=${u}) and password=crypt(${
-    rest.join(":")
-  }, password)`;
-  return usr?.name ?? null;
+  const usr = await checkPassword(c, sql`email=${u} or name=${u}`, rest.join(":"));
+  return usr?.ok ? usr.name : null;
 };
 
 // Optionally-authed viewer: session cookie if present, else Basic auth, else anonymous.
@@ -1578,14 +1582,11 @@ const authed = some(
     await next();
   }),
   basicAuth({
-    verifyUser: async (u, p, c) => {
-      // Postgres text cannot hold a NUL; the query would raise a 500 instead of refusing the credentials.
-      if (u.includes("\0") || p.includes("\0")) return false;
-      const [usr] =
-        await sql`select name, (password = crypt(${p}, password)) as ok from usr where email=${u} or name=${u}`;
-      if (!usr?.ok) return false;
-      await setSignedCookie(c, "name", usr.name, cookieSecret, cookieOpts);
-      c.set("name", usr.name);
+    verifyUser: async (_u, _p, c) => {
+      const name = await basicAuthName(c);
+      if (!name) return false;
+      await setSignedCookie(c, "name", name, cookieSecret, cookieOpts);
+      c.set("name", name);
       return true;
     },
   }),
@@ -1621,8 +1622,9 @@ const MIME_BY_EXT: Record<string, string> = {
   mp4: "video/mp4",
   webm: "video/webm",
 };
+const MB = 1024 * 1024;
 // Mirrored in public/client.js (pre-flight check + user-facing copy) — change both.
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 25 * MB;
 
 app.use("*", async (c, next) => {
   if (host(c) !== "i") return next();
@@ -1688,6 +1690,33 @@ export const signupRate = { ip: new Map<string, number[]>(), perHour: 5, windowM
 const signupThrottle = (c: Context) => {
   if (!rateHit(signupRate.ip, clientIp(c), signupRate.perHour, signupRate.windowMs))
     throw new HTTPException(429, { message: "too many attempts — try again later." });
+};
+
+// NOTE: 30 wrong passwords per IP in 10 minutes. Each check takes its slot before it runs, and gives the slot back unless
+// the password was wrong. Alternative: count after a wrong password. It never refuses a client with over 30 good checks
+// in flight, but guesses sent together all pass before the first one counts.
+export const loginRate = { ip: new Map<string, number[]>(), max: 30, windowMs: 600_000 };
+
+// The one password check for people and API clients. `who` is the usr row condition. No row is a wrong password too.
+const checkPassword = async (c: Context, who: Frag, password: string) => {
+  const { ip: hits, max, windowMs } = loginRate, ip = clientIp(c);
+  if (!rateHit(hits, ip, max, windowMs)) {
+    const minutes = Math.ceil((hits.get(ip)![0] + windowMs - Date.now()) / 60_000);
+    throw new HTTPException(429, {
+      message: `too many wrong passwords from your address. expected: at most ${max} in ${
+        windowMs / 60_000
+      } minutes. received: more. fix: try again in ${minutes} min.`,
+    });
+  }
+  let wrong = false;
+  try {
+    const [usr] = await sql<{ name: string; ok: boolean | null }[]>`
+      select name, (password = crypt(${password}, password)) as ok from usr where ${who}`;
+    wrong = !usr?.ok;
+    return usr;
+  } finally {
+    if (!wrong) hits.get(ip)?.pop();
+  }
 };
 
 // Public POST /db ingest rate limits (in-memory, per-isolate like postRate — tune for prod).
@@ -1995,6 +2024,38 @@ app.use("*", async (c, next) => {
   c.res.headers.append("vary", "Cookie, Authorization, Accept");
 });
 
+// Every route below reads its whole body into memory. The cap counts bytes as they stream, because a chunked body
+// declares no content-length.
+const capBody = (max: number): MiddlewareHandler => async (c, next) => {
+  const { body } = c.req.raw;
+  if (!body) return next();
+  const declared = +(c.req.header("content-length") ?? 0);
+  if (declared > max) {
+    throw new HTTPException(413, {
+      message: `upload is ${(declared / MB).toFixed(1)} MB — the limit is ${Math.floor(max / MB)} MB.`,
+    });
+  }
+  // A client that goes away mid-upload (closed tab, dropped mobile connection, a proxy timing out) is a client-side
+  // truncation, so name it and return 400, not a bare 500.
+  const { bytes, whole } = await readCapped(body, max).catch((e) => {
+    throw new HTTPException(400, {
+      message:
+        `upload did not finish — the connection dropped before the whole body arrived (${e.message}). nothing was saved; try again.`,
+    });
+  });
+  if (!whole) {
+    throw new HTTPException(413, {
+      message: `expected a body of at most ${Math.floor(max / MB)} MB, received more. fix: send a smaller file.`,
+    });
+  }
+  // Not new Request(c.req.raw, …): that reads its signal, and Deno then logs a deprecation notice.
+  const { url, method, headers } = c.req.raw;
+  c.req.raw = new Request(url, { method, headers, body: bytes });
+  await next();
+};
+// POST /i sets its own cap after it knows the user, so a stranger cannot make the server hold a whole upload.
+app.use("*", (c, next) => c.req.path === "/i" ? next() : capBody(MB)(c, next));
+
 // Built from an array and joined, because this file was a single string with "\\n" in it —
 // which emits a LITERAL backslash-n, so every crawler saw one unparseable line and ding had
 // no robots rules at all. Any edit here must keep real newlines; check with `curl | od -c`.
@@ -2211,7 +2272,7 @@ export const feedPosts = (o: FeedQuery) => {
       ? sql`cid = ${o.cid}`
       : o.reactionsOnly || o.repliesTo || o.commentsOnly
       ? sql`parent_cid is not null`
-      : sql`parent_cid is null`
+      : sql`parent_cid is null and body <> ''`
   }
     ${usrs.length ? sql`and created_by = any(${usrs}::citext[])` : sql``}
     and tags @> ${tags}::text[] and ${visibleTo(rT, me)}
@@ -2604,7 +2665,7 @@ app.get("/", (c) => home(c));
 
 app.post("/login", async (c) => {
   const { email, password } = await form(c, "email", "password");
-  const [u] = await sql`select name, (password = crypt(${password}, password)) as ok from usr where email=${email}`;
+  const u = await checkPassword(c, sql`email=${email}`, password);
   if (!u) {
     return c.redirect(
       `/signup?error=email_not_found&email=${encodeURIComponent(email)}`,
@@ -4388,33 +4449,9 @@ app.get("/embed", async (c) => {
   ));
 });
 
-const MB = 1024 * 1024;
-
-app.post("/i", authed, async (c) => {
-  // Refuse on the DECLARED size first. Every check below needs the whole body in memory, so
-  // without this a caller that skips the client-side check makes the isolate buffer the lot
-  // just to reject it. The slack covers multipart framing around the file itself.
-  const declared = +(c.req.header("content-length") ?? 0);
-  if (declared > MAX_UPLOAD_BYTES + MB) {
-    throw new HTTPException(413, {
-      message: `upload is ${(declared / MB).toFixed(1)} MB — the limit is ${MAX_UPLOAD_BYTES / MB} MB.`,
-    });
-  }
-
-  // A client that goes away mid-upload (closed tab, dropped mobile connection, a proxy
-  // timing out) makes this throw "error reading a body from connection", which otherwise
-  // becomes a bare 500 and a stack trace in the logs — telling neither the user nor us
-  // anything actionable. It is a client-side truncation, so name it and return 400.
-  let f: FormData;
-  try {
-    f = await c.req.formData();
-  } catch (e) {
-    throw new HTTPException(400, {
-      message: `upload did not finish — the connection dropped before the whole file arrived (${
-        e instanceof Error ? e.message : e
-      }). nothing was saved; try again.`,
-    });
-  }
+// The slack over MAX_UPLOAD_BYTES covers the multipart framing around the file itself.
+app.post("/i", authed, capBody(MAX_UPLOAD_BYTES + MB / 16), async (c) => {
+  const f = await formData(c);
 
   // A ?submit= image click sends the image's URL, not its bytes, and the server copies it to R2. A post must not
   // hotlink: a foreign link can rot, change its bytes, or log every reader. The server picks the id. The extension
@@ -4842,7 +4879,8 @@ export const CRONS: { name: string; schedule: string; periodS: number; run: () =
     name: "ding-prune-unverified",
     schedule: "17 3 * * *",
     periodS: 86400,
-    // Unverified self-signups have no password, so no posts and no com rows: deletion is safe.
+    // Unverified self-signups have no password, so they wrote no com row. A DM may still name one (com.usrs has no foreign
+    // key), and visibleTo grants it by name: a named account stays, or the next holder of its name reads the DM.
     // `invited_by = name` limits it to self-signups (pending real invites stay). An org member stays too: Stripe bills
     // the seat until the owner removes it.
     run: async () => {
@@ -4850,6 +4888,7 @@ export const CRONS: { name: string; schedule: string; periodS: number; run: () =
         delete from usr
         where email_verified_at is null and invited_by = name and orgs_r = '{}'
           and created_at < now() - interval '7 days'
+          and not exists (select 1 from com where usrs @> array[name::text])
         returning name
       `;
       if (gone.length) console.log(`pruned ${gone.length} stale unverified signups`);

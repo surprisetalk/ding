@@ -14,10 +14,10 @@ import {
 const IMAGE_BOTS = ["@bot_lowpoly", "@bot_pixelsort", "@bot_dither"];
 const TEXT_BOTS = ["@bot_cowsay", "@bot_upgoerfive"];
 
-type Post = BotPost & { child_comments: { body: string; created_by: string }[] };
+type Post = BotPost & { child_comments: { body: string; created_by: string | null }[] };
 
 const hasBotMention = (p: Post) =>
-  p.child_comments.some((c) => c.created_by.startsWith("bot_") || /@bot_\w+/.test(c.body));
+  p.child_comments.some((c) => c.created_by?.startsWith("bot_") || /@bot_\w+/.test(c.body));
 
 export default async (api: Api) => {
   const age = await getLastPostAge(api, { replies: true });
