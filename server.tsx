@@ -1209,11 +1209,9 @@ const ActiveFilters = ({
 };
 
 const Reactions = (c: Com | ChildCom, votesOnly?: boolean) =>
-  Object.entries({
-    "▲": 0,
-    "▼": 0,
-    ...(votesOnly ? {} : c.reaction_counts || {}),
-  }).map(([k, v]) => (
+  Object.entries({ "▲": 0, "▼": 0, ...c.reaction_counts }).filter(([k]) => !votesOnly || k === "▲" || k === "▼").map((
+    [k, v],
+  ) => (
     <form
       key={k}
       method="post"
@@ -1300,7 +1298,9 @@ const inlineFmt = (s: string): BodyNode[] => {
   return out;
 };
 
-export const formatBody = (body: string): BodyNode[] => {
+// NOTE: Quotes nest at most 9 deep, and deeper marks fold into the last. Alternative: no bound. Each level is a recursive
+// call here and in the renderer, so a body of 4,096 ">" overflowed the stack and broke each page that showed it.
+export const formatBody = (body: string, depth = 0): BodyNode[] => {
   const out: BodyNode[] = [];
   const parts = body.split(/(```[\s\S]*?```)/g);
   for (const part of parts) {
@@ -1339,10 +1339,10 @@ export const formatBody = (body: string): BodyNode[] => {
       if (/^>\s?/.test(ln)) {
         const qs: string[] = [];
         while (i < lines.length && /^>\s?/.test(lines[i])) {
-          qs.push(lines[i].replace(/^>\s?/, ""));
+          qs.push(lines[i].replace(depth < 8 ? /^>\s?/ : /^(?:>\s?)+/, ""));
           i++;
         }
-        out.push(<blockquote>{formatBody(qs.join("\n"))}</blockquote>);
+        out.push(<blockquote>{formatBody(qs.join("\n"), depth + 1)}</blockquote>);
         continue;
       }
       const hm = ln.match(/^(#{1,6})\s+/);
@@ -2144,7 +2144,7 @@ const noAuthMsg =
 
 app.onError((err, c) => {
   const h = host(c), http = err instanceof HTTPException, status = http ? err.status : 500;
-  if (!http) console.error(err);
+  if (status >= 500) console.error(err);
   if (http && h === "api") {
     c.status(status);
     const challenge = err.getResponse().headers.get("www-authenticate") ??
@@ -3179,12 +3179,13 @@ app.get("/u", async (c) => {
           </form>
           {usr.custodial ? <a href="/key">download key (ding-key.json)</a> : (
             <span class="note-sm">
-              self-custody key{usr.pubkey && (
-                <>
-                  {" · "}
-                  <code title={usr.pubkey}>{usr.pubkey.slice(0, 8)}…</code>
-                </>
-              )}
+              {usr.pubkey
+                ? (
+                  <>
+                    self-custody key · <code title={usr.pubkey}>{usr.pubkey.slice(0, 8)}…</code>
+                  </>
+                )
+                : "no key yet: your first public post makes one"}
             </span>
           )}
         </div>
@@ -3307,7 +3308,7 @@ app.get("/n/unread", authed, async (c) => {
 app.get("/u/:name", async (c) => {
   const profileName = c.req.param("name");
   const viewerName = await viewer(c);
-  const isOwner = viewerName && viewerName == profileName;
+  const isOwner = viewerName?.toLowerCase() === profileName.toLowerCase(); // usr.name is citext
   const me = viewerName || "";
   const [[usr], tags, [follow]] = await Promise.all([
     sql`
@@ -3739,9 +3740,14 @@ app.post("/c/:cid{[0-9]{1,9}}/delete", authed, async (c) => {
 });
 
 app.get("/key", authed, async (c) => {
-  const [u] = await sql`select seckey_enc from usr where name = ${c.get("name")!}`;
-  if (!u?.seckey_enc)
-    throw new HTTPException(404, { message: "No custodial key to download — you're already self-custody." });
+  const [u] = await sql`select seckey_enc, pubkey from usr where name = ${c.get("name")!}`;
+  if (!u?.seckey_enc) {
+    throw new HTTPException(404, {
+      message: u?.pubkey
+        ? "No custodial key to download — you're already self-custody."
+        : "No key yet. Your first public post makes one: publish it, then download the key.",
+    });
+  }
   return c.body(await unwrapSecret(u.seckey_enc, KEY_WRAP_SECRET), 200, {
     "content-type": "application/json",
     "content-disposition": `attachment; filename="ding-key.json"`,
@@ -3902,12 +3908,14 @@ const createPost = async (
         }…". source: the labels. fix: shorten the #tag.`,
       });
     }
-    tags = l.tag;
-    orgs = l.org.map((t) => {
-      const org = storedOrg(usr.orgs_w, t);
-      if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
-      return org;
-    });
+    tags = [...new Set(l.tag)];
+    orgs = [
+      ...new Set(l.org.map((t) => {
+        const org = storedOrg(usr.orgs_w, t);
+        if (!org) throw new HTTPException(403, { message: `you cannot write to org *${t}` });
+        return org;
+      })),
+    ];
     const held = await heldNames(l.usr);
     usrs = [...held.values()];
     const unknown = l.usr.filter((u) => !held.has(u.toLowerCase()));
@@ -4364,6 +4372,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
               <textarea
                 aria-label="reply"
                 required
+                maxlength={4096}
                 name="body"
                 rows={6}
               >

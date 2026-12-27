@@ -1148,6 +1148,15 @@ Deno.test(
       },
     );
 
+    await t.step("a feed card shows its real vote counts, and no emoji reactions", async () => {
+      const [{ cid }] = await sql`insert into com (created_by, body, tags) values ('jane_doe', 'votable', '{votable}')
+        returning cid`;
+      for (const [by, r] of [["john_doe", "▲"], ["BugHunter42", "▲"], ["john_doe", "🎉"]])
+        await sql`insert into com (parent_cid, created_by, body) values (${cid}, ${by}, ${r})`;
+      const html = (await (await app.request("/?tag=votable")).text()).replace(/\s+/g, " ");
+      assertEquals([/▲ 2 ?</.test(html), /▼ 0 ?</.test(html), html.includes("🎉")], [true, true, false]);
+    });
+
     await t.step("GET /c?tag=humor&tag=bugs does not render single-tag header", async () => {
       const res = await app.request("/c?tag=humor&tag=bugs");
       assertEquals(res.status, 200);
@@ -3058,8 +3067,11 @@ Deno.test(
         const prev = Deno.env.get("R2_PUBLIC_URL");
         Deno.env.delete("R2_PUBLIC_URL");
         try {
-          const res = await app.request("/abc12345.png", { headers: { Host: "i.ding.bar" } });
-          assertEquals(res.status, 500);
+          const log = await logged(async () => {
+            const res = await app.request("/abc12345.png", { headers: { Host: "i.ding.bar" } });
+            assertEquals(res.status, 500);
+          });
+          assertStringIncludes(log, "R2_PUBLIC_URL"); // the page is generic, so the reason must reach the log
         } finally {
           if (prev) Deno.env.set("R2_PUBLIC_URL", prev);
         }
@@ -3448,6 +3460,11 @@ Deno.test("extractLinks", () => {
 const render = (body: string): string => String((jsx as any)("div", {}, formatBody(body)));
 
 Deno.test("formatBody", async (t) => {
+  await t.step("a body of only > marks renders, and its quotes stop nesting at 9", () => {
+    assertEquals(render(">".repeat(4096)).match(/<blockquote>/g)?.length, 9);
+    assertEquals(render("> a\n>> b").match(/<blockquote>/g)?.length, 2);
+  });
+
   await t.step("preserves symbols around italic, bold, code", () => {
     const out = render("_foo_ and **bar** and `baz`");
     assertEquals(out.includes("<em>_foo_</em>"), true);
@@ -3777,6 +3794,9 @@ Deno.test(
         assertStringIncludes(await res.text(), "at most 100 characters");
       }
       assertEquals((await send("#" + "😀".repeat(100))).status, 302); // code points, not UTF-16 units
+      assertEquals((await send("#twice #TWICE #once")).status, 302);
+      const [twice] = await sql`select tags from com where 'twice' = any(tags)`;
+      assertEquals(twice.tags, ["twice", "once"]);
       const many = await send(Array.from({ length: 101 }, (_, i) => `#t${i}`).join(" "));
       assertEquals(many.status, 400);
       assertStringIncludes(await many.text(), "at most 100 #tags, *orgs and @users. received: 101");
@@ -4645,7 +4665,14 @@ Deno.test(
       assertEquals(html.includes(`action="/invite"`), true);
       assertEquals(html.includes(`href="/o/secret"`), true);
       assertEquals(html.includes(">account</h2>"), true);
-      assertEquals(html.includes("self-custody key"), true); // john_doe has null seckey_enc
+      // john_doe has no key: the server makes one at the first public post, so this is not self-custody.
+      assertEquals([html.includes("no key yet"), html.includes("self-custody")], [true, false]);
+      const key = async () => (await app.request("http://api.ding.bar/key", { headers: { cookie } })).text();
+      assertStringIncludes(await key(), "No key yet");
+      await sql`update usr set pubkey = ${"a".repeat(64)} where name = 'john_doe'`;
+      assertStringIncludes(await (await app.request("/u", { headers: { cookie } })).text(), "self-custody key");
+      assertStringIncludes(await key(), "self-custody");
+      await sql`update usr set pubkey = null where name = 'john_doe'`;
       assertEquals(html.includes(`href="/key"`), false);
       assertEquals(html.includes("1 of 4 used"), true); // jane_doe is seeded as john's invitee
       assertEquals(html.includes(`href="/u/jane_doe"`), true);
@@ -4729,6 +4756,8 @@ Deno.test(
       const res = await app.request("/u/john_doe", { headers: { cookie } });
       const html = await res.text();
       assertEquals(html.includes("your public profile"), true);
+      const other = await (await app.request("/u/John_Doe", { headers: { cookie } })).text(); // names are citext
+      assertEquals(other.includes("your public profile"), true);
     });
 
     await t.step("POST /invite creates invitee, sends email, hub lists it as pending", async () => {
