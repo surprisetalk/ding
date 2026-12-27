@@ -44,7 +44,7 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 ## authentication
 
 - Signed cookies for browser sessions, `Secure` and `HttpOnly`. A plain-http GET of `ding.bar` gets a 301 to https, by
-  the `x-forwarded-proto` header that cloudflared passes on.
+  the `x-forwarded-proto` header that cloudflared passes on. An https answer carries HSTS for `ding.bar` alone.
 - Basic Auth for API access (bots).
 - `authed` middleware protects private routes. `some()` allows either method.
 - `checkPassword` is the one password check for `POST /login` and Basic Auth. `loginRate` allows 30 wrong passwords per

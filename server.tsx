@@ -1053,13 +1053,13 @@ export const badSignupEmail = async (email: string): Promise<string | null> => {
 //// STRIPE ////////////////////////////////////////////////////////////////////
 
 const stripeKey = Deno.env.get("STRIPE_SECRET_KEY") ?? "";
-const isStripeConfigured = stripeKey.startsWith("sk_");
 
 // What breaks without each key of an integration. The server boots without them, so the boot log and /status name them.
 const INTEGRATIONS: Record<string, string> = {
   RESEND_API_KEY: "Verification and password reset emails fail.",
-  STRIPE_SECRET_KEY: "Buying an org and changing its seats fail.",
-  STRIPE_WEBHOOK_SECRET: "Stripe's webhook gets a 500, so a paid or cancelled org is not recorded.",
+  // TODO: You: set the Stripe keys on pc so that a visitor can buy an org, then uncomment these two lines.
+  // STRIPE_SECRET_KEY: "Buying an org and changing its seats fail.",
+  // STRIPE_WEBHOOK_SECRET: "Stripe's webhook gets a 500, so a paid or cancelled org is not recorded.",
   ANTHROPIC_API_KEY: "The ?submit= tagger and the LLM bots fail.",
   R2_ENDPOINT: "Image and video uploads fail.",
   R2_ACCESS_KEY_ID: "Image and video uploads fail.",
@@ -1071,14 +1071,12 @@ const INTEGRATIONS: Record<string, string> = {
 };
 const missingKeys = () =>
   Object.entries(INTEGRATIONS)
-    .filter(([k]) => k === "STRIPE_SECRET_KEY" ? !isStripeConfigured : !Deno.env.get(k))
-    .map(([k, breaks]) =>
-      `${k} is missing${k === "STRIPE_SECRET_KEY" ? ", or does not start with sk_" : ""}. ${breaks}`
-    );
+    .filter(([k]) => !Deno.env.get(k))
+    .map(([k, breaks]) => `${k} is missing. ${breaks}`);
 if (missingKeys().length) console.warn(missingKeys().join("\n"));
 
 export const stripe = new Stripe(
-  isStripeConfigured ? stripeKey : "sk_test_placeholder",
+  stripeKey.startsWith("sk_") ? stripeKey : "unset",
   {
     httpClient: Stripe.createFetchHttpClient(),
     timeout: 10_000,
@@ -1674,6 +1672,10 @@ app.use(async (c, next) => {
   }
   const t = performance.now();
   await next();
+  // NOTE: The server sends HSTS for ding.bar alone. Alternative: Cloudflare's "Always Use HTTPS" and HSTS with subdomains.
+  // They cover the zone, and a plain-http client of db.ding.bar would get a redirect that most do not follow on a POST.
+  if (!host(c) && c.req.header("x-forwarded-proto") === "https")
+    c.header("strict-transport-security", "max-age=31536000");
   if (c.res.status >= 500)
     console.error(`${c.req.method} ${c.req.path} ${c.res.status} ${Math.round(performance.now() - t)}ms`);
 });

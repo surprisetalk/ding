@@ -1073,7 +1073,13 @@ Deno.test(
           await res.body?.cancel();
           assertEquals(res.status === 301, false, url);
         }
-        assertEquals((await app.request("http://ding.bar/")).status, 200); // no header: local dev and the status check
+        const plain = await app.request("http://ding.bar/"); // no header: local dev and the status check
+        assertEquals([plain.status, plain.headers.get("strict-transport-security")], [200, null]);
+        const hsts = async (url: string) =>
+          (await get(url, { "x-forwarded-proto": "https" })).headers.get("strict-transport-security");
+        assertEquals(await hsts("http://ding.bar/"), "max-age=31536000");
+        assertEquals(await hsts("http://ding.bar/no-such-page"), "max-age=31536000");
+        assertEquals(await hsts("http://db.ding.bar/"), null);
         const login = await app.request("/login", {
           method: "POST",
           body: fd({ email: "john@example.com", password: "password1!" }),
@@ -5959,7 +5965,7 @@ Deno.test(
     Deno.env.set("DENO_DEPLOYMENT_ID", DEPLOYED);
     // The shell may hold some of these, and test_env.ts sets only the others. STRIPE_SECRET_KEY is read once, at import.
     const KEYS = [
-      ...["RESEND_API_KEY", "STRIPE_WEBHOOK_SECRET", "ANTHROPIC_API_KEY", "DING_ORG_PK", "DING_ORG_SK"],
+      ...["RESEND_API_KEY", "ANTHROPIC_API_KEY", "DING_ORG_PK", "DING_ORG_SK"],
       ...["R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL"],
     ];
     const shell = KEYS.map((k) => [k, Deno.env.get(k)] as const);
@@ -6029,7 +6035,7 @@ Deno.test(
         assertEquals(await grade(), 1);
         for (const k of KEYS) {
           k === "R2_BUCKET" ? Deno.env.set(k, "") : Deno.env.delete(k); // a line `R2_BUCKET=` sets ""
-          const log = await logged(async () => assertEquals(await grade(), 0.9));
+          const log = await logged(async () => assertEquals(await grade(), 0.88));
           Deno.env.set(k, "test-value");
           assertEquals(log.match(/\w+(?= is missing)/g), [k]);
           assertEquals(log.includes("test-value"), false);

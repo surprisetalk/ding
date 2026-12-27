@@ -76,13 +76,6 @@
   3. Put `reddit` and `hmmm` back in the bot-run status condition.
   4. Asked 2026-11-20.
 
-- [ ] The hn bot posts Hacker News stories again. Blocker: you allow hnrss.org in the UniFi DNS filter.
-  1. The gateway intercepts all port-53 DNS from pc, public resolvers included, and answers hnrss.org with
-     203.0.113.250. It serves a block page under "UniFi SSL Certificate Authority", so Deno says "fetch failed".
-  2. In the UniFi console, find the filter that blocks hnrss.org (Ad Blocking or Content Filtering) and allow it.
-  3. On pc, `getent hosts hnrss.org` must print 159.89.243.242, and the bot-run status condition must score 1.
-  4. Failing since 2026-11-28.
-
 - [ ] @lectures.bsky.social posts one talk a day from a catalog Taylor curates. Blocker: you set fave.
   1. Open `bots/data/lectures.tsv`. Set `fave` to 1 on favorites and fill `tags`. Add rows from HN "favorite talks"
      threads until it holds 100.
