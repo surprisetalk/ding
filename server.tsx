@@ -154,7 +154,7 @@ const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)
 // hold would cut "https://x.org$.evil.example" to x.org. The rest of the URL is consumed, so a URL in its path or query is
 // no second host, but a URL after a joiner such as "," or "](" is.
 const URL_HOST_RE =
-  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s<>"\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
+  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s<\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
 
 // A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
 const urlHost = (authority: string) =>
@@ -1815,7 +1815,7 @@ const WS_WAIT_BYTES = 4 * MB, WS_MAX_BYTES = 4 * WS_WAIT_BYTES, WS_WAIT_MS = 30_
 const WS_PER_IP = 8, WS_TOTAL = 100, WS_OPEN_MS = 30_000;
 const wsSlots = new Set<{ ip: string; at: number; sock: WebSocket }>();
 // One drain response. Its lines wait in memory for the reader.
-const DRAIN_MAX_ROWS = 10_000, DRAIN_MAX_BYTES = 16 * MB;
+const DRAIN_MAX_ROWS = 10_000, DRAIN_MAX_BYTES = 4 * MB;
 
 // db.ding.bar node endpoint: POST ingests signed rows (per-row verify + rate-limit, drop bad);
 // GET drains the dht log oldest->newest by local seq, filtered by q=.
@@ -1898,7 +1898,18 @@ app.use("*", async (c, next) => {
       });
     }
     // The ping waits behind the rows that a slow reader has not taken, so Deno's default of 30 s drops a healthy one.
-    const { response, socket: sock } = Deno.upgradeWebSocket(c.req.raw, { idleTimeout: 120 });
+    const upgrade = () => {
+      try {
+        return Deno.upgradeWebSocket(c.req.raw, { idleTimeout: 120 });
+      } catch (e) {
+        throw new HTTPException(400, {
+          message: `expected a WebSocket handshake, received one that Deno refuses (${
+            e instanceof Error ? e.message : e
+          }). fix: connect with a WebSocket client.`,
+        });
+      }
+    };
+    const { response, socket: sock } = upgrade();
     const slot = { ip, at: now, sock };
     wsSlots.add(slot);
     let swept = after; // live rows move `after` too, so the sweeps keep their own cursor
@@ -1920,7 +1931,8 @@ app.use("*", async (c, next) => {
       after = seq;
     };
     const beatHb = (seq: bigint) => sock.send(JSON.stringify({ hb: String(seq) }));
-    // sock.send only buffers, so a sweep waits for the reader before each row. A slow reader finishes.
+    // sock.send only buffers, so a sweep waits for the reader before each row. A very slow reader (tens of KB a second) is
+    // still dropped, by the wait below or by an unanswered ping, and resumes from its last hb.
     const sweep = async () => {
       for (let more = true; more;) {
         const rows = await drainPage(
@@ -2248,7 +2260,7 @@ const noAuthMsg =
 
 app.onError((err, c) => {
   const h = host(c), http = err instanceof HTTPException, status = http ? err.status : 500;
-  if (status >= 500) console.error(err);
+  if (status >= 500 && status !== 503) console.error(err); // a 503 is a full server refusing one more client
   if (http && h === "api") {
     c.status(status);
     const challenge = err.getResponse().headers.get("www-authenticate") ??

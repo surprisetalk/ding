@@ -3443,6 +3443,10 @@ Deno.test("extractDomains", () => {
       ["https://nytimes.com”.evil.org/a", []],
       ["https://nytimes.com,%2eevil%2eorg/a", []],
       ["https://nytimes.com]@evil.org/a", []],
+      ['https://nytimes.com"@evil.org/a', []],
+      ["https://nytimes.com>@evil.org/a", []],
+      ['https://nytimes.com".evil.org/a', []],
+      ['see <https://x.org> and "https://y.org".', ["x.org", "y.org"]],
       ["https://user:p(w@y.org/a", ["y.org"]],
       ["https://👍🏽.ws", ["xn--on8h5e.ws"]],
       ["https://🇺🇸.ws", ["xn--w77hd.ws"]],
@@ -4394,7 +4398,7 @@ Deno.test(
       try {
         accept = false;
         await logged(async () => {
-          for (let i = 0; i < 9; i++) assertEquals((await open("9.9.9.9"))[0], 500); // a failed upgrade takes no slot
+          for (let i = 0; i < 9; i++) assertEquals((await open("9.9.9.9"))[0], 400); // a failed upgrade takes no slot
         });
         accept = true;
         await fill("9.9.9.9");
