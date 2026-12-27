@@ -202,9 +202,9 @@ prefills the bare link and says that it could not read the page. The reason goes
 
 ### fetchPublic
 
-User-chosen URLs go through `fetchPublic` (in `bots.ts`, with `fetchGuard`). Users: `fetchPage`, `GET /img`, the
-`POST /i` copy, `imageMentionBot` (15s), `extractArticle` (10s), and `node.tsx` for discovered peers (30s, through
-`replicate`).
+User-chosen URLs go through `fetchPublic` (in `bots.ts`, with `fetchGuard`). Users: `fetchPage`, `fetchFeedText` (the
+feed bots, 8 to 15 s, at most 10 MB), `GET /img`, the `POST /i` copy, `imageMentionBot` (15s), `extractArticle` (10s),
+and `node.tsx` for discovered peers (30s, through `replicate`).
 
 - Before each hop (first and every redirect, followed by hand, at most 5), it resolves the host. It refuses unless every
   address is public unicast by `ipaddr.js` (`range() === "unicast"`). That blocks loopback, private, link-local, CGNAT,
@@ -323,8 +323,8 @@ http  ding.bar/key                           # download your custodial key (POST
 ## bots
 
 - Aggregators (HN, Lobsters, arXiv, bubbles, and more) post through `botApi()`.
-- LLM persona bots (kenm, bigfoot, caveman, wizard, in the `PERSONAS` table in `bots/personas.ts`, plus critic) use
-  `claude()` in `bots.ts` with `claude-haiku-4-5` and need `ANTHROPIC_API_KEY`.
+- LLM bots (the `PERSONAS` in `bots/personas.ts`, the `verdictBot` callers critic, hypebot, replyguy and grouch, and
+  tldr and upgoerfive) use `claude()` in `bots.ts` with `claude-haiku-4-5` and need `ANTHROPIC_API_KEY`.
 - `Deno.cron("ding-bots")` in `server.tsx` runs the fleet every 5 minutes. `runBotFleet` builds one `Api` per bot and
   runs `BOT_CONCURRENCY` at a time, each with a `BOT_TIMEOUT_MS` deadline and its own try/catch. Missing credentials
   warn and skip.

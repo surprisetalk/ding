@@ -1124,8 +1124,16 @@ Deno.test(
       // A reaction copies its parent's tags, and the count must not take it for a post.
       const [{ cid }] = await sql`
         insert into com (created_by, body, tags) values ('jane_doe', 'one of a kind', '{countme}') returning cid`;
+      // Deleting a root blanks its body and keeps the row. The feed hides it, so each count does too.
+      await sql`insert into com (created_by, body, tags) values ('jane_doe', '', '{countme}')`;
       await sql`insert into com (parent_cid, created_by, body, tags) values (${cid}, 'john_doe', '▲', '{countme}')`;
       assertStringIncludes(await (await app.request("/c?tag=countme")).text(), `<p class="note">1 post</p>`);
+      const posts = async () => (await (await app.request("/c?usr=jane_doe")).text()).match(/(\d+) post/)?.[1];
+      const before = await posts();
+      await sql`insert into com (created_by, body, tags) values ('jane_doe', '', '{blanktag}')`;
+      assertEquals([typeof before, await posts()], ["string", before]);
+      assertEquals((await (await app.request("/u/jane_doe")).text()).includes("blanktag"), false);
+      assertStringIncludes(await (await app.request("/c?tag=c%23")).text(), `href="/?tag=c%23"`);
     });
 
     await t.step("GET /c?tag=humor&tag=bugs does not render single-tag header", async () => {
@@ -2142,7 +2150,13 @@ Deno.test(
         await sql`insert into com (created_by, body, tags) values ('jane_doe', 'jane own post', '{humor}') returning cid`;
       const res = await app.request(`/c/${seed.cid}`, { method: "POST", body: fd({ body: "▲" }), headers: janeAuth });
       assertEquals(res.status, 302);
-      assertEquals(res.headers.get("location")?.includes("err=self-react"), true);
+      assertEquals(res.headers.get("location"), `/c/${seed.cid}?err=self-react`);
+      // On a reply the error must not land behind the #fragment, where the server never sees it.
+      const [own] =
+        await sql`insert into com (created_by, body, parent_cid) values ('jane_doe', 'my reply', ${seed.cid})
+        returning cid`;
+      const again = await app.request(`/c/${own.cid}`, { method: "POST", body: fd({ body: "▲" }), headers: janeAuth });
+      assertEquals(again.headers.get("location"), `/c/${own.cid}?err=self-react`);
       const [cnt] = await sql`select count(*)::int as c from com where parent_cid = ${seed.cid} and body = '▲'`;
       assertEquals(cnt.c, 0);
       const [row] = await sql`select (c_reactions->'▲') as r from com where cid = ${seed.cid}`;
@@ -3954,7 +3968,7 @@ Deno.test(
       const long = hex(crypto.getRandomValues(new Uint8Array(8000))); // random, because Postgres compresses a repeated character
       const bad: [Record<string, unknown>, string, ("org" | "usr" | "flag" | "peer")?][] = [
         [buildMsg({ body: "no tags" }), "com_tags_pub_check"],
-        [buildMsg({ tags: ["bad"], body: "x".repeat(4097) }), "com_body_check"],
+        [buildMsg({ tags: ["bad"], body: "x".repeat(4097) }), "at most 4096 characters, received 4097"],
         [buildMsg({ tags: ["bad"], body: "nul \0 byte" }), 'lone surrogate in "body"'],
         [buildMsg({ tags: ["bad"], body: "half a pair \ud800" }), 'lone surrogate in "body"'],
         [buildMsg({ parent: "\0", body: "nul parent" }), 'lone surrogate in "parent"'],
@@ -4374,11 +4388,13 @@ Deno.test(
       const post = await signRow(
         "msg",
         nowSec(),
-        buildMsg({ orgs: [org.id], body: "team-only secret" }),
+        buildMsg({ orgs: [org.id], body: "team-only secret https://private.example/plan" }),
         sender.priv,
         sender.pub,
       );
-      assertEquals((await (await postDb([post])).json()).ok, 1);
+      // resolveThumbnail logs each page it cannot fetch, so an empty log means the server never visited the private link.
+      const log = await logged(async () => assertEquals((await (await postDb([post])).json()).ok, 1));
+      assertEquals(log.includes("private.example"), false, log);
       assertEquals((await sql`select orgs from dht where k = ${post.k}`)[0].orgs, [org.id]);
       assertEquals((await sql`select count(*)::int as n from com where hash = ${post.k}`)[0].n, 0); // dht-only
 

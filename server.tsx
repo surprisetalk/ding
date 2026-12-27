@@ -122,7 +122,10 @@ const escapeXml = (s: string) =>
 // Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
 // A closing paren stays when the URL opened one, as in https://en.wikipedia.org/wiki/Foo_(bar).
 const trimUrl = (url: string) => {
-  const core = url.replace(/[.,;:!?*'`\])]+$/, "");
+  // Not url.replace(/[…]+$/): that is quadratic in a run of punctuation.
+  let end = url.length;
+  while (end && ".,;:!?*'`])".includes(url[end - 1])) end--;
+  const core = url.slice(0, end);
   const open = core.split("(").length - core.split(")").length;
   const closes = url.slice(core.length).split(")").length - 1;
   return core + ")".repeat(Math.max(0, Math.min(open, closes)));
@@ -279,13 +282,13 @@ const deriveBody = async (body: string, isRoot: boolean) => {
 };
 
 //// LABEL PARSING /////////////////////////////////////////////////////////////
-// parseLabels / Labels / PFX live in dht.ts (shared with the CLI); re-exported above.
+// parseLabels / Labels / PFX live in dht.ts (shared with the CLI).
 
 // The usr and org name check in db.sql. The HTML pattern attribute and the server share it.
 const NAME_PATTERN = "^[0-9a-zA-Z_]{4,32}$";
 const NAME_RE = new RegExp(NAME_PATTERN);
 
-const SYM: Record<string, string> = { tag: "#", org: "*", usr: "@", www: "~" };
+const SYM: Record<string, string> = Object.fromEntries(Object.entries(PFX).map(([sym, k]) => [k, sym]));
 
 export const decodeLabels = (p: URLSearchParams) => {
   const res: string[] = [];
@@ -510,6 +513,13 @@ const ingestMsg = async (
       );
     }
   }
+  // deriveBody below runs regexes over the body, so its length is checked before them, not only by db.sql.
+  const bodyLen = [...(payload.body as string ?? "")].length;
+  if (kind === "msg" && bodyLen > 4096) {
+    throw new DhtReject(
+      `row ${k.slice(0, 8)}…: expected a body of at most 4096 characters, received ${bodyLen}. fix: shorten it.`,
+    );
+  }
   for (const f of ["tags", "orgs", "usrs", "members", "links"]) {
     const v = payload[f] ?? [];
     if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) {
@@ -559,7 +569,8 @@ const ingestMsg = async (
   }
 
   // Derivations (incl. the network thumbnail fetch) happen OUTSIDE the transaction.
-  const body = kind === "msg" ? (payload.body as string) ?? "" : "";
+  // An *org msg gets no com row, so nothing is derived from its body, and the server fetches none of its links.
+  const body = kind === "msg" && !orgs.length ? (payload.body as string) ?? "" : "";
   // dht.tags stays sorted (canonical); com.tags keeps submission order so the rendered feed
   // is byte-for-byte unchanged for existing users (the local /c path passes the original order).
   const comTags = opts.comTags ?? tags;
@@ -2211,7 +2222,7 @@ const topTags = (who: string) =>
     select t.tag, count(distinct t.cid)::int as posts,
            count(*) filter (where r.body = '▲')::int as ups
       from (select unnest(tags) as tag, cid from com
-             where created_by = ${who} and parent_cid is null
+             where created_by = ${who} and parent_cid is null and body <> ''
                and orgs = '{}' and usrs = '{}' and tags <> '{}') t
       left join com r on r.parent_cid = t.cid and char_length(r.body) = 1
      group by t.tag order by ups desc, posts desc, t.tag limit 12`;
@@ -3989,7 +4000,7 @@ app.post("/c/:p?", async (c) => {
   }
 
   const thread = () => (r.grandparent ? `/c/${r.grandparent}#${r.parentCid}` : `/c/${r.parentCid}`);
-  if (r.kind === "self") return c.redirect(`${thread()}?err=self-${r.what}`);
+  if (r.kind === "self") return c.redirect(`/c/${r.parentCid}?err=self-${r.what}`);
   if (r.kind === "flagged") return c.redirect(thread());
   if (r.kind === "unreacted") {
     const ref = refBack(c);
@@ -4083,7 +4094,7 @@ app.post("/p", async (c) => {
     on conflict (uid, kind, val) do update set vote = excluded.vote, created_at = current_timestamp`;
   if (host(c) === "api") {
     const [st] = await prefStat(n, kind, val);
-    return c.json({ label: `${Object.keys(PFX).find((k) => PFX[k] === kind)}${val}`, vote: st.vote, ups: st.ups });
+    return c.json({ label: SYM[kind] + val, vote: st.vote, ups: st.ups });
   }
   return c.redirect(back);
 });
@@ -4178,7 +4189,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
       : [null];
     const tagCount = singleTag
       ? (
-        await sql`select count(*)::int as count from com where parent_cid is null and tags @> ${[
+        await sql`select count(*)::int as count from com where parent_cid is null and body <> '' and tags @> ${[
           singleTag,
         ]}::text[] and ${visibleTo(rT, n || "")}`
       )[0].count
@@ -4190,7 +4201,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
       : null;
     const usrRow = singleUsr
       ? (
-        await sql`select (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and ${
+        await sql`select (select count(*)::int from com where created_by = ${singleUsr} and parent_cid is null and body <> '' and ${
           visibleTo(rT, n || "")
         }) as post_count from usr u where u.name = ${singleUsr}`
       )[0]
@@ -4220,7 +4231,7 @@ app.get("/c/:cid{[0-9]{1,9}}?", async (c) => {
               head={<>#{singleTag}</>}
               vote={n && labelPref && <LabelVote label={`#${singleTag}`} vote={labelPref.vote} ups={labelPref.ups} />}
               note={<>{tagCount} post{tagCount === 1 ? "" : "s"}</>}
-              postTo={<a href={`/?tag=${singleTag}`}>post to #{singleTag}</a>}
+              postTo={<a href={`/?tag=${encodeURIComponent(singleTag)}`}>post to #{singleTag}</a>}
             />
           )}
           {singleOrg && (
@@ -4570,14 +4581,13 @@ app.post("/i", authed, capBody(MAX_UPLOAD_BYTES + MB / 16), async (c) => {
       message: "too many uploads. expected: at most 30 a minute. received: more. fix: wait a minute.",
     });
   }
-  const ext = m[2].toLowerCase();
   const bytes = new Uint8Array(await file.arrayBuffer());
   // The id is chosen by the client, so it is an authenticated write to a key anyone who has
   // seen the image can name: without this any logged-in user could PUT over someone else's
   // upload and every post embedding it would show the new bytes. Conflicts are the caller's
   // to resolve (client.js just draws another random id), never ours to resolve by overwriting.
   try {
-    await r2.uploadToR2(bytes, `${m[1]}.${ext}`, MIME_BY_EXT[ext], "i/", true);
+    await r2.uploadToR2(bytes, id, MIME_BY_EXT[m[2]], "i/", true);
   } catch (e) {
     if (!(e instanceof R2Conflict)) throw e;
     throw new HTTPException(409, {

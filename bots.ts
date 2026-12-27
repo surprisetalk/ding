@@ -1077,14 +1077,14 @@ export async function imageMentionBot(api: Api, opts: {
   if (failures.length) console.error(`@${api.botUsername}: ${failures.length} failed\n  ${failures.join("\n  ")}`);
 }
 
-// One post per run, gated on time since the bot's last post. make returns the body
-// (or null to skip today); a failed post throws so the runner records the failure.
+// One post per run, gated on time since the bot's last post. make returns the body.
+// A failed post throws so the runner records the failure.
 // REVIEW: make may return {body, tags} so lectures can add each row's tags. Alternative: a
 // `tags` callback on the options. It splits one post's body and tags across two calls.
 export async function dailyPostBot(api: Api, opts: {
   tags: string;
   minGapMs?: number;
-  make: () => string | { body: string; tags: string } | null | Promise<string | { body: string; tags: string } | null>;
+  make: () => string | { body: string; tags: string } | Promise<string | { body: string; tags: string }>;
 }) {
   const ageMs = await getLastPostAge(api);
   console.log(`Last post was ${(ageMs / 3_600_000).toFixed(1)}h ago`);
@@ -1093,7 +1093,6 @@ export async function dailyPostBot(api: Api, opts: {
     return;
   }
   const made = await opts.make();
-  if (made == null) return;
   const { body, tags } = typeof made === "string" ? { body: made, tags: opts.tags } : made;
   console.log(`Posting: ${body.split("\n")[0].slice(0, 80)}`);
   // Throw, never Deno.exit — under the in-server cron an exit would kill the whole process.
