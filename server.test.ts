@@ -40,6 +40,7 @@ import cowsayBot from "./bots/cowsay.ts";
 import { BOTS } from "./bots/mod.ts";
 import { LECTURES_PATH, parseLectures } from "./bots/lectures.ts";
 import { jsx } from "@hono/hono/jsx";
+import { parseHTML } from "linkedom";
 import { pgtemp } from "@surprisetalk/pgtemp";
 import pg from "postgres";
 import process from "node:process";
@@ -482,6 +483,27 @@ Deno.test(
       assertEquals(again.status, 400);
       assertStringIncludes(await again.text(), "already used");
     });
+
+    await t.step(
+      "POST /password refuses a valid link whose account is gone, and an unsigned one learns nothing",
+      async () => {
+        const email = "pruned@example.com";
+        const reset = async (token: string, email: string) => {
+          const res = await app.request("/password", {
+            method: "post",
+            body: fd({ email, token, password: "password1!" }),
+          });
+          return { status: res.status, cookie: res.headers.get("set-cookie"), text: await res.text() };
+        };
+        const gone = await reset(await emailToken(new Date(), email), email);
+        assertEquals([gone.status, gone.cookie], [404, null]);
+        assertStringIncludes(gone.text, "/signup");
+        // A link signed for one address must not say whether another address has an account.
+        const other = await emailToken(new Date(), "john@example.com");
+        const [missing, held] = [await reset(other, email), await reset(other, "jane@example.com")];
+        assertEquals([missing.status, missing.text], [400, held.text]);
+      },
+    );
 
     await t.step("GET /password with no token or a stale one shows expired-link page", async () => {
       for (const url of ["/password", "/password?email=john@example.com&token=123:bogus"]) {
@@ -2086,25 +2108,35 @@ Deno.test(
       assertEquals({ ...row }, { body: "", thumb: null, links: [], mentions: [], domains: [] });
     });
 
-    await t.step("a deleted reply leaves its parent's c_comments once, whatever the parent is", async () => {
-      postRate.clear();
-      for (const body of ["a parent", "", "👍"]) {
-        const [p] = await sql`insert into com (parent_cid, created_by, body, c_comments, c_reactions)
+    await t.step(
+      "a deleted reply leaves ?replies_to= and its parent's c_comments once, whatever the parent is",
+      async () => {
+        postRate.clear();
+        for (const body of ["a parent", "", "👍"]) {
+          const [p] = await sql`insert into com (parent_cid, created_by, body, c_comments, c_reactions)
           values (301, 'jane_doe', ${body}, 2, '▲=>1') returning cid`;
-        const counts = async () => {
-          const [row] = await sql`select c_comments, c_reactions->'▲' as ups from com where cid = ${p.cid}`;
-          return [body, row.c_comments, row.ups];
-        };
-        const reply = await app.request(`/c/${p.cid}`, { method: "POST", body: fd({ body: "hi" }), headers: jAuth });
-        assertEquals([reply.status, await counts()], [302, [body, 3, "1"]]);
-        const [mine] = await sql`select cid from com where parent_cid = ${p.cid}`;
-        for (let i = 0; i < 2; i++) {
-          const del = await app.request(`/c/${mine.cid}/delete`, { method: "POST", body: fd({}), headers: jAuth });
-          assertEquals([del.status, await counts()], [302, [body, 2, "1"]]);
+          const counts = async () => {
+            const [row] = await sql`select c_comments, c_reactions->'▲' as ups from com where cid = ${p.cid}`;
+            return [body, row.c_comments, row.ups];
+          };
+          const reply = await app.request(`/c/${p.cid}`, { method: "POST", body: fd({ body: "hi" }), headers: jAuth });
+          assertEquals([reply.status, await counts()], [302, [body, 3, "1"]]);
+          const [mine] = await sql`select cid from com where parent_cid = ${p.cid}`;
+          const listed = async () => {
+            const res = await app.request("/c?replies_to=jane_doe&sort=new", {
+              headers: { accept: "application/json" },
+            });
+            return ((await res.json()) as { cid: number }[]).some((r) => r.cid === mine.cid);
+          };
+          assertEquals(await listed(), true);
+          for (let i = 0; i < 2; i++) {
+            const del = await app.request(`/c/${mine.cid}/delete`, { method: "POST", body: fd({}), headers: jAuth });
+            assertEquals([del.status, await counts(), await listed()], [302, [body, 2, "1"], false]);
+          }
         }
-      }
-      postRate.clear();
-    });
+        postRate.clear();
+      },
+    );
 
     await t.step("the delete page of a signed public post says that the public log keeps it", async () => {
       postRate.clear();
@@ -3481,6 +3513,11 @@ Deno.test("extractDomains", () => {
       ['https://nytimes.com".evil.org/a', []],
       ['see <https://x.org> and "https://y.org".', ["x.org", "y.org"]],
       ["https://user:p(w@y.org/a", ["y.org"]],
+      ["[w](https://x.org/a_(b))", ["x.org"]],
+      ["[w](https://x.org(a).evil.example)", []],
+      ["[w](https://x.org(a)@evil.example)", ["evil.example"]],
+      ["[w](https://x.org(a)<@evil.example)", []],
+      ["https://x.org,.evil.example<b", []],
       ["https://👍🏽.ws", ["xn--on8h5e.ws"]],
       ["https://🇺🇸.ws", ["xn--w77hd.ws"]],
       ["https://€.com", ["xn--lzg.com"]],
@@ -3654,6 +3691,21 @@ Deno.test("formatBody", async (t) => {
     assertEquals(out.includes(`href="https://en.wikipedia.org/wiki/Foo_(bar)"`), true);
   });
 
+  await t.step("markdown link keeps balanced parens, and any other link renders as before", () => {
+    const wiki = "https://en.wikipedia.org/wiki/Mercury_(planet)";
+    const link = (url: string) =>
+      `<a href="${url}"><span class="md-syntax">[</span>w<span class="md-syntax">](${url})</span></a>`;
+    for (
+      const [body, want] of [
+        [`[w](${wiki}).`, `${link(wiki)}.`],
+        [`([w](${wiki}))`, `(${link(wiki)})`],
+        ["[w](https://x.org/a) (b)", `${link("https://x.org/a")} (b)`],
+        ["[w](https://x.org/a(b)", link("https://x.org/a(b")],
+        ["[w](https://x.org/a(b(c)))", `${link("https://x.org/a(b(c")}))`],
+      ]
+    ) { assertEquals(render(body), `<div><p>${want}</p></div>`, body); }
+  });
+
   await t.step("bare URL wrapped in parens keeps parens outside link", () => {
     const out = render("(see https://example.com)");
     assertEquals(out.includes(`href="https://example.com"`), true);
@@ -3683,6 +3735,60 @@ Deno.test("formatBody", async (t) => {
     const out = render("[x](javascript:alert(1))");
     assertEquals(out.includes(`href="javascript:`), false);
   });
+});
+
+//// CLIENT JS TESTS //////////////////////////////////////////////////////////
+
+Deno.test("client.js: a draft is saved without its unfinished uploads, and is gone once published or cleared", async () => {
+  const js = await Deno.readTextFile(new URL("./public/client.js", import.meta.url));
+  const store = new Map<string, string>();
+  const sessionStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  };
+  const load = () => {
+    const { document, Event: DomEvent } = parseHTML(
+      `<form class="upload-form" action="/c"><textarea name="body"></textarea><input type="file" data-upload></form>`,
+    );
+    // deno-lint-ignore no-explicit-any
+    const [form, ta, file] = ["form", "textarea", "input"].map((s) => document.querySelector(s) as any);
+    // linkedom has no form owner and no text selection.
+    Object.defineProperty(ta, "form", { value: form });
+    ta.setSelectionRange = ta.focus = () => {};
+    const win = new EventTarget();
+    // Each upload stays unfinished, as when the navigation aborts it.
+    new Function("document", "sessionStorage", "globalThis", "Event", "fetch", js)(
+      document,
+      sessionStorage,
+      win,
+      DomEvent, // linkedom refuses Deno's own Event
+      () => new Promise(() => {}),
+    );
+    const leave = () => (win.dispatchEvent(new Event("pagehide")), [...store.values()]);
+    const publish = () => form.dispatchEvent(new DomEvent("submit"));
+    return { ta, file, leave, publish };
+  };
+
+  const page = load();
+  page.ta.value = "hello";
+  assertEquals(page.leave(), ["hello"]);
+  // Back: the browser shows the same page again, and its script does not rerun.
+  page.ta.value = "";
+  assertEquals(page.leave(), []);
+  page.ta.value = "hello";
+  page.leave();
+  page.publish();
+  assertEquals(page.leave(), []);
+
+  const next = load();
+  assertEquals(next.ta.value, "");
+  next.ta.value = "look";
+  next.file.files = [new File(["x"], "clip.mp4", { type: "video/mp4" })];
+  next.file.onchange();
+  assertStringIncludes(next.ta.value, "look\nhttps://i.ding.bar/");
+  assertEquals(next.leave(), ["look"]);
+  assertEquals(load().ta.value, "look");
 });
 
 //// DHT ////////////////////////////////////////////////////////////////////////

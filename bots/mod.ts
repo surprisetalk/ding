@@ -43,8 +43,8 @@ import upgoerfive from "./upgoerfive.ts";
 import welcome from "./welcome.ts";
 import youtube from "./youtube.ts";
 
-// The fleet. Key = bot name = bots/<name>.ts = the BOT_<NAME>_EMAIL/_PASSWORD env prefix
-// (uppercased). The cron in server.tsx and `deno task bot <name>` are the only
+// The fleet. Key = bot name (bots/<name>.ts, or an entry of personas in bots/personas.ts) = the
+// BOT_<NAME>_EMAIL/_PASSWORD env prefix (uppercased). The cron in server.tsx and `deno task bot <name>` are the only
 // callers.
 export const BOTS: Record<string, (api: Api) => void | Promise<void>> = {
   ...personas,

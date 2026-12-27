@@ -5,6 +5,7 @@ import {
   dailyPostBot,
   decodeEntities,
   extractPubDate,
+  firstLink,
   imageMentionBot,
   isFresh,
   isLinkPost,
@@ -52,6 +53,19 @@ Deno.test("isLinkPost: a url with little prose", () => {
     "three distinct points, each worth examining. First, the epistemic frame. " +
     "Second, the causal claim. Third, the implications. See https://example.com/a";
   assertEquals(isLinkPost(body), false);
+});
+
+Deno.test("firstLink: keeps balanced parentheses, and stops at the one that closes markdown or prose", () => {
+  const wiki = "https://en.wikipedia.org/wiki/Mercury_(planet)";
+  for (
+    const [body, want] of [
+      [`see ${wiki} now`, wiki],
+      [`[w](${wiki})`, wiki],
+      [`(see ${wiki})`, wiki],
+      ["[t](https://a.example/x)", "https://a.example/x"],
+      ["no link", null],
+    ] as const
+  ) { assertEquals(firstLink(body), want, body); }
 });
 
 Deno.test("isFresh: inside MAX_AGE_MS, tolerates clock skew, throws on a bad timestamp", () => {
@@ -294,7 +308,9 @@ const verdictApi = (opts: {
   return { api, posts };
 };
 
-const freshPost = (cid: number): Post => ({
+const freshPost = (cid: number): Post & { usrs: string[]; orgs: string[] } => ({
+  usrs: [],
+  orgs: [],
   cid,
   parent_cid: null,
   body: `post ${cid}: some perfectly ordinary prose content here`,
@@ -455,6 +471,18 @@ Deno.test("verdictBot: bot-authored candidates are excluded", async () => {
       verdicts: { up: (api2, p) => reply(api2, p.cid, "▲") },
     }));
   assertEquals(posts, [{ cid: 2, body: "▲" }]);
+});
+
+Deno.test("verdictBot: a DM or an *org post stays out of the prompt that writes public notes", async () => {
+  const { api } = verdictApi({
+    fresh: [freshPost(1), { ...freshPost(2), usrs: ["bot_test"] }, { ...freshPost(3), orgs: ["secret"] }],
+  });
+  let prompt = "";
+  await withClaude("", () => verdictBot(api, { system: "judge", verdicts: {} }), (init) => {
+    prompt = JSON.parse(String(init?.body)).messages[0].content;
+    return Promise.resolve(Response.json({ content: [{ text: "[]" }] }));
+  });
+  assertEquals(prompt.match(/cid=\d+/g), ["cid=1"]);
 });
 
 // ---- scanBot ----
@@ -989,6 +1017,22 @@ Deno.test("blogs: an old post that was edited is not new, and <updated> alone st
   const { api, posts } = postingApi();
   await withFetch(feedOf, () => blogs(api));
   assertEquals(posts, ["T\n\nhttps://b.example/new\n\nvia B"]);
+});
+
+Deno.test("blogs: a newer micropost does not hide the blog's older essay", async () => {
+  const item = (title: string, hours: number) =>
+    `<item><title>${title}</title><link>https://a.example/${hours}</link><pubDate>${
+      new Date(Date.now() - hours * 3_600_000).toISOString()
+    }</pubDate></item>`;
+  const { api, posts } = postingApi();
+  await withFetch(
+    (url) =>
+      url.endsWith("blogs.json")
+        ? Response.json([{ title: "A", feed: "https://a.example" }])
+        : new Response(item("Micropost", 1) + item("Real essay", 3)),
+    () => blogs(api),
+  );
+  assertEquals(posts, ["Real essay\n\nhttps://a.example/3\n\nvia A"]);
 });
 
 Deno.test("rssBot: a page without items throws, and a timeout names the feed and the bound", async () => {

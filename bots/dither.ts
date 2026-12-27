@@ -67,11 +67,4 @@ export async function toBraille(imageBytes: Uint8Array): Promise<string> {
   return lines.join("\n");
 }
 
-export default (api: Api) =>
-  imageMentionBot(api, {
-    transform: async (bytes, post) => {
-      const braille = await toBraille(bytes);
-      console.log(`cid=${post.cid}: ${braille.length} chars`);
-      return braille;
-    },
-  });
+export default (api: Api) => imageMentionBot(api, { transform: toBraille });

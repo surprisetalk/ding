@@ -57,7 +57,8 @@ const fetchFeed = async (b: Blog): Promise<Item[]> => {
     "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.5",
     FETCH_TIMEOUT_MS,
   );
-  return parseItems(xml, b);
+  // sweepFeeds keeps only the newest item of each feed, so the filter runs before it.
+  return parseItems(xml, b).filter((i) => !LOW_SIGNAL_TITLE.test(i.title));
 };
 
 export default async (api: Api) => {
@@ -77,7 +78,6 @@ export default async (api: Api) => {
   const posted = await getPostedUrls(api, newestPerFeed.map((i) => i.link));
   const todo = newestPerFeed
     .filter((i) => !posted.has(i.link))
-    .filter((i) => !LOW_SIGNAL_TITLE.test(i.title.trim()))
     .sort((a, b) => +b.pubDate - +a.pubDate);
   console.log(`${todo.length} items after dedup; posting up to ${MAX_POSTS}`);
 

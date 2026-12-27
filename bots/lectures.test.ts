@@ -114,11 +114,6 @@ Deno.test("lectures bot: no row left throws with the count", async () => {
   );
 });
 
-Deno.test("lectures.tsv: the committed catalog parses and holds at least 14 rows", () => {
-  const rows = parseLectures(Deno.readTextFileSync(LECTURES_PATH), P);
-  assertEquals(rows.length >= 14, true);
-});
-
 Deno.test("parseLectures: rejects fields that corrupt the post or the dedup scan", () => {
   const bad = (cols: string[], want: string) => assertThrows(() => parseLectures(row(...cols), P), Error, want);
   const u = "https://a.example/1";

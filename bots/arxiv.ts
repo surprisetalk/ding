@@ -58,7 +58,7 @@ async function hasDigestForToday(api: Api): Promise<boolean> {
     `/c?usr=${api.botUsername}&sort=new&limit=1`,
   );
   const today = new Date().toISOString().slice(0, 10);
-  return posts.some((p) => p.body.startsWith(`arXiv ${category}`) && p.created_at?.slice(0, 10) === today);
+  return posts.some((p) => p.body.startsWith(`arXiv ${category}`) && p.created_at.slice(0, 10) === today);
 }
 
 function buildDigest(items: ArxivItem[]): { body: string; included: ArxivItem[] } {
@@ -69,8 +69,7 @@ function buildDigest(items: ArxivItem[]): { body: string; included: ArxivItem[] 
     const title = item.title.length > 80 ? item.title.slice(0, 77) + "..." : item.title;
     const entry = `\n- ${title}\n  ${item.link}`;
     if (body.length + entry.length > 1400) {
-      const remaining = items.length - included.length;
-      if (remaining > 0) body += `\n\n...and ${remaining} more`;
+      body += `\n\n...and ${items.length - included.length} more`;
       break;
     }
     body += entry;

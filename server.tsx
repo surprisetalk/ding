@@ -154,7 +154,7 @@ const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)
 // hold would cut "https://x.org$.evil.example" to x.org. The rest of the URL is consumed, so a URL in its path or query is
 // no second host, but a URL after a joiner such as "," or "](" is.
 const URL_HOST_RE =
-  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s<\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
+  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
 
 // A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
 const urlHost = (authority: string) =>
@@ -165,8 +165,10 @@ export const extractDomains = (b: string): string[] => {
   for (const [, name, rest] of b.matchAll(URL_HOST_RE)) {
     const host = urlHost(name);
     // A browser opens "https://x.org,.evil.example" and "https://x.org]@evil.example" on evil.example, so x.org is no
-    // domain of theirs. "https://x.org—dash" has no more labels than x.org, so its rest is prose.
-    if (!host || rest.includes("@") || urlHost(name + rest).split(".").length > host.split(".").length) continue;
+    // domain of theirs. "https://x.org—dash" has no more labels than x.org, so its rest is prose. A bare link ends at "<",
+    // but a markdown link's URL runs past it.
+    if (!host || rest.includes("@") || urlHost(name + rest.split("<")[0]).split(".").length > host.split(".").length)
+      continue;
     out.add(host);
   }
   return [...out];
@@ -587,7 +589,7 @@ const ingestMsg = async (
       throw new DhtReject(
         `row ${
           k.slice(0, 8)
-        }…: expected a peer row of at most ${PEER_ROW_MAX} bytes, received ${bytes}. fix: advertise fewer origins (MY_IPS) or queries (PEER_QUERIES).`,
+        }…: expected a peer row of at most ${PEER_ROW_MAX} bytes, received ${bytes}. fix: advertise fewer origins (MY_IPS) or queries.`,
       );
     }
   }
@@ -1273,8 +1275,10 @@ const LabelVote = (
 // deno-lint-ignore no-explicit-any
 type BodyNode = any;
 
+// A markdown link's URL runs to the ")" that balances its parentheses, or else to the first ")".
+// The lookahead fails a URL without a ")" in one scan, so a body of "[" costs no more than its labels do.
 const INLINE_RE =
-  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))|(https?:\/\/(?:[^\s<()]+|\([^\s<()]*\))+)/g;
+  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))|(https?:\/\/(?:[^\s<()]+|\([^\s<()]*\))+)/g;
 
 const isImageUrl = (u: string) => /\.(?:jpe?g|png|gif|webp|svg)(?:\?[^\s]*)?$/i.test(u);
 
@@ -2460,7 +2464,9 @@ const feedPosts = (o: FeedQuery) => {
     mens.length ? sql`and (usrs && ${mens}::text[] or mentions && ${mens.map((m) => m.toLowerCase())}::text[])` : sql``
   }
     ${www.length ? sql`and domains && ${www}::text[]` : sql``}
-    ${o.repliesTo ? sql`and parent_cid in (select cid from com where created_by = ${o.repliesTo})` : sql``}
+    ${
+    o.repliesTo ? sql`and body <> '' and parent_cid in (select cid from com where created_by = ${o.repliesTo})` : sql``
+  }
     ${o.reactionsOnly ? sql`and char_length(body) = 1` : sql``}
     ${o.commentsOnly ? sql`and char_length(body) > 1` : sql``}
     ${o.q ? sql`and to_tsvector('english', body) @@ plainto_tsquery('english', ${o.q})` : sql``}
@@ -2965,9 +2971,15 @@ app.post("/password", async (c) => {
     }
     const [u] =
       await sql`update usr set password = crypt(${password}, gen_salt('bf', 8)), email_verified_at = coalesce(email_verified_at, now()) where email = ${email} returning name`;
+    if (!u) {
+      throw new HTTPException(404, {
+        message:
+          "expected an account for this reset link, received none: an unverified signup is removed after 7 days. fix: sign up again at /signup.",
+      });
+    }
     return u;
   });
-  if (u) await setSignedCookie(c, "name", u.name, cookieSecret, cookieOpts);
+  await setSignedCookie(c, "name", u.name, cookieSecret, cookieOpts);
   return ok(c);
 });
 
@@ -4009,8 +4021,8 @@ const createPost = async (
         // then finds no row, so it cannot subtract twice. The body test skips a row that /c/:cid/delete blanked and
         // subtracted meanwhile. The reaction's lock also holds off new replies to it, and the last statement sees each
         // reply that committed before it.
-        // NOTE: A reaction with replies turns blank, and any other is deleted. Alternative: blank every one. The inbox,
-        // its badge, and ?replies_to= would then list each un-react as a deleted reply.
+        // NOTE: A reaction with replies turns blank, and any other is deleted. Alternative: blank every one. Each
+        // un-react would then leave a dead row, which every list has to skip.
         await sql.begin(async (tx) => {
           await tx`select 1 from com where cid = ${pid} for no key update`;
           const [held] = await tx`select 1 from com where cid = ${existing.cid} and body = ${body} for update`;

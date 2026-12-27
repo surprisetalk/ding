@@ -533,7 +533,7 @@ async function fetchPost(api: Api, cid: number): Promise<Post | null> {
 }
 
 export function firstLink(body: string): string | null {
-  return body.match(/https?:\/\/[^\s)]+/)?.[0] ?? null;
+  return body.match(/https?:\/\/(?:[^\s()]|\([^\s()]*\))+/)?.[0] ?? null;
 }
 
 export function isLinkPost(body: string): boolean {
@@ -723,6 +723,8 @@ type Candidate = {
   created_by: string | null; // null for a foreign author
   created_at: string;
   c_comments: number;
+  usrs: string[];
+  orgs: string[];
 };
 
 // The shared "worth replying to" filter: not mine, not already handled, fresh, and with
@@ -798,6 +800,9 @@ export async function verdictBot(api: Api, opts: {
     minBodyLen: 20,
     excludeBots: true,
     reacted,
+    // NOTE: A post that names @users or *orgs stays out of the shared prompt, or a public note could quote it.
+    // Alternative: one call per private post. The bots could then answer DMs, but each one costs a call.
+    extra: (p) => !p.usrs.length && !p.orgs.length,
   })).slice(0, 10);
   console.log(`Judging ${candidates.length} candidates`);
   if (!candidates.length) return;
@@ -1020,7 +1025,6 @@ export async function mentionResponderBot(api: Api, opts: {
 export async function imageMentionBot(api: Api, opts: {
   transform: (
     imageBytes: Uint8Array,
-    post: Post,
   ) => Promise<string | { bytes: Uint8Array; ext: string; contentType: string }>;
 }) {
   let replies = 0;
@@ -1049,7 +1053,7 @@ export async function imageMentionBot(api: Api, opts: {
       // POST /i takes at most 25 MB, so every image hosted on ding fits.
       const img = await readCapped(imgRes.body, 25 * 1024 * 1024);
       if (!img.whole) throw new Error("expected an image of at most 25 MB, received more");
-      const out = await opts.transform(img.bytes, post);
+      const out = await opts.transform(img.bytes);
       let body: string;
       if (typeof out === "string") body = out;
       else {

@@ -1,6 +1,8 @@
 // Mirrors MAX_UPLOAD_BYTES in server.tsx. This is only the pre-flight check and the
 // "max 25 MB" copy below — POST /i enforces the real limit.
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+// i.ding.bar URLs that a textarea holds before the server has their bytes. Leaving the page aborts those uploads.
+const uploading = new Set();
 
 (() => {
   const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -67,6 +69,7 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
       const url = "https://i.ding.bar/" + id;
       localSrc.set(url, URL.createObjectURL(file));
       insertAt(ta, url);
+      uploading.add(url);
       setPending(form, 1);
       const fd = new FormData();
       fd.append("id", id);
@@ -95,6 +98,7 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
         setValue(ta, ta.value.replace(url, "").replace(/\n{3,}/g, "\n\n"));
         alert("upload error: " + file.name + " — " + e);
       } finally {
+        uploading.delete(url);
         setPending(form, -1);
       }
     }
@@ -332,7 +336,13 @@ if (fr) {
   let submitted = false;
   ta.form.addEventListener("submit", () => submitted = true);
   globalThis.addEventListener("pagehide", () => {
-    if (!submitted && ta.value) sessionStorage.setItem(KEY, ta.value);
+    const draft = [...uploading].reduce(
+      (s, url) => s.replace(url, "").replace(/\n{3,}/g, "\n\n").trimEnd(),
+      ta.value,
+    );
+    // Back can show this same page again without a rerun, so an old draft is removed here too.
+    if (!submitted && draft) sessionStorage.setItem(KEY, draft);
+    else sessionStorage.removeItem(KEY);
   });
 })();
 
