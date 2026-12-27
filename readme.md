@@ -59,7 +59,7 @@ Write API (api host, Basic Auth, form in, JSON out). `POST /c` reads its body wi
 - `badSignupEmail(email)`: rejects throwaway domains (`disposable-domains.txt`) and domains with no MX/A record
   (`hasMailExchange`, `Deno.resolveDns`). It fails open on non-`NotFound` resolver errors.
 - Posting needs a verified email. `GET /us` lists verified accounts only. The `ding-prune-unverified` cron deletes
-  unverified self-signups older than 7 days (`invited_by = name`).
+  unverified self-signups older than 7 days (`invited_by = name`) that are in no org.
 - Tests stub `Deno.resolveDns` (`fakeResolveDns`) and raise `signupRate.perHour`.
 
 ## labels
@@ -166,7 +166,7 @@ javascript:location='https://ding.bar/?submit='+encodeURIComponent(location.href
 
 `GET /?submit=<url>` prefills compose: `<title>\n<url>` in the textarea, up to 8 images as `GET /img` thumbnails, and up
 to 3 `#tags` in the labels input. A logged-out request redirects to `/u?next=` before any fetch. An unreadable page
-prefills the bare link and shows the reason.
+prefills the bare link and says that it could not read the page. The reason goes to the log only.
 
 - A browser root post that has no `#tag` or `@user`, or that names an `@user` nobody holds, comes back as compose, and
   the note names each unknown user. `POST /c` answers `home(c, draft)` with 200, so the text never enters a URL,
@@ -198,7 +198,8 @@ prefills the bare link and shows the reason.
 ### fetchPublic
 
 User-chosen URLs go through `fetchPublic` (in `bots.ts`, with `fetchGuard`). Users: `fetchPage`, `GET /img`, the
-`POST /i` copy, `imageMentionBot` (15s), `extractArticle` (10s).
+`POST /i` copy, `imageMentionBot` (15s), `extractArticle` (10s), and `node.tsx` for discovered peers (30s, through
+`replicate`).
 
 - Before each hop (first and every redirect, followed by hand, at most 5), it resolves the host. It refuses unless every
   address is public unicast by `ipaddr.js` (`range() === "unicast"`). That blocks loopback, private, link-local, CGNAT,
@@ -235,7 +236,7 @@ continues into a longer URL does not match. Headers: `Content-Security-Policy: f
   ones. Public signed posts and their flags are also projected into `com`. `usr`, `org`, reactions, private posts from
   the web and replies to legacy posts are not rebuilt from it, and no code rebuilds any table from `dht`, so back up the
   whole database. `seq` (local arrival order) is the replication cursor and the drain order. `seen_at` (local arrival
-  time) only serves the `?t=` filter. Neither is the signed `ts`.
+  time) serves the `?t=` filter and the status check's dht age. Neither is the signed `ts`.
 
 ## dht (decentralization)
 
@@ -292,8 +293,9 @@ http  ding.bar/key                           # download your custodial key (POST
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
 - Gossip: `peer` rows advertise a node's dialable origins and served queries. `discoverPeers` reads them, newest first.
   `publishPeer` announces. `node.tsx` mirrors the bootstrap (trust anchor) and N discovered peers, and re-broadcasts
-  hourly. Each node keeps only the newest `peer` row of a key. `node.tsx` fetches a discovered peer through
-  `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
+  hourly. Each node keeps only the newest `peer` row of a key, and rejects one without string arrays `ips` and `serves`
+  or over `PEER_ROW_MAX` bytes. `node.tsx` fetches a discovered peer through `fetchPublic`, so only `BOOTSTRAP` may be
+  on a private address.
 - WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
   `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) fetches each
   NOTIFY'd row once, one at a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows

@@ -109,7 +109,8 @@ create index com_domains_idx on com using gin (domains);
 
 -- The DHT: signed, content-addressed log. Public signed posts are also projected into com.
 -- Nothing rebuilds any table from it. seq (LOCAL arrival order) is the replication cursor and the drain order.
--- seen_at (LOCAL arrival time) only serves the ?t= filter. Neither is the attacker-controlled signed ts.
+-- seen_at (LOCAL arrival time) serves the ?t= filter and the status check's dht age.
+-- Neither is the attacker-controlled signed ts.
 -- NOTE: Append-only except peer rows: a key's newer peer row deletes its older ones. Alternative: filter them in the
 -- drain. It keeps every row but adds a subquery per row.
 create table dht (

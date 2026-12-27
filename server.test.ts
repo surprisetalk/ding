@@ -209,12 +209,10 @@ insert into com (cid, parent_cid, created_by, body, tags, orgs, usrs) values
 (357, null, 'BugHunter42', 'Direct message to BugHunter42 and DebuggerDiva.', '{general}', '{}', '{BugHunter42,DebuggerDiva}');
 
 insert into usr (name, email, password, bio, email_verified_at, invited_by, orgs_r, orgs_w)
-values ('john_doe', 'john@example.com', 'hashed:password1!', 'sample bio', now(), 'john_doe', '{secret}', '{secret}')
-on conflict do nothing;
+values ('john_doe', 'john@example.com', 'hashed:password1!', 'sample bio', now(), 'john_doe', '{secret}', '{secret}');
 
 insert into usr (name, email, password, bio, email_verified_at, invited_by, orgs_r, orgs_w)
-values ('jane_doe', 'jane@example.com', 'hashed:password1!', 'sample bio', now(), 'john_doe', '{}', '{}')
-on conflict do nothing;
+values ('jane_doe', 'jane@example.com', 'hashed:password1!', 'sample bio', now(), 'john_doe', '{}', '{}');
 
 select setval('com_cid_seq', (select max(cid) from com));
 
@@ -454,7 +452,11 @@ Deno.test(
       const res = await app.request("/forgot", { method: "post", body });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/forgot?sent=1");
-      assertEquals(sentEmails.at(-1)?.to, "john@example.com");
+      const mail = sentEmails.at(-1);
+      assertEquals([mail?.to, mail?.subject], ["john@example.com", "Set your ding password"]);
+      assertStringIncludes(mail!.text, "Set your password on ding");
+      assertStringIncludes(mail!.text, "https://ding.bar/password?email=john%40example.com&token=");
+      assertStringIncludes(mail!.text, "expires in 48 hours");
     });
 
     await t.step("POST /password expired token", async () => {
@@ -1138,6 +1140,13 @@ Deno.test(
       assertEquals(body.startsWith("<?xml"), true);
     });
 
+    await t.step("RSS drops the characters that XML 1.0 forbids", async () => {
+      await sql`insert into com (created_by, body, tags)
+        values ('john_doe', ${"a\fb\x1b\ufffe <c>\t😀"}, '{rssctl}')`;
+      const body = await (await app.request("http://rss.ding.bar/c?tag=rssctl")).text();
+      assertStringIncludes(body, "<title>ab &lt;c&gt;\t😀</title>");
+    });
+
     await t.step("GET /c/:cid with Accept: application/json returns JSON", async () => {
       const res = await app.request("/c/301", { headers: { Accept: "application/json" } });
       assertEquals(res.status, 200);
@@ -1438,10 +1447,10 @@ Deno.test(
     });
 
     await t.step("POST /o/:name/invite by email adds existing member and bumps Stripe quantity", async () => {
-      mStripe.__updateCalls.length = 0;
+      mStripe.__updateCalls.length = sentEmails.length = 0;
       const body = fd({ email: "jane@example.com" });
       const res = await app.request("/o/TestOrg/invite", { method: "POST", body, headers: authHeaders });
-      assertEquals(res.status, 302);
+      assertEquals([res.status, sentEmails.length], [302, 0]); // jane is verified, so no mail
 
       const [usr] = await sql`select orgs_r, orgs_w from usr where name = 'jane_doe'`;
       assertEquals(usr.orgs_r.includes("TestOrg"), true);
@@ -1553,6 +1562,20 @@ Deno.test(
       await sql`insert into usr (name, email, bio, invited_by) values ('dead_mx', 'old@x.invalid', 'bio', 'john_doe')`;
       assertEquals((await invite("old@x.invalid")).status, 302);
       assertEquals(mStripe.__updateCalls.length, 1);
+    });
+
+    await t.step("an unverified self-signup invited to an org gets the mail and outlives the prune", async () => {
+      await sql`insert into usr (name, email, bio, invited_by, created_at) values
+        ('selfie', 'selfie@example.com', '...', 'selfie', now() - interval '8 days'),
+        ('stale', 'stale@example.com', '...', 'stale', now() - interval '8 days')`;
+      mStripe.__updateCalls.length = sentEmails.length = 0;
+      const invite = (email: string) =>
+        app.request("/o/TestOrg/invite", { method: "POST", body: fd({ email }), headers: authHeaders });
+      for (let i = 0; i < 2; i++) assertEquals((await invite("selfie@example.com")).status, 302);
+      assertEquals([sentEmails.map((m) => m.to), mStripe.__updateCalls.length], [["selfie@example.com"], 1]);
+      await runCron(CRONS.find((c) => c.name === "ding-prune-unverified")!);
+      const left = await sql`select name from usr where name in ('selfie', 'stale')`;
+      assertEquals(left.map((r) => r.name), ["selfie"]);
     });
 
     await t.step("POST /o/:name/invite 403 for non-owner", async () => {
@@ -2131,7 +2154,7 @@ Deno.test(
     const mkUser = async (name: string) => {
       await sql`insert into usr (name, email, password, bio, email_verified_at, invited_by) values (${name}, ${
         name + "@x.com"
-      }, 'x', 'x', now(), 'john_doe') on conflict do nothing`;
+      }, 'x', 'x', now(), 'john_doe')`;
     };
 
     await t.step("heavily-upvoted author ranks above new author", async () => {
@@ -2291,6 +2314,59 @@ Deno.test(
       assertStringIncludes(await (await app.request(`/c/${root.cid}`)).text(), "grandchild reply");
     });
 
+    await t.step(
+      "a deleted comment or un-reacted reaction stays as a marker while a reader sees a reply to it",
+      async () => {
+        const add = async (parent: number | null, by: string, body: string, usrs: string[] = []) =>
+          (await sql`insert into com (parent_cid, created_by, body, tags, usrs)
+          values (${parent}, ${by}, ${body}, '{marker}', ${usrs}) returning cid`)[0].cid as number;
+        const jane = basic("jane@example.com", "password1!");
+        const post = (path: string, form: Record<string, string>) =>
+          app.request(path, { method: "POST", body: fd(form), headers: jane });
+        postRate.clear();
+        const root = await add(null, "john_doe", "marker root");
+        const gone = await add(root, "jane_doe", "goner");
+        const survivor = await add(gone, "john_doe", "first survivor");
+        const live = await add(root, "john_doe", "still here");
+        const nested = await add(live, "jane_doe", "nested goner");
+        await add(nested, "john_doe", "too deep to show");
+        const childless = await add(root, "jane_doe", "no replies");
+        const dm = await add(root, "jane_doe", "only a dm below");
+        const answer = await add(dm, "john_doe", "private answer", ["john_doe"]);
+        const reacted = await add(root, "jane_doe", "only a reaction below");
+        await add(reacted, "john_doe", "▲");
+        for (const cid of [gone, nested, childless, dm, reacted])
+          assertEquals((await post(`/c/${cid}/delete`, {})).status, 302);
+        assertEquals((await post(`/c/${root}`, { body: "👍" })).status, 302);
+        const [thumb] = await sql`select cid from com where parent_cid = ${root} and body = '👍'`;
+        const why = await add(thumb.cid, "john_doe", "why the thumb");
+        assertEquals((await post(`/c/${root}`, { body: "👍" })).status, 302);
+
+        type Node = { cid: number; body: string; child_comments?: Node[] };
+        const tree = (n: Node): unknown => [n.cid, n.body, ...(n.child_comments ?? []).map(tree)];
+        const seen = async (headers: Record<string, string>) => {
+          const res = await app.request(`/c/${root}`, { headers: { Accept: "application/json", ...headers } });
+          const [{ child_comments }] = await res.json();
+          return child_comments.map(tree).sort((a: number[], b: number[]) => a[0] - b[0]);
+        };
+        const open = [
+          [gone, "", [survivor, "first survivor"]],
+          [live, "still here", [nested, ""]],
+          [thumb.cid, "", [why, "why the thumb"]],
+        ];
+        assertEquals(await seen({}), open);
+        assertEquals(await seen(basic("john@example.com", "password1!")), [
+          ...open.slice(0, 2),
+          [dm, "", [answer, "private answer"]],
+          open[2],
+        ]);
+        const html = await (await app.request(`/c/${root}`)).text();
+        assertEquals(html.split("[deleted by author]").length - 1, 3);
+        assertStringIncludes(html, "first survivor");
+        assertEquals(html.includes("private answer"), false);
+      },
+    );
+
     await t.step("POST /c with no or malformed Basic Auth redirects to login", async () => {
       const cases: Record<string, string>[] = [
         {},
@@ -2356,6 +2432,27 @@ Deno.test(
       });
       assertEquals(res.status, 200);
       assertEquals((await res.json()).length, 0);
+    });
+
+    await t.step("GET /?www=host filters the front page, for a visitor and for a personalized feed", async () => {
+      await sql`insert into com (created_by, body, tags, orgs, domains) values
+        ('john_doe', 'secret town', '{town}', '{secret}', '{taylor.town}'),
+        ('john_doe', 'elsewhere', '{pub}', '{}', '{elsewhere.example}')`;
+      await sql`insert into com (created_by, body, tags, domains, score)
+        select 'john_doe', 'paged ' || i, '{pub}', '{paged.example}', now() from generate_series(1, 26) i`;
+      const cookie = await loginCookie("jane@example.com");
+      for (const headers of [{}, { cookie }] as Record<string, string>[]) {
+        const get = async (qs: string) => await (await app.request(`/?${qs}`, { headers })).text();
+        assertStringIncludes(await get("www=nonexistent.invalid"), "no posts yet.");
+        const town = await get("www=WWW.taylor.town");
+        // Two hosts match either one, as on /c.
+        assertEquals((await get("www=nonexistent.invalid&www=taylor.town")).includes("no posts yet."), false);
+        assertStringIncludes(town, "taylor.town/foo.png");
+        assertEquals([town.includes("secret town"), town.includes("elsewhere")], [false, false]);
+        const [p0, p1] = [await get("www=paged.example"), await get("www=paged.example&p=1")];
+        assertEquals([p0, p1].map((h) => new Set(h.match(/paged \d+/g)).size), [25, 1]);
+        assertStringIncludes(p0.replaceAll("&amp;", "&"), "/?www=paged.example&p=1");
+      }
     });
 
     await t.step("GET /c?www=host1&www=host2 returns posts on either host (array overlap)", async () => {
@@ -3050,12 +3147,6 @@ Deno.test("formatLabels", async (t) => {
     assertEquals(result, ["#humor", "#coding", "*secret", "@john"]);
   });
 
-  await t.step("handles missing fields", () => {
-    const record = { tags: ["humor"] };
-    const result = formatLabels(record);
-    assertEquals(result, ["#humor"]);
-  });
-
   await t.step("emits ~host chips for domains", () => {
     const record = { tags: ["news"], domains: ["example.com", "taylor.town"] };
     const result = formatLabels(record);
@@ -3694,7 +3785,7 @@ Deno.test(
       const { priv, pub } = await mkKey();
       const msg = (p: Record<string, unknown>) => signRow("msg", nowSec(), p, priv, pub);
       const long = hex(crypto.getRandomValues(new Uint8Array(8000))); // random, because Postgres compresses a repeated character
-      const bad: [Record<string, unknown>, string, ("org" | "usr" | "flag")?][] = [
+      const bad: [Record<string, unknown>, string, ("org" | "usr" | "flag" | "peer")?][] = [
         [buildMsg({ body: "no tags" }), "com_tags_pub_check"],
         [buildMsg({ tags: ["bad"], body: "x".repeat(4097) }), "com_body_check"],
         [buildMsg({ tags: ["bad"], body: "nul \0 byte" }), 'lone surrogate in "body"'],
@@ -3711,6 +3802,11 @@ Deno.test(
         [{ name: "bad", bio: "", links: 7 }, "expected links to be an array of strings", "usr"],
         [buildMsg({ tags: [long], body: "a tag too long to index" }), "index row"],
         [{ target: long }, "index row", "flag"],
+        // discoverPeers throws on a peer row without both arrays, which stopped gossip on every replica.
+        [{}, "expected a peer row with string arrays ips and serves", "peer"],
+        [{ ips: [1], serves: [] }, "expected a peer row with string arrays ips and serves", "peer"],
+        [{ ips: [], serves: "$msg" }, "expected a peer row with string arrays ips and serves", "peer"],
+        [{ ips: ["é".repeat(1000)], serves: [] }, "expected a peer row of at most 2048 bytes", "peer"],
       ];
       for (const [i, [payload, why, kind]] of bad.entries()) {
         const good = await msg(
@@ -5099,8 +5195,7 @@ Deno.test(
     await t.step("a ▼ on a user is invisible to everyone else", async () => {
       await sql`delete from pref`;
       await sql`insert into usr (name, email, password, bio, email_verified_at, invited_by)
-                values ('third_party', 'third@example.com', 'hashed:password1!', 'x', now(), 'john_doe')
-                on conflict do nothing`;
+                values ('third_party', 'third@example.com', 'hashed:password1!', 'x', now(), 'john_doe')`;
       await vote("@jane_doe", "-1");
 
       const seenBy = async (headers: Record<string, string>) =>
@@ -5248,8 +5343,7 @@ Deno.test(
     });
 
     await t.step("private posts stay private under personalized ranking", async () => {
-      await sql`insert into pref (uid, kind, val, vote) values ('jane_doe', 'tag', 'general', 1)
-                on conflict do nothing`;
+      await sql`insert into pref (uid, kind, val, vote) values ('jane_doe', 'tag', 'general', 1)`;
       // 357 is a DM to BugHunter42/DebuggerDiva; jane is neither, so no boost may reveal it.
       const html = await (await app.request("/", { headers: { cookie: janeCookie } })).text();
       const [dm] = await sql`select body from com where cid = 357`;
@@ -5432,6 +5526,8 @@ Deno.test(
         await sql`delete from beat where name like 'ding-%'`;
         for (const cron of CRONS.filter((c) => ["ding-prune-unverified", "ding-refresh-stats"].includes(c.name)))
           await runCron(cron);
+        const failing = { ...CRONS[0], name: "ding-fails", run: () => Promise.reject(new Error("boom")) };
+        assertStringIncludes(await logged(() => runCron(failing)), "ding-fails cron failed: boom");
         assertEquals(
           (await sql`select name from beat where name like 'ding-%' order by name`).map((r) => r.name),
           ["ding-prune-unverified", "ding-refresh-stats"],

@@ -112,8 +112,12 @@ type Com = {
 
 //// CONSTANTS & HELPERS ///////////////////////////////////////////////////////
 
+// XML 1.0 forbids most control characters, even as a reference, so one of them breaks the whole document.
 const escapeXml = (s: string) =>
-  s.replace(/[&<>"']/g, (m) => `&${({ "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" })[m]};`);
+  s.replace(/[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "").replace(
+    /[&<>"']/g,
+    (m) => `&${({ "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" })[m]};`,
+  );
 // Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
 // A closing paren stays when the URL opened one, as in https://en.wikipedia.org/wiki/Foo_(bar).
 const trimUrl = (url: string) => {
@@ -447,6 +451,11 @@ const asReject = (e: unknown, source: string): unknown =>
     )
     : e;
 
+// discoverPeers reads at most PEER_READ_MAX bytes of peer rows in all, so a few large rows would stop gossip. This bound
+// fits about 512 of the largest ones. A node.tsx row with one origin takes about 400 bytes.
+const PEER_READ_MAX = 1024 * 1024;
+const PEER_ROW_MAX = PEER_READ_MAX / 512;
+
 // Store a signed row in the dht log and project it: msg -> com; flag -> the target's
 // distinct-flagger count. com is a projection of the public signed rows,
 // so the log insert + projection share ONE transaction (a partial failure rolls back
@@ -522,6 +531,25 @@ const ingestMsg = async (
     const m = payload.mark as { v?: unknown; exp?: unknown } | undefined;
     if (typeof payload.subject !== "string" || !m || typeof m.v !== "string" || !Number.isSafeInteger(m.exp))
       throw new DhtReject(`row ${String(k).slice(0, 8)}…: mark needs {subject, mark:{v:string, exp:int}}. refusing.`);
+  }
+  if (kind === "peer") {
+    // discoverPeers throws on any other shape, so one such row would stop gossip on every replica.
+    const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+    if (!strs(payload.ips) || !strs(payload.serves)) {
+      throw new DhtReject(
+        `row ${k.slice(0, 8)}…: expected a peer row with string arrays ips and serves, received ${
+          JSON.stringify(payload).slice(0, 80)
+        }. fix: sign both, such as {"ips":["https://1.2.3.4:8443"],"serves":["$msg"]}.`,
+      );
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(row)).length;
+    if (bytes > PEER_ROW_MAX) {
+      throw new DhtReject(
+        `row ${
+          k.slice(0, 8)
+        }…: expected a peer row of at most ${PEER_ROW_MAX} bytes, received ${bytes}. fix: advertise fewer origins (MY_IPS) or queries (PEER_QUERIES).`,
+      );
+    }
   }
 
   // Derivations (incl. the network thumbnail fetch) happen OUTSIDE the transaction.
@@ -844,7 +872,7 @@ export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[];
   }
   const src = `discoverPeers: GET ${bootstrap}/?q=$peer`;
   const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
-  return (await readPeerBody(res, 1024 * 1024, src)).split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+  return (await readPeerBody(res, PEER_READ_MAX, src)).split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
     let r: { ips?: unknown; serves?: unknown };
     try {
       r = JSON.parse(l);
@@ -922,12 +950,11 @@ const sendVerify = async (email: string) => {
     const { error } = await resend.emails.send({
       to: email,
       from: Deno.env.get("RESEND_FROM_EMAIL") ?? "noreply@ding.bar",
-      subject: "Verify your email",
-      text: `Welcome to ding.\n\nPlease verify your email: https://ding.bar/password?email=${
-        encodeURIComponent(
-          email,
-        )
-      }&token=${encodeURIComponent(token)}`,
+      // Signup, invite and reset all send this one mail: the link sets a password and verifies the email in each case.
+      subject: "Set your ding password",
+      text: `Set your password on ding (this also verifies your email):\n\nhttps://ding.bar/password?email=${
+        encodeURIComponent(email)
+      }&token=${encodeURIComponent(token)}\n\nThe link expires in ${EMAIL_TOKEN_MAX_AGE_MS / 3600_000} hours.`,
     }, { signal: AbortSignal.timeout(10_000) });
     if (error) {
       console.error(`Could not send verification email to ${email}:`, error);
@@ -1809,16 +1836,7 @@ app.use("*", async (c, next) => {
       >`select id from (select distinct on (pubkey) id, members from dht where kind = 'org' order by pubkey, ts desc) o where ${me}::text = any(o.members)`)
         .map((r) => r.id)
       : [];
-    type DhtRow = {
-      k: string;
-      seq: string;
-      kind: Kind;
-      pubkey: string;
-      ts: number;
-      sig: string;
-      val: Record<string, unknown>;
-    };
-    const rows = await sql<DhtRow[]>`
+    const rows = await sql<Pick<DhtFull, "k" | "seq" | "kind" | "pubkey" | "ts" | "sig" | "val">[]>`
       select k, seq, kind, pubkey, ts, sig, val from dht
       where seq > ${int8(after)} and seen_at > (${parseT(url.searchParams.get("t"))})::timestamp at time zone 'UTC'
         and (orgs = '{}' or orgs && ${myOrgs}::text[]) and (usrs = '{}' or ${me}::text = any(usrs))
@@ -2163,6 +2181,11 @@ export const feedPosts = (o: FeedQuery) => {
     usrs = o.usrs ?? [],
     mens = o.mentions ?? [],
     www = (o.www ?? []).map(normHost);
+  // A reply, not a reaction. A blank row (a deleted comment, or an un-reacted reaction) stays as a marker while this
+  // viewer can read a reply to it. Inside the exists, the unqualified columns of visibleTo are those of r.
+  const shown = (x: Frag) =>
+    sql`(char_length(${x}.body) > 1 or (${x}.body = '' and exists (
+      select 1 from com r where r.parent_cid = ${x}.cid and char_length(r.body) > 1 and ${visibleTo(rT, me)})))`;
   // The later null overwrites the flaggers of c.*: who flagged a post stays out of the JSON.
   return sql<Com[]>`
     select c.*, null as flaggers, ${checkedCol("c")} as checked,
@@ -2176,10 +2199,10 @@ export const feedPosts = (o: FeedQuery) => {
       checkedCol("gc")
     },
           ${aggPairs("gc", me)}
-        ) from com gc where gc.parent_cid = ch.cid and char_length(gc.body) > 1 and ${
+        ) from com gc where gc.parent_cid = ch.cid and ${shown(sql`gc`)} and ${
       visibleTo(rT, me)
     } order by gc.created_at desc)
-      ) from com ch where ch.parent_cid = c.cid and char_length(ch.body) > 1 and ${
+      ) from com ch where ch.parent_cid = c.cid and ${shown(sql`ch`)} and ${
       visibleTo(rT, me)
     } order by ch.created_at desc) as child_comments`
   }
@@ -2365,7 +2388,8 @@ const home = async (
     orgs = (c.req.queries("org") || []).map((o) => storedOrg(rT, o) ?? o),
     asked = c.req.queries("usr") || [],
     held = await heldNames(asked),
-    usrs = asked.map((u) => held.get(u.toLowerCase()) ?? u);
+    usrs = asked.map((u) => held.get(u.toLowerCase()) ?? u),
+    www = (c.req.queries("www") || []).map(normHost);
 
   const me = name || "";
   // One definition of "what this feed selects", shared by the global and personalized
@@ -2373,7 +2397,8 @@ const home = async (
   const feedWhere = sql`parent_cid is null and char_length(c.body) > 0 and ${visibleTo(rT, me)}
     ${tags.length ? sql`and tags @> ${tags}::text[]` : sql``}
     ${orgs.length ? sql`and orgs @> ${orgs}::text[]` : sql``}
-    ${usrs.length ? sql`and usrs @> ${usrs}::text[]` : sql``}`;
+    ${usrs.length ? sql`and usrs @> ${usrs}::text[]` : sql``}
+    ${www.length ? sql`and domains && ${www}::text[]` : sql``}`;
   // Only rendered inside the logged-in compose form, so anonymous hits must not pay for it.
   const [presets, items] = await Promise.all([
     !name ? [] : sql<{ tag: string }[]>`
@@ -2862,7 +2887,6 @@ app.get("/u", async (c) => {
         throw new HTTPException(401, { message: "Invalid credentials." });
       })()
       : undefined);
-  if (name) c.set("name", name);
 
   const next = c.req.query("next") ?? "";
 
@@ -3168,7 +3192,6 @@ app.get("/n/unread", authed, async (c) => {
 app.get("/u/:name", async (c) => {
   const profileName = c.req.param("name");
   const viewerName = await viewer(c);
-  if (viewerName) c.set("name", viewerName);
   const isOwner = viewerName && viewerName == profileName;
   const me = viewerName || "";
   const [[usr], tags, [follow]] = await Promise.all([
@@ -3433,8 +3456,8 @@ app.post("/o/:name/invite", authed, async (c) => {
     if (why) throw new HTTPException(400, { message: `cannot invite ${JSON.stringify(email)}: ${why}` });
   }
 
-  const isNewUser = await inSeatTurn(org.name, async () => {
-    const [existing] = await sql`select name, orgs_r from usr where email = ${email}`;
+  const pending = await inSeatTurn(org.name, async () => {
+    const [existing] = await sql`select name, orgs_r, email_verified_at from usr where email = ${email}`;
     if (existing?.orgs_r.includes(org.name)) return false;
 
     const newQty = await subQty(org.stripe_sub_id, 1);
@@ -3455,9 +3478,9 @@ app.post("/o/:name/invite", authed, async (c) => {
       );
       throw err;
     }
-    return !existing;
+    return !existing?.email_verified_at;
   });
-  if (isNewUser) {
+  if (pending) {
     try {
       await sendVerify(email);
     } catch (err) {
@@ -4820,11 +4843,12 @@ export const CRONS: { name: string; schedule: string; periodS: number; run: () =
     schedule: "17 3 * * *",
     periodS: 86400,
     // Unverified self-signups have no password, so no posts and no com rows: deletion is safe.
-    // `invited_by = name` limits it to self-signups (pending real invites stay).
+    // `invited_by = name` limits it to self-signups (pending real invites stay). An org member stays too: Stripe bills
+    // the seat until the owner removes it.
     run: async () => {
       const gone = await sql`
         delete from usr
-        where email_verified_at is null and invited_by = name
+        where email_verified_at is null and invited_by = name and orgs_r = '{}'
           and created_at < now() - interval '7 days'
         returning name
       `;
