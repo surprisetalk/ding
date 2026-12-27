@@ -1516,13 +1516,10 @@ Deno.test(
           return { items: { data } };
         };
         mStripe.subscriptions.update = (_id, args) => Promise.resolve(void (quantity = args.items[0].quantity));
-        const { error } = console;
         const seat = async (path: string, form: Record<string, string>) =>
           (await app.request(`/o/TestOrg/${path}`, { method: "POST", body: fd(form), headers: authHeaders })).status;
         try {
-          console.error = () => {};
-          assertEquals(await seat("invite", { email: "seat1@example.com" }), 500);
-          console.error = error;
+          await logged(async () => assertEquals(await seat("invite", { email: "seat1@example.com" }), 500));
           down = false;
           // seat1 is a double click: one seat, and no 500 from the unique email
           const emails = ["seat1@example.com", "seat1@example.com", "seat2@example.com"];
@@ -1535,7 +1532,6 @@ Deno.test(
           assertEquals(quantity, 5);
           assertEquals(stripe.getApiField("timeout"), 10_000); // a hung Stripe must not hold the org's turn
         } finally {
-          console.error = error;
           mStripe.subscriptions = saved;
         }
       },
@@ -1835,6 +1831,8 @@ Deno.test(
       assertEquals(+after.c_flags, 1);
       assertEquals(+after.c_comments, 0);
       assertEquals(after.flaggers, ["john_doe"]);
+      const [seen] = await (await app.request(`http://api.ding.bar/c/${seed.cid}`)).json();
+      assertEquals([seen.cid, seen.flaggers], [seed.cid, null]); // who flagged a post is not public
       const [childrenAfter] = await sql`select count(*)::int as n from com where parent_cid = ${seed.cid}`;
       assertEquals(childrenAfter.n, childrenBefore.n);
     });
@@ -3104,6 +3102,10 @@ Deno.test("extractDomains", () => {
       ["https:// not-a-url", []],
       ["See https://example.com/path. Done.", ["example.com"]],
       ["https://www.example.com/x", ["example.com"]],
+      ["[a](https://x.org)", ["x.org"]],
+      ["see https://x.org.", ["x.org"]],
+      ["**https://x.org**", ["x.org"]],
+      ["https://x.org, and", ["x.org"]],
       ["https://www.example.com/a https://example.com/b", ["example.com"]],
     ] as [string, string[]][]
   ) { assertEquals(extractDomains(input).sort(), expected, input); }
@@ -3899,24 +3901,23 @@ Deno.test(
         await sql`insert into dht (k, kind, pubkey, ts, sig, val)
           values (${"bad" + links}, 'usr', ${pubkey}, 1, ${"0".repeat(128)}, ${sql.json({ links })})`;
       }
-      const { resolveDns } = Deno, { fetch } = globalThis, { error } = console;
-      const proved: string[] = [], logged: string[] = [];
+      const { resolveDns } = Deno, { fetch } = globalThis;
+      const proved: string[] = [];
+      let log: string;
       try {
         Deno.resolveDns = ((name: string) => (proved.push(name), Promise.resolve([[`ding_id=${id}`]]))) as never;
         globalThis.fetch = () => Promise.resolve(Response.json({ bio: "" }));
-        console.error = (...a: unknown[]) => void logged.push(a.join(" "));
-        await CRONS.find((c) => c.name === "ding-checkmark")!.run();
+        log = await logged(async () => void await CRONS.find((c) => c.name === "ding-checkmark")!.run());
       } finally {
         Deno.resolveDns = resolveDns;
         globalThis.fetch = fetch;
-        console.error = error;
         await sql`delete from dht where k like 'bad%'`;
       }
       const marks = await sql`select val->'mark'->>'v' as v from dht where kind = 'mark' and target = ${id}`;
       assertEquals(marks.map((r) => r.v), ["dns:good.example"]);
       assertEquals(proved.filter((n) => n.length < "_ding.x.example".length), []); // no lookup per letter of a string
       for (const [pubkey, links] of broken) {
-        const line = logged.find((l) => l.includes(pubkey)) ?? "";
+        const line = log.split("\n").find((l) => l.includes(pubkey)) ?? "";
         assertStringIncludes(line, `received ${JSON.stringify(links)}`);
       }
     });
@@ -4478,22 +4479,22 @@ Deno.test(
     await t.step(
       "POST /invite with a failed email points at /forgot, because a second /invite sends nothing",
       async () => {
-        const { send } = mResend.emails, { error } = console;
+        const { send } = mResend.emails;
         let signal: AbortSignal | undefined;
         mResend.emails.send = (_msg, opts) => {
           signal = opts?.signal;
           return Promise.resolve({ data: null, error: { message: "resend down" } });
         };
-        console.error = () => {};
         try {
-          const body = fd({ email: "unsent@example.com" });
-          const res = await app.request("/invite", { method: "POST", body, headers: { cookie } });
-          assertEquals(res.status, 502);
-          assertStringIncludes(await res.text(), "enter that email at /forgot");
-          assertEquals(signal instanceof AbortSignal, true); // the send has a time limit
+          await logged(async () => {
+            const body = fd({ email: "unsent@example.com" });
+            const res = await app.request("/invite", { method: "POST", body, headers: { cookie } });
+            assertEquals(res.status, 502);
+            assertStringIncludes(await res.text(), "enter that email at /forgot");
+            assertEquals(signal instanceof AbortSignal, true); // the send has a time limit
+          });
         } finally {
           mResend.emails.send = send;
-          console.error = error;
         }
       },
     );

@@ -168,10 +168,10 @@ javascript:location='https://ding.bar/?submit='+encodeURIComponent(location.href
 to 3 `#tags` in the labels input. A logged-out request redirects to `/u?next=` before any fetch. An unreadable page
 prefills the bare link and shows the reason.
 
-- A labelless browser root post comes back as compose. `POST /c` answers `home(c, draft)` with 200, so the text never
-  enters a URL, history, or the request log. The first http(s) URL runs through the `sharing` pipeline. It never fires
-  for api callers, a request with `Authorization`, a reply, or a body over 4096 code points. Those reach `createPost`'s
-  400.
+- A browser root post that has no `#tag` or `@user`, or that names an `@user` nobody holds, comes back as compose, and
+  the note names each unknown user. `POST /c` answers `home(c, draft)` with 200, so the text never enters a URL,
+  history, or the request log. The first http(s) URL runs through the `sharing` pipeline. It never fires for api
+  callers, a request with `Authorization`, a reply, or a body over 4096 code points. Those reach `createPost`'s 400.
 - `labelled` is the single rule: a `#tag` or an `@user`. `*org` alone fails, because `com_tags_pub_check` wants one of
   those on every root. The labels input has no `required`/`pattern`.
 - `fetchPage` is the single foreign-page fetch (3s, `ding/1.0`, first 1 MB, linkedom). Its `images` are `og:image` and
@@ -350,10 +350,9 @@ http  ding.bar/key                           # download your custodial key (POST
 - `mentionResponderBot`'s `max` bounds successful replies. It throws when replies were attempted and none landed. A
   `respond` that returns null must decide cheaply, because the mention returns every tick for `MAX_AGE_MS`.
 - `verdictBot`: one Haiku call judges a batch of fresh posts into a `verdict -> action` map, capped at `maxActions`.
-  Callers: `critic` (earnest ▲/▼), `hypebot`, `replyguy`, `grouch` (the only downvoter, at most 2 ▼ per run, since ▼
-  weighs 3x ▲). Action contract: `null` is declined, `false` is a failed POST, else landed. Each cid acts once per
-  batch. `getAnsweredCids` uses `comments=1` (`char_length(body) > 1`) and cannot see votes, so voting bots use
-  `getReactedCids` (`reactions=1`).
+  Callers: `critic` (earnest ▲/▼), `hypebot`, `replyguy`, `grouch` (at most 2 ▼ per run, since ▼ weighs 3x ▲). Action
+  contract: `null` is declined, `false` is a failed POST, else landed. Each cid acts once per batch. `getAnsweredCids`
+  uses `comments=1` (`char_length(body) > 1`) and cannot see votes, so voting bots use `getReactedCids` (`reactions=1`).
 - Credentials live in `/var/lib/ding/env`. `bots.env` (gitignored) is their source. `bot_linkedin` has a `usr` row and
   no bot file.
 

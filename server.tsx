@@ -111,7 +111,6 @@ type Com = {
   c_comments: number;
   c_reactions: Record<string, string>;
   c_flags: number;
-  flaggers: string[];
   domains: string[];
   score: string;
   comments?: number;
@@ -128,13 +127,15 @@ const escapeXml = (s: string) =>
   s.replace(/[&<>"']/g, (m) => `&${({ "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" })[m]};`);
 // Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
 // A closing paren stays when the URL opened one, as in https://en.wikipedia.org/wiki/Foo_(bar).
-const extractFirstUrl = (b: string) => {
-  const url = b.match(/https?:\/\/[^\s<>"]+/)?.[0];
-  if (!url) return null;
+const trimUrl = (url: string) => {
   const core = url.replace(/[.,;:!?*'\])]+$/, "");
   const open = core.split("(").length - core.split(")").length;
   const closes = url.slice(core.length).split(")").length - 1;
   return core + ")".repeat(Math.max(0, Math.min(open, closes)));
+};
+const extractFirstUrl = (b: string) => {
+  const url = b.match(/https?:\/\/[^\s<>"]+/)?.[0];
+  return url ? trimUrl(url) : null;
 };
 // com.links is int[], so a cid above int4 names no post.
 export const extractLinks = (b: string) =>
@@ -153,9 +154,9 @@ const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)
 
 export const extractDomains = (b: string): string[] => {
   const out = new Set<string>();
-  for (const m of b.matchAll(/https?:\/\/[^\s]+/g)) {
+  for (const m of b.matchAll(/https?:\/\/[^\s<>"]+/g)) {
     try {
-      out.add(normHost(new URL(m[0]).hostname));
+      out.add(normHost(new URL(trimUrl(m[0])).hostname));
     } catch {
       /**/
     }
@@ -900,10 +901,7 @@ if (!Deno.env.get("ANTHROPIC_API_KEY"))
   console.warn("ANTHROPIC_API_KEY is missing. The ?submit= tagger and the LLM bots will fail.");
 
 const logEmailFailure = (where: string, email: string, err: unknown) =>
-  console.error(
-    `${where} email_failed for ${email}:`,
-    (err as { response?: { body?: unknown } })?.response?.body ?? err,
-  );
+  console.error(`${where} email_failed for ${email}:`, err);
 
 const VERIFY_COOLDOWN = `5 minutes`;
 
@@ -2068,7 +2066,7 @@ type Frag = ReturnType<typeof visibleTo>;
 const notifWhere = (me: string, orgs: Frag) =>
   sql`created_by is distinct from ${me} and orgs <@ ${orgs} and (usrs = '{}' or ${me}::text = any(usrs))
       and (${me}::text = any(usrs) or parent_cid in (select cid from com where created_by = ${me})
-        or (mentions @> array[lower(${me}::text)] and usrs = '{}'))`;
+        or mentions @> array[lower(${me}::text)])`;
 
 // "top" sorts on the denormalized c_reactions hstore, which is already on the row, so ORDER BY
 // never runs a subquery against `com` for each candidate. Same counter refresh_score ranks on.
@@ -2146,7 +2144,7 @@ const pageParam = (raw: string | undefined, lim: number) => {
 // fleet calls it directly, skipping HTTP, routing, middleware and a bcrypt auth per request.
 // Everything that gates visibility lives here (visibleTo at every nesting level), so a caller
 // cannot opt out of the ACL by not going through the route.
-export type FeedQuery = {
+type FeedQuery = {
   cid?: string | number | null;
   viewer?: string; // "" = anonymous; drives visibleTo and user_reactions
   orgsR?: string[];
@@ -2172,8 +2170,9 @@ export const feedPosts = (o: FeedQuery) => {
     usrs = o.usrs ?? [],
     mens = o.mentions ?? [],
     www = (o.www ?? []).map(normHost);
+  // The later null overwrites the flaggers of c.*: who flagged a post stays out of the JSON.
   return sql<Com[]>`
-    select c.*, ${checkedCol("c")} as checked,
+    select c.*, null as flaggers, ${checkedCol("c")} as checked,
       ${aggCols("c", me)},
       array(select jsonb_build_object('body', ch.body, 'created_by', ch.created_by, 'cid', ch.cid, 'parent_cid', ch.parent_cid, 'created_at', ch.created_at, 'tags', ch.tags, 'orgs', ch.orgs, 'usrs', ch.usrs, 'c_flags', ch.c_flags, 'author_id', ch.author_id, 'checked', ${
     checkedCol("ch")
@@ -3140,7 +3139,7 @@ app.get("/n", authed, async (c) => {
   // Sequential on purpose: this query reads last_seen_at to mark rows unread, so the
   // "mark read" update must land after it.
   const items = await sql<Com[]>`
-  select c.*, ${checkedCol("c")} as checked, ${aggCols("c", name)},
+  select c.*, null as flaggers, ${checkedCol("c")} as checked, ${aggCols("c", name)},
     (c.created_at > u.last_seen_at) as unread,
     -- A reply to my post is a reply even inside a DM, where usrs now names me too.
     case when c.parent_cid in (select cid from com where created_by = ${name}) then 'reply'

@@ -133,10 +133,7 @@ const mentionApi = (opts: {
 }) => {
   const replies: number[] = [], bodies: string[] = [];
   const api: Api = {
-    botUsername: "bot_test",
-    orgsR: [],
-    users: () => Promise.resolve([]),
-    posted: () => Promise.resolve(new Set()),
+    ...fakeApi([]),
     // The real `/c` treats `comments=1` as comments INSTEAD OF roots, so the harness must
     // issue both queries; serving mentions from only the root call proves it does.
     feed: (q) =>
@@ -276,10 +273,7 @@ const verdictApi = (opts: {
 }) => {
   const posts: { cid: number; body: string }[] = [];
   const api: Api = {
-    botUsername: "bot_test",
-    orgsR: [],
-    users: () => Promise.resolve([]),
-    posted: () => Promise.resolve(new Set()),
+    ...fakeApi([]),
     feed: (q) =>
       Promise.resolve(
         q.reactionsOnly ? (opts.reacted ?? []) : q.usrs?.length || q.commentsOnly ? [] : opts.fresh,
@@ -471,10 +465,7 @@ Deno.test("verdictBot: bot-authored candidates are excluded", async () => {
 const scanApi = (fresh: Partial<Post>[]) => {
   const replies: { cid: number; body: string }[] = [];
   const api: Api = {
-    botUsername: "bot_test",
-    orgsR: [],
-    users: () => Promise.resolve([]),
-    posted: () => Promise.resolve(new Set()),
+    ...fakeApi([]),
     // The answered walk (usr + comments=1) returns nothing; everything else is the fresh feed.
     feed: (q) => Promise.resolve(q.usrs?.length ? [] : fresh),
     post: (body, o) => {
@@ -571,10 +562,7 @@ const withFetch = async (handler: (url: string) => Response, f: () => Promise<un
 const refusingApi = (fresh: unknown[]) => {
   const posts: string[] = [];
   const api: Api = {
-    botUsername: "bot_test",
-    orgsR: [],
-    users: () => Promise.resolve([]),
-    posted: () => Promise.resolve(new Set()),
+    ...fakeApi([]),
     feed: (q) => Promise.resolve(q.usrs?.length ? [] : fresh),
     post: (body) => (posts.push(body), Promise.resolve(false)),
   };
@@ -994,33 +982,19 @@ Deno.test("redditBot: a long selftext is cut to fit in one post", async () => {
 });
 
 Deno.test("redditBot: every subreddit feed failing throws instead of finishing quietly", async () => {
-  const realFetch = globalThis.fetch;
   const urls: string[] = [];
   // r/a answers 403; r/b answers 200 with an HTML block page, which must count as a failure too.
-  globalThis.fetch = (input) => {
-    urls.push(String(input));
-    return Promise.resolve(
-      String(input).includes("/r/a/")
-        ? new Response("", { status: 403 })
-        : new Response("<html>blocked</html>", { status: 200 }),
-    );
-  };
-  const api: Api = {
-    botUsername: "bot_test",
-    orgsR: [],
-    users: () => Promise.resolve([]),
-    posted: () => Promise.resolve(new Set()),
-    feed: () => Promise.resolve([]),
-    post: () => Promise.resolve(true),
-  };
-  try {
-    await assertRejects(
-      () => redditBot(api, { subs: ["a", "b"] }),
-      Error,
-      "expected at least 1 of 2 subreddit feeds to load, received 0 (last: HTTP",
-    );
-    assertEquals(urls.length, 2);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  await withFetch(
+    (url) => {
+      urls.push(url);
+      return url.includes("/r/a/") ? new Response("", { status: 403 }) : new Response("<html>blocked</html>");
+    },
+    () =>
+      assertRejects(
+        () => redditBot(fakeApi([]), { subs: ["a", "b"] }),
+        Error,
+        "expected at least 1 of 2 subreddit feeds to load, received 0 (last: HTTP",
+      ),
+  );
+  assertEquals(urls.length, 2);
 });
