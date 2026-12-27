@@ -76,7 +76,7 @@ create table com (
   c_reactions hstore not null default ''::hstore,  -- reaction counts (e.g., '▲=>5,👍=>3')
   c_flags int not null default 0,       -- distinct flaggers: dht flag keys for a public signed post, else the flaggers array
   flaggers citext[] not null default '{}',
-  domains text[] not null default '{}',  -- synthetic ~host tags, one per distinct URL host in body
+  domains text[] not null default '{}',  -- synthetic ~host tags, one per host of a link that the post renders
   score timestamptz not null default current_timestamp,  -- ranking key, maintained by refresh_score
   -- Root posts need a public tag or DM recipient
   constraint com_tags_pub_check check ((parent_cid is null and (tags <> '{}' or usrs <> '{}')) or parent_cid is not null)

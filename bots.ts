@@ -164,7 +164,9 @@ export const shuffle = <T>(arr: T[]): T[] => { // in-place Fisher-Yates; returns
 
 export const dayNumber = () => Math.floor(Date.now() / 86_400_000) - 20818; // daily-challenge day counter
 
-// Fetch a syndication feed as text. Throws on a network error, a timeout, a body that stalls, or a non-2xx.
+export const BOT_UA = "ding-bot/1.0 (+https://ding.bar)";
+
+// Fetch a feed or an API's answer as text. Throws on a network error, a timeout, a body that stalls, or a non-2xx.
 export const fetchFeedText = async (url: string, ua: string, accept: string, timeoutMs: number) => {
   try {
     const init = { signal: AbortSignal.timeout(timeoutMs), headers: { "user-agent": ua, accept } };
@@ -236,26 +238,31 @@ export const decodeEntities = (s: string) => {
   return s;
 };
 
-// Atom <entry>: title (CDATA or plain) + the non-rel=self link href.
+// The text of an element, plain or CDATA. A self-closing tag, as in <link href="…"/>, holds no text.
+const tagText = (tag: string, xml: string) =>
+  decodeEntities(
+    firstMatch(new RegExp(`<${tag}(?:\\s[^>]*)?(?<!/)>([\\s\\S]*?)</${tag}>`), xml)
+      .replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1"),
+  ).trim();
+
+// Dedup reads the URLs in past posts up to the first space, so a link that holds one is posted with it encoded.
+const encodeSpaces = (url: string) => url.trim().replace(/\s/g, encodeURIComponent);
+
+// Atom <entry>: the title, and the link with no rel or rel=alternate. The others are the comments, edit and feed URLs.
 export const atomTitleLink = (entry: string) => ({
-  title: decodeEntities(
-    firstMatch(/<title[^>]*>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, entry) ||
-      firstMatch(/<title[^>]*>([\s\S]*?)<\/title>/, entry),
-  ).trim(),
-  link: decodeEntities(firstMatch(
+  title: tagText("title", entry),
+  link: encodeSpaces(decodeEntities(firstMatch(
     /href=["']([^"']+)["']/,
     [...entry.matchAll(/<link\s+([^>]*?)\/?>/g)].map((x) => x[1])
-      .find((a) => !/rel=["']self["']/i.test(a) && /href=/.test(a)) ?? "",
-  )),
+      .find((a) => /href=/.test(a) && (!/(^|\s)rel=/.test(a) || /(^|\s)rel=["']alternate["']/i.test(a))) ?? "",
+  ))),
 });
 
-// RSS <item>: title (CDATA or plain) + <link> + <comments>.
+// RSS <item>.
 export const parseTitleLinkComments = (itemXml: string) => ({
-  title: decodeEntities(
-    firstMatch(/<title><!\[CDATA\[(.*?)\]\]><\/title>/, itemXml) || firstMatch(/<title>(.*?)<\/title>/, itemXml),
-  ),
-  link: decodeEntities(firstMatch(/<link>(.*?)<\/link>/, itemXml)),
-  comments: decodeEntities(firstMatch(/<comments>(.*?)<\/comments>/, itemXml)),
+  title: tagText("title", itemXml),
+  link: encodeSpaces(tagText("link", itemXml)),
+  comments: encodeSpaces(tagText("comments", itemXml)),
 });
 
 // ---- SVG glitch (clipart / emojiglitch) ----
@@ -328,11 +335,8 @@ export const noiseRects = (
 
 // Fetch a twemoji SVG, glitch it, upload to R2; returns the public URL + source link.
 export async function glitchTwemojiToR2(cp: string, rng: () => number, prefix: string, o: GlitchSvgOpts) {
-  const res = await fetch(`https://raw.githubusercontent.com/twitter/twemoji/master/assets/svg/${cp}.svg`, {
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`Failed to fetch twemoji ${cp}: HTTP ${res.status}`);
-  const glitched = glitchSvg(await res.text(), rng, o);
+  const url = `https://raw.githubusercontent.com/twitter/twemoji/master/assets/svg/${cp}.svg`;
+  const glitched = glitchSvg(await fetchFeedText(url, BOT_UA, "image/svg+xml", 15_000), rng, o);
   const date = new Date().toISOString().slice(0, 10);
   const r2Url = await uploadToR2(new TextEncoder().encode(glitched), `${prefix}-${date}.svg`, "image/svg+xml");
   return { r2Url, src: `https://github.com/twitter/twemoji/blob/master/assets/svg/${cp}.svg` };
@@ -458,7 +462,7 @@ export async function rssBot(api: Api, opts: {
   // Dedup spans the last 30 days (DEDUP_WINDOW_MS). Feed-item 4h cutoff is the safety net
   // against runaway re-posts, but a stale URL can still resurface with a fresh pubDate
   // (HN front-page churn, etc.) so dedup must be wider than the cutoff.
-  const xml = await fetchFeedText(opts.feedUrl, "ding-bot/1.0 (+https://ding.bar)", "*/*", 15_000);
+  const xml = await fetchFeedText(opts.feedUrl, BOT_UA, "*/*", 15_000);
   const rawItems = xml.match(opts.itemRe ?? /<item>[\s\S]*?<\/item>/g) || [];
   if (!rawItems.length) {
     throw new Error(
@@ -534,8 +538,9 @@ async function fetchPost(api: Api, cid: number): Promise<Post | null> {
 // 1. "https://x.org—dash" and "https://x.org's" end at x.org: after the mark come only letters, digits, and more marks.
 // 2. Any other host is taken whole, as a browser reads it, so "https://x.org,.evil.example" is no link to x.org. The path
 //    ends at a quote or angle bracket. Both end before a joiner and a second URL, as in "https://x.org,https://y.org".
+//    Both keep parentheses that balance, up to two deep. The path also keeps a "(" that nothing closes, as in "?a=(b".
 export const BARE_URL =
-  /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\([^\s<>"()]*\)))*)?)/u;
+  /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\((?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\))*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\((?:[^\s<>"()]|\([^\s<>"()]*\))*\)|\())*)?)/u;
 
 // Trailing punctuation belongs to the prose around a URL: "(see https://x.org/a)." or "**https://x.org/a**,".
 // A closing bracket stays when the URL opened it, as in https://en.wikipedia.org/wiki/Foo_(bar).

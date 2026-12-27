@@ -21,6 +21,7 @@ import {
   uploadToR2,
   verdictBot,
 } from "./bots.ts";
+import album from "./bots/album.ts";
 import arxiv from "./bots/arxiv.ts";
 import blogs from "./bots/blogs.ts";
 import bubbles from "./bots/bubbles.ts";
@@ -28,9 +29,12 @@ import codegolf from "./bots/codegolf.ts";
 import cowsay from "./bots/cowsay.ts";
 import dice from "./bots/dice.ts";
 import estimation from "./bots/estimation.ts";
+import emojiglitch from "./bots/emojiglitch.ts";
 import geometry from "./bots/geometry.ts";
 import grouch from "./bots/grouch.ts";
 import hn from "./bots/hn.ts";
+import mathgif from "./bots/mathgif.ts";
+import museum from "./bots/museum.ts";
 import ooh from "./bots/ooh.ts";
 import reader from "./bots/reader.ts";
 import remind from "./bots/remind.ts";
@@ -56,12 +60,12 @@ Deno.test("isLinkPost: a url with little prose", () => {
 });
 
 Deno.test("firstLink: keeps balanced parentheses, and stops at markdown or prose", () => {
-  const wiki = "https://en.wikipedia.org/wiki/Mercury_(planet)";
+  const wikis = ["https://en.wikipedia.org/wiki/Mercury_(planet)", "https://en.wikipedia.org/wiki/Foo_(bar_(baz))"];
   for (
     const [body, want] of [
-      [`see ${wiki} now`, wiki],
-      [`[w](${wiki})`, wiki],
-      [`(see ${wiki})`, wiki],
+      ...wikis.flatMap((wiki) => [[`see ${wiki} now`, wiki], [`[w](${wiki})`, wiki], [`(see ${wiki})`, wiki]] as const),
+      ["https://x.org?a=(b and", "https://x.org?a=(b"],
+      ["https://x.org/a(b,https://y.org", "https://x.org/a(b"],
       ["[t](https://a.example/x)", "https://a.example/x"],
       ["see https://a.example/x.", "https://a.example/x"],
       ["https://a.example/x, and", "https://a.example/x"],
@@ -1031,6 +1035,42 @@ Deno.test("feed bots: titles and links are posted with entities decoded", async 
   }
 });
 
+Deno.test("feed bots: a CDATA link, a title on its own line, an Atom link that is not the article, a space in a link", async () => {
+  const now = new Date().toISOString(), date = `<pubDate>${now}</pubDate>`;
+  // Blogger's order. Only rel="alternate", or no rel, is the article.
+  const atom = `<entry><title type="text">T</title><published>${now}</published>` +
+    ["replies", "edit", "self", "alternate"]
+      .map((rel) => `<link rel="${rel}" type="text/html" href="https://x.example/${rel}?rel=a"/>`).join("") +
+    "</entry>";
+  const cdata = `<item><title>\n<![CDATA[T]]>\n</title><link> <![CDATA[https://x.example/a]]> </link>${date}</item>`;
+  const lines =
+    `<item><title>\n  T\n</title><atom:link href="/f"/><link/><link>\nhttps://x.example/a\n</link>${date}</item>`;
+  const space = `<item><title>T</title><link>https://x.example/my post</link>${date}</item>`;
+  for (
+    const [bot, xml, url] of [
+      [blogs, atom, "https://x.example/alternate?rel=a"],
+      [bubbles, atom, "https://x.example/alternate?rel=a"],
+      ...[blogs, hn, ooh].flatMap((bot) =>
+        [
+          [bot, cdata, "https://x.example/a"],
+          [bot, lines, "https://x.example/a"],
+          [bot, space, "https://x.example/my%20post"],
+        ] as const
+      ),
+      [smallweb, atom.replaceAll("/alternate?", "/my post?"), "https://x.example/my%20post?rel=a"],
+    ] as const
+  ) {
+    const { api, posts } = postingApi();
+    // As botApi does: the URLs in past posts, up to the first space.
+    api.posted = (urls) =>
+      Promise.resolve(new Set(posts.flatMap((p) => p.match(/https?:\/\/\S+/g) ?? []).filter((u) => urls.includes(u))));
+    const feedOf = (u: string) =>
+      u.endsWith("blogs.json") ? Response.json([{ title: "A", feed: "https://a.example" }]) : new Response(xml);
+    for (let run = 0; run < 2; run++) await withFetch(feedOf, () => Promise.resolve(bot(api)));
+    assertEquals(posts.map((p) => p.split("\n\n").slice(0, 2)), [["T", url]], xml);
+  }
+});
+
 Deno.test("blogs: an old post that was edited is not new, <updated> alone dates an entry, a relative link is resolved", async () => {
   const at = new Date().toISOString();
   const entry = (link: string, dates: string) =>
@@ -1077,6 +1117,27 @@ Deno.test("rssBot: a page without items throws, and a timeout names the feed and
       [() => new Response(new Uint8Array(11_000_000)), "received more than 10 MB of body"],
     ] as const
   ) { await withFetch(answer, () => assertRejects(() => hn(postingApi().api), Error, message)); }
+});
+
+Deno.test("blogs, mathgif, museum, emojiglitch, album: a timeout names the URL and the bound", async () => {
+  for (
+    const [bot, host, ms] of [
+      [blogs, "raw.githubusercontent.com", 15_000],
+      [mathgif, "commons.wikimedia.org", 10_000],
+      [museum, "openaccess-api.clevelandart.org", 10_000],
+      [emojiglitch, "raw.githubusercontent.com", 15_000],
+      [album, "coverartarchive.org", 10_000],
+    ] as const
+  ) {
+    const timeout = () => {
+      throw new DOMException("Signal timed out.", "TimeoutError");
+    };
+    await withFetch(timeout, async () => {
+      const e = await assertRejects(() => Promise.resolve(bot(postingApi().api)), Error);
+      assertStringIncludes(e.message, `from https://${host}/`);
+      assertStringIncludes(e.message, `within ${ms} ms, received Signal timed out.`);
+    });
+  }
 });
 
 Deno.test("rssBot: a feed redirect to a public host works, and one to a private address is never fetched", async () => {

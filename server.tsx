@@ -832,7 +832,7 @@ const nonceValid = async (nonce: string) => {
 // private rows, and a subscriber that resumes from it never gets them.
 const drainAuthId = async (c: Context): Promise<string> => {
   const a = c.req.header("authorization");
-  if (a !== "Ding" && !a?.startsWith("Ding ")) return "";
+  if (!a || !/^ding( |$)/i.test(a)) return "";
   const refuse = (received: string): never => {
     throw new HTTPException(401, {
       message:
@@ -1258,7 +1258,7 @@ type BodyNode = any;
 // A markdown link's URL runs to the ")" that balances its parentheses, or else to the first ")".
 // The lookahead fails a URL without a ")" in one scan, so a body of "[" costs no more than its labels do.
 const INLINE_RE = new RegExp(
-  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\[\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\([^\s()]*\))+(?=\))|[^\s)]+))\))/
+  /(`[^`\n]+`)|(\*\*[^\n*]+\*\*)|(_[^_\n]+_)|(\[[^\[\]\n]+\]\((https?:\/\/(?=[^\s)]+\))(?:(?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))+(?=\))|[^\s)]+))\))/
     .source +
     `|(${BARE_URL.source})`,
   "gu",
@@ -1424,11 +1424,12 @@ const Meta = (
   );
 };
 
-const Comment = (c: Com | ChildCom, user?: string, asPost?: boolean) => {
+export const Comment = (c: Com | ChildCom, user?: string, asPost?: boolean) => {
   const flagged = c.c_flags >= FLAG_THRESHOLD && user !== c.created_by;
   let title: BodyNode[] | null = null;
   let rest = c.body;
-  if (asPost && rest && !flagged) {
+  // extractDomains reads the body through formatBody, so a first line that starts a code block there is no title here.
+  if (asPost && !flagged && !/^(?:>\s?)*(?: {4}|\t)|^[^\n]*```/.test(rest)) {
     const nl = rest.indexOf("\n");
     const firstLine = (nl >= 0 ? rest.slice(0, nl) : rest).trim();
     if (firstLine) {
@@ -2106,12 +2107,13 @@ app.use("*", async (c, next) => {
   let unread = 0;
   // /n/unread runs the same count itself, and /img returns image bytes with no nav.
   if (n && !host(c) && c.req.path !== "/n/unread" && c.req.path !== "/img") {
-    const [row] = await sql`
-      select count(*)::int as c from com
-      where ${notifWhere(n, sql`(select orgs_r from usr where name = ${n})::text[]`)}
-        and created_at > (select last_seen_at from usr where name = ${n})
-    `;
-    unread = row?.c || 0;
+    const [u] = await notifUsr(n);
+    if (u) {
+      const [row] = await sql`
+        select count(*)::int as c from com
+        where ${notifWhere(n, u.orgs_r)} and created_at > ${u.seen}::text::timestamptz`;
+      unread = row.c;
+    }
   }
   const path = c.req.path;
   const cur = (p: string) => (path === p ? raw(' aria-current="page"') : "");
@@ -2294,14 +2296,22 @@ type Frag = ReturnType<typeof visibleTo>;
 // A notification is someone else's post, inside my readable orgs, that names me in its @user label, replies to
 // something I wrote, or @-mentions me in its body. A DM counts only when its @user label names me, as in visibleTo: a DM
 // to others that replies to my post or mentions me is not mine to read. A blank body is a deleted post, which does not
-// notify. Shared by the nav badge, GET /n and GET /n/unread — they each had their own copy, and the badge's had already
-// drifted to a correlated orgs_r subselect.
+// notify. Shared by the nav badge, GET /n and GET /n/unread, so they cannot drift.
 // Columns are unqualified, so the /n cross-join's subquery must expose ONLY last_seen_at —
 // adding created_by/orgs/usrs/parent_cid to it would make this ambiguous at runtime.
-const notifWhere = (me: string, orgs: Frag) =>
-  sql`body <> '' and created_by is distinct from ${me} and orgs <@ ${orgs} and (usrs = '{}' or ${me}::text = any(usrs))
-      and (${me}::text = any(usrs) or parent_cid in (select cid from com where created_by = ${me})
+// NOTE: Each of the three ways to notify is a condition that an index can seek, and the callers bind orgs_r and
+// last_seen_at as values. Alternative: `= any(usrs)`, `in (select …)`, and subqueries for the two values. It is one
+// query less for the badge, but the planner cannot see through them and reads most of com on every logged-in page.
+const notifWhere = (me: string, rT: string[]) =>
+  sql`body <> '' and created_by is distinct from ${me} and ${visibleTo(rT, me)}
+      and (usrs @> array[${me}::text] or parent_cid = any(array(select cid from com where created_by = ${me}))
         or mentions @> array[lower(${me}::text)])`;
+
+// What notifWhere's callers bind. last_seen_at is text, because a JS Date drops the microseconds, and a post read in the
+// same millisecond would count as unread. Bind it as ::text::timestamptz: postgres.js sends a timestamptz through Date.
+const notifUsr = (name: string) =>
+  sql<{ orgs_r: string[]; seen: string }[]>`
+    select orgs_r, last_seen_at::text as seen from usr where name = ${name}`;
 
 // "top" sorts on the denormalized c_reactions hstore, which is already on the row, so ORDER BY
 // never runs a subquery against `com` for each candidate. Same counter refresh_score ranks on.
@@ -3374,7 +3384,7 @@ app.post("/u", authed, async (c) => {
 
 app.get("/n", authed, async (c) => {
   const name = c.get("name");
-  const [usr] = await sql`select orgs_r from usr where name = ${name}`;
+  const [usr] = await notifUsr(name);
   // Sequential on purpose: this query reads last_seen_at to mark rows unread, so the
   // "mark read" update must land after it.
   const items = await sql<Com[]>`
@@ -3386,8 +3396,10 @@ app.get("/n", authed, async (c) => {
       else 'reply' end as kind
   from com c
   cross join (select last_seen_at from usr where name = ${name}) u
-  where ${notifWhere(name, sql`${usr?.orgs_r || []}::text[]`)}
-  order by c.created_at desc
+  where ${notifWhere(name, usr?.orgs_r ?? [])}
+  -- NOTE: The added interval keeps the planner off com_created_at_idx, so the cost is one sort of this user's
+  -- notifications. Alternative: plain created_at. With under 100 notifications it walks all of com.
+  order by c.created_at + interval '0' desc
   limit 100
 `;
   await sql`update usr set last_seen_at = now() where name = ${name}`;
@@ -3423,12 +3435,11 @@ app.get("/n", authed, async (c) => {
 
 app.get("/n/unread", authed, async (c) => {
   const name = c.get("name");
-  const [usr] = await sql`select orgs_r, last_seen_at from usr where name = ${name}`;
-  const rT = usr?.orgs_r || [];
+  const [usr] = await notifUsr(name);
   const rows = await sql<(Pick<Com, "cid" | "body" | "c_flags" | "created_by" | "parent_cid"> & { total: number })[]>`
     select cid, body, c_flags, created_by, parent_cid, count(*) over()::int as total
     from com c
-    where ${notifWhere(name, sql`${rT}::text[]`)} and c.created_at > ${usr.last_seen_at}
+    where ${notifWhere(name, usr.orgs_r)} and c.created_at > ${usr.seen}::text::timestamptz
     order by created_at desc limit 10
   `;
   return c.json({
@@ -3719,20 +3730,20 @@ app.post("/o/:name/invite", authed, async (c) => {
   }
 
   const pending = await inSeatTurn(org.name, async () => {
-    const [existing] = await sql`select name, orgs_r, email_verified_at from usr where email = ${email}`;
-    if (existing?.orgs_r.includes(org.name)) return false;
+    if ((await sql`select 1 from usr where email = ${email} and ${org.name} = any(orgs_r)`).length) return false;
 
     const newQty = await subQty(org.stripe_sub_id, 1);
+    const newName = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
     try {
-      if (existing)
-        await sql`update usr set orgs_r = array_append(orgs_r, ${org.name}), orgs_w = array_append(orgs_w, ${org.name}) where name = ${existing.name}`;
-      else {
-        const newName = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-        await sql`insert into usr (name, email, bio, invited_by, orgs_r, orgs_w) values (${newName}, ${email}, '...', ${c
-          .get(
-            "name",
-          )!}, ${[org.name]}, ${[org.name]})`;
-      }
+      // An upsert, because another org's invite or a signup can create the account during the Stripe calls.
+      const [row] = await sql<{ email_verified_at: Date | null }[]>`
+        insert into usr (name, email, bio, invited_by, orgs_r, orgs_w)
+        values (${newName}, ${email}, '...', ${c.get("name")!}, ${[org.name]}, ${[org.name]})
+        on conflict (email) do update set
+          orgs_r = array_append(usr.orgs_r, ${org.name}),
+          orgs_w = array_append(usr.orgs_w, ${org.name})
+        returning email_verified_at`;
+      return !row.email_verified_at;
     } catch (err) {
       console.error(
         `DRIFT invite: bumped ${org.stripe_sub_id} to qty=${newQty} but SQL write for ${email} in ${org.name} failed.`,
@@ -3740,7 +3751,6 @@ app.post("/o/:name/invite", authed, async (c) => {
       );
       throw err;
     }
-    return !existing?.email_verified_at;
   });
   if (pending) {
     try {

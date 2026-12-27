@@ -133,12 +133,18 @@ export default (api: Api) =>
     tags: "#music #album #bot",
     make: async () => {
       const album = ALBUMS[Math.floor(Date.now() / 86_400_000) % ALBUMS.length];
-      const r = await fetch(`https://coverartarchive.org/release-group/${album.mbid}/front-500`, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
-      });
-      const coverUrl = r.headers.get("location");
-      if (!coverUrl) throw new Error(`No cover art for ${album.title} (${album.mbid}): ${r.status}`);
-      return `${album.title} (${album.year})\n\n${album.artist}\n\n${coverUrl}`;
+      const url = `https://coverartarchive.org/release-group/${album.mbid}/front-500`;
+      try {
+        const r = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000) });
+        const coverUrl = r.headers.get("location");
+        if (!coverUrl) throw new Error(`HTTP ${r.status} with no location`);
+        return `${album.title} (${album.year})\n\n${album.artist}\n\n${coverUrl}`;
+      } catch (e) {
+        throw new Error(
+          `expected a redirect to the cover of ${album.title} from ${url} within 10000 ms, received ${
+            (e as Error).message
+          }`,
+        );
+      }
     },
   });

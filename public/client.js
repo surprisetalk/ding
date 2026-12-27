@@ -118,7 +118,7 @@ const uploading = new Set();
   // BARE_URL and trimUrl copy bots.ts, and IMG_URL copies isImageUrl in server.tsx, so the preview shows exactly the
   // images the post shows. A test compares them.
   const BARE_URL =
-    /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\([^\s<>"()]*\)))*)?)/gu;
+    /https?:\/\/(?:[^\s<>\/?#\\@*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+(?=[>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}][>*'"`|&;,!—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}\p{L}\p{M}\p{Nd}\-]*(?![^\s<\/?#\\]))|(?:[^\s<)\/?#\\]*@)?(?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<()\/?#\\]|\((?:[^\s<()\/?#\\]|\([^\s<()\/?#\\]*\))*\)))+(?:[\/?#\\](?:(?![\](),;|*'—]https?:\/\/)(?:[^\s<>"()]|\((?:[^\s<>"()]|\([^\s<>"()]*\))*\)|\())*)?)/gu;
   const trimUrl = (url) => {
     const open = (o, c) => url.split(o).length - url.split(c).length;
     const spare = { ")": open("(", ")"), "]": open("[", "]") };

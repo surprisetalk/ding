@@ -1,4 +1,12 @@
-import { type Api, dailyPostBot, decodeEntities, extractPubDate, fetchFeedText, isFresh } from "../bots.ts";
+import {
+  type Api,
+  BOT_UA,
+  dailyPostBot,
+  extractPubDate,
+  fetchFeedText,
+  isFresh,
+  parseTitleLinkComments,
+} from "../bots.ts";
 
 const category = "cs";
 
@@ -10,7 +18,7 @@ interface ArxivItem {
 
 async function fetchArxivFeed(): Promise<ArxivItem[]> {
   const url = `https://rss.arxiv.org/rss/${category}`;
-  const xml = await fetchFeedText(url, "ding-bot/1.0 (+https://ding.bar)", "*/*", 15_000);
+  const xml = await fetchFeedText(url, BOT_UA, "*/*", 15_000);
   // Zero items is normal: arXiv serves an empty channel on days with no announcement.
   if (!/<rss[\s>]/.test(xml)) {
     throw new Error(
@@ -31,8 +39,7 @@ async function fetchArxivFeed(): Promise<ArxivItem[]> {
       stale++;
       continue;
     }
-    const title = decodeEntities(itemXml.match(/<title>([\s\S]*?)<\/title>/)?.[1] || "").trim();
-    const link = itemXml.match(/<link>(.*?)<\/link>/)?.[1] || "";
+    const { title, link } = parseTitleLinkComments(itemXml);
     const cats = [...itemXml.matchAll(/<category>([^<]+)<\/category>/g)].map((m) => m[1].trim()).filter(Boolean);
     const categories = [...new Set(cats.length ? cats : [category])];
     if (title && link) items.push({ title, link, categories });

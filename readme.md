@@ -238,7 +238,8 @@ continues into a longer URL does not match. Headers: `Content-Security-Policy: f
   - `com_root_score_idx` (`score desc where parent_cid is null`): the logged-in feed. Its `usrs` predicate is a
     disjunct, so the equality index cannot serve it.
   - `com_by_created_idx`: serves the bots' `?usr=X&sort=new` path.
-  - `= any(array_col)` cannot use gin. Write `links @> array[$1]`.
+  - `= any(array_col)` cannot use gin. Write `links @> array[$1]`. A subquery hides its value from the planner: read it
+    first and bind it, or write `= any(array(select …))`, as `notifWhere` does.
   - `refresh_score` maintains only `score`.
   - `hash`/`author_id`/`sig`/`parent_hash`/`t` carry the signed DHT identity. `created_by` is null for foreign authors
     (rendered by short hash).
@@ -485,8 +486,8 @@ The repo is colocated with jj. jj runs no git hooks, so `jj ci` and `jj push` ar
 `.githooks/pre-commit`, and `jj push` also runs `.githooks/pre-push`. They live in `~/.config/jj/config.toml`, not in
 this repo. Without them, run `.githooks/pre-commit` before `jj commit` and `.githooks/pre-push` before a push.
 
-- `.githooks/pre-commit` runs gitleaks, shellcheck, `deno fmt --check`, `deno lint`, a typecheck of every entry point,
-  and `deno test`. It makes no network call: deno runs with `--cached-only`. After a dependency change, run
+- `.githooks/pre-commit` runs gitleaks, shellcheck, `deno fmt --check`, `deno lint`, a typecheck of every tracked TS
+  file, and `deno test`. It makes no network call: deno runs with `--cached-only`. After a dependency change, run
   `deno install` once.
 - `.githooks/pre-push` runs `deno audit`, which needs the network.
 - NOTE: `package.json` holds one npm override, htmlparser2 12, because linkedom asks for version 10 and that brings a

@@ -57,6 +57,7 @@ import app, {
   badSignupEmail,
   beat,
   botApi,
+  Comment,
   CRONS,
   dbIngestRate,
   decodeLabels,
@@ -1725,6 +1726,19 @@ Deno.test(
           >`select name from usr where email in ('seat1@example.com', 'seat2@example.com')`;
           assertEquals(await Promise.all(rows.map(({ name }) => seat("remove", { name }))), [302, 302]);
           assertEquals(quantity, 5);
+          // Two orgs invite one new address at once: one account, a member of both.
+          const both = ["TestOrg", "WebhookOrg"].map((org) =>
+            app.request(`/o/${org}/invite`, {
+              method: "POST",
+              body: fd({ email: "seat3@example.com" }),
+              headers: authHeaders,
+            })
+          );
+          assertEquals((await Promise.all(both)).map((res) => res.status), [302, 302]);
+          const seat3 = await sql`select orgs_r, orgs_w from usr where email = 'seat3@example.com'`;
+          assertEquals(seat3.map((u) => [u.orgs_r.sort(), u.orgs_w.sort()]), [
+            [["TestOrg", "WebhookOrg"], ["TestOrg", "WebhookOrg"]],
+          ]);
           assertEquals(stripe.getApiField("timeout"), 10_000); // a hung Stripe must not hold the org's turn
         } finally {
           mStripe.subscriptions = saved;
@@ -2858,6 +2872,35 @@ Deno.test(
       assertEquals(items.some((i: { body: string }) => i.body === "not for john"), false);
     });
 
+    await t.step(
+      "the badge and both inbox reads agree on orgs, on the case of a name, and to the microsecond",
+      async () => {
+        const get = async (path: string, headers = jAuth) =>
+          await (await app.request(path, { headers: { Accept: "application/json", ...headers } })).json();
+        const badge = async () =>
+          +(await (await app.request("/", { headers: { cookie: await loginCookie("john@example.com") } })).text())
+            .match(/data-unread="(\d+)"/)![1];
+        const [{ orgs_r }] = await _sql`select orgs_r from usr where name = 'john_doe'`;
+        const read = "2026-01-02 03:04:05.678900+00";
+        await _sql`update usr set last_seen_at = ${read}::text::timestamptz, orgs_r = '{inside}' where name = 'john_doe'`;
+        const before = [await badge(), (await get("/n/unread")).count];
+        assertEquals(before[0], before[1]);
+        await _sql`insert into com (created_by, body, tags, orgs, usrs, mentions, created_at) values
+        ('jane_doe', 'case in my org', '{x}', '{inside}', '{}', '{john_doe}', now()),
+        ('jane_doe', 'case in two orgs', '{x}', '{inside,outside}', '{}', '{john_doe}', now()),
+        ('jane_doe', 'case other spelling', '{x}', '{}', '{John_Doe}', '{}', now()),
+        ('John_Doe', 'case my own', '{x}', '{}', '{john_doe}', '{}', now()),
+        ('jane_doe', 'case read', '{x}', '{}', '{john_doe}', '{}', '2026-01-02 03:04:05.678800+00')`;
+        assertEquals([await badge(), (await get("/n/unread")).count], before.map((n) => n + 1));
+        const items = (await get("/n")).filter((i: { body: string }) => i.body.startsWith("case "));
+        assertEquals(items.map((i: { body: string; unread: boolean }) => [i.body, i.unread]), [
+          ["case in my org", true],
+          ["case read", false],
+        ]);
+        await _sql`update usr set orgs_r = ${orgs_r} where name = 'john_doe'`;
+      },
+    );
+
     await t.step("/n/unread counts past the 10 rows it lists", async () => {
       await _sql`insert into com (created_by, body, tags, usrs)
         select 'jane_doe', 'ping ' || i, '{hi}', '{john_doe}' from generate_series(1, 12) i`;
@@ -3483,11 +3526,15 @@ Deno.test("formatLabels", async (t) => {
 
 //// EXTRACT DOMAINS TESTS ////////////////////////////////////////////////////
 
-// The hosts that a browser opens from the links on the page, as com.domains spells them.
-const linkedHosts = (body: string): string[] =>
+// /c/:cid shows the first line as a title and the rest below it.
+const renderPost = (body: string): string =>
+  String(Comment({ cid: 1, body, created_by: "john_doe", c_flags: 0 } as Parameters<typeof Comment>[0], "", true));
+
+// The hosts that a browser opens from the links in the html, as com.domains spells them.
+const linkedHosts = (html: string): string[] =>
   [
     ...new Set(
-      [...parseHTML(`<main>${render(body)}</main>`).document.querySelectorAll("a[href]")]
+      [...parseHTML(`<main>${html}</main>`).document.querySelectorAll("a[href]")]
         .map((a) => URL.parse(a.getAttribute("href")!)?.hostname.replace(/^www\.|\.$/g, "") ?? "")
         .filter((h) =>
           h.startsWith("[") || (h.includes(".") && h.split(".").every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l)))
@@ -3497,13 +3544,16 @@ const linkedHosts = (body: string): string[] =>
 
 // Each "[" once scanned the rest of the line for its "]", so 30 such replies held their page for seconds.
 Deno.test("formatBody: a body of open brackets costs no more than other text", () => {
-  const t = performance.now();
-  for (let i = 0; i < 30; i++) formatBody("https://x.org—" + "[".repeat(4080));
-  const ms = performance.now() - t;
-  assertEquals(ms < 1000, true, `expected 30 bodies in under 1000 ms, received ${Math.round(ms)} ms`);
+  for (const [start, part] of [["https://x.org—", "["], ["https://x.org/", "("], ["", "[a](https://x.org/(b"]]) {
+    const body = start + part.repeat(4080 / part.length);
+    const t = performance.now();
+    for (let i = 0; i < 30; i++) formatBody(body);
+    const ms = performance.now() - t;
+    assertEquals(ms < 1000, true, `${part}: expected 30 bodies in under 1000 ms, received ${Math.round(ms)} ms`);
+  }
 });
 
-Deno.test("extractDomains: the hosts of the links that formatBody renders", () => {
+Deno.test("extractDomains: the hosts of the links that a feed and the post's own page render", () => {
   for (
     const [input, expected] of [
       ["just some text", []],
@@ -3522,6 +3572,10 @@ Deno.test("extractDomains: the hosts of the links that formatBody renders", () =
       ["https://x.org, and", ["x.org"]],
       ["`https://x.org`", []], // code holds no link
       ["```\nhttps://x.org\n```\n\n    https://y.org", []],
+      ["    https://x.org", []],
+      ["\thttps://x.org\nhttps://y.org", ["y.org"]],
+      [">     https://x.org", []],
+      ["a ``` b\nhttps://x.org\n```", []],
       ["_https://x.org_", ["x.org"]],
       ["https://_", []],
       ["[https://x.org](https://y.org)", ["y.org"]],
@@ -3550,6 +3604,7 @@ Deno.test("extractDomains: the hosts of the links that formatBody renders", () =
       ["[w](https://x.org(a).evil.example)", []],
       ["[w](https://x.org(a)@evil.example)", ["evil.example"]],
       ["[w](https://x.org(a)<@evil.example)", ["evil.example"]],
+      ["https://x.org(a(b)).evil.example", []],
       ["https://x.org,.evil.example<b", []],
       ["https://👍🏽.ws", ["xn--on8h5e.ws"]],
       ["https://🇺🇸.ws", ["xn--w77hd.ws"]],
@@ -3561,7 +3616,7 @@ Deno.test("extractDomains: the hosts of the links that formatBody renders", () =
     ] as [string, string[]][]
   ) {
     assertEquals(extractDomains(input).sort(), expected, input);
-    assertEquals(extractDomains(input).sort(), linkedHosts(input), input);
+    for (const html of [render(input), renderPost(input)]) assertEquals(linkedHosts(html), expected, input);
   }
 
   const hosts = ["x.org", "www.y.org", "user:pw@x.org", "[::1]:80", "é.org", "x.org/a_(b)", "x.org?u="];
@@ -3581,11 +3636,16 @@ Deno.test("extractDomains: the hosts of the links that formatBody renders", () =
   for (let n = 0; n < 500; n++) {
     const body = Array.from({ length: 4 }, () => pick(marks) + pick(marks) + "https://" + pick(hosts) + pick(marks))
       .join(pick(marks));
-    const want = linkedHosts(body);
+    const want = linkedHosts(render(body));
     if (want.length) linked++;
-    assertEquals(extractDomains(body).sort(), want, JSON.stringify(body));
+    assertEquals([extractDomains(body).sort(), linkedHosts(renderPost(body))], [want, want], JSON.stringify(body));
   }
   assert(linked > 300, `${linked} of 500 random bodies hold a link`);
+  // A first line that opens a code block is no title, so the block stays whole.
+  for (const code of ["```\na\n```", "    a"]) {
+    assertStringIncludes(renderPost(code), `<pre>${code}</pre>`);
+    assertEquals(renderPost(code).includes("post-title"), false, code);
+  }
 });
 
 //// IMAGE URL EXTRACTION TESTS ////////////////////////////////////////////////
@@ -3784,7 +3844,8 @@ Deno.test("formatBody", async (t) => {
         [`([w](${wiki}))`, `(${link(wiki)})`],
         ["[w](https://x.org/a) (b)", `${link("https://x.org/a")} (b)`],
         ["[w](https://x.org/a(b)", link("https://x.org/a(b")],
-        ["[w](https://x.org/a(b(c)))", `${link("https://x.org/a(b(c")}))`],
+        ["[w](https://x.org/a(b(c)))", link("https://x.org/a(b(c))")],
+        ["[w](https://x.org/a(b(c(d))))", `${link("https://x.org/a(b(c(d")})))`],
       ]
     ) { assertEquals(render(body), `<div><p>${want}</p></div>`, body); }
   });
@@ -4888,6 +4949,7 @@ Deno.test(
       for (
         const [Authorization, why] of [
           ["Ding", "received another shape"],
+          [`ding ${dave.pub}`, "received another shape"], // an auth scheme is case-insensitive (RFC 9110)
           [`Ding ${dave.pub}`, "received another shape"],
           [expired.Authorization, "expired"],
           [bad.slice(0, -2) + flipped, "signature"],

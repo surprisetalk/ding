@@ -1,26 +1,25 @@
-import { type Api, dailyPostBot } from "../bots.ts";
+import { type Api, BOT_UA, dailyPostBot, fetchFeedText } from "../bots.ts";
 
 export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#math #animation #bot",
     make: async () => {
-      const listRes = await fetch(
-        "https://commons.wikimedia.org/w/api.php?action=query&list=categorymembers&cmtitle=Category:Animations_of_mathematics&cmtype=file&cmlimit=500&format=json",
-        { signal: AbortSignal.timeout(10_000) },
-      );
-      if (!listRes.ok) throw new Error(`Wikimedia category list: HTTP ${listRes.status}`);
-      const members = (await listRes.json()).query?.categorymembers;
+      const query = async (params: string) =>
+        JSON.parse(
+          await fetchFeedText(
+            `https://commons.wikimedia.org/w/api.php?action=query&${params}&format=json`,
+            BOT_UA,
+            "application/json",
+            10_000,
+          ),
+        ).query;
+      const members =
+        (await query("list=categorymembers&cmtitle=Category:Animations_of_mathematics&cmtype=file&cmlimit=500"))
+          ?.categorymembers;
       if (!members?.length) throw new Error("No files found in category");
 
       const title = members[Math.floor(Date.now() / 86_400_000) % members.length].title as string;
-      const infoRes = await fetch(
-        `https://commons.wikimedia.org/w/api.php?action=query&titles=${
-          encodeURIComponent(title)
-        }&prop=imageinfo&iiprop=url&format=json`,
-        { signal: AbortSignal.timeout(10_000) },
-      );
-      if (!infoRes.ok) throw new Error(`Wikimedia imageinfo: HTTP ${infoRes.status}`);
-      const pages = (await infoRes.json()).query?.pages;
+      const pages = (await query(`titles=${encodeURIComponent(title)}&prop=imageinfo&iiprop=url`))?.pages;
       if (!pages) {
         throw new Error(
           `Wikimedia imageinfo for ${title}: expected query.pages, got none. API shape changed or title deleted.`,

@@ -1,11 +1,10 @@
 import {
   type Api,
   atomTitleLink,
-  decodeEntities,
   extractPubDate,
   fetchFeedText,
-  firstMatch as m,
   getPostedUrls,
+  parseTitleLinkComments,
   post,
   requireLanded,
   shuffle,
@@ -28,18 +27,13 @@ const LOW_SIGNAL_TITLE = /^(mastodon post|note|micropost|untitled)\b|^\d{4}-\d{2
 const parseItems = (xml: string, b: Blog): Item[] => {
   const out: Item[] = [];
   for (const c of xml.match(/<item[\s>][\s\S]*?<\/item>|<entry[\s>][\s\S]*?<\/entry>/gi) || []) {
-    const { title, link } = /^<entry/i.test(c) ? atomTitleLink(c) : {
-      title: decodeEntities(
-        m(/<title>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*<\/title>/, c) || m(/<title>([\s\S]*?)<\/title>/, c),
-      ).trim(),
-      link: decodeEntities(m(/<link>([\s\S]*?)<\/link>/, c)),
-    };
+    const { title, link } = /^<entry/i.test(c) ? atomTitleLink(c) : parseTitleLinkComments(c);
     const pub = extractPubDate(c);
-    if (!title || !link.trim() || !pub) continue;
+    if (!title || !link || !pub) continue;
     const pubDate = new Date(pub);
     if (isNaN(+pubDate)) continue;
     // An absolute link stays as written, because dedup compares it with the URLs in past posts.
-    const url = /^https?:\/\//i.test(link.trim()) ? link.trim() : URL.parse(link.trim(), b.feed)?.href;
+    const url = /^https?:\/\//i.test(link) ? link : URL.parse(link, b.feed)?.href;
     if (!url || !/^https?:/i.test(url)) continue;
     out.push({ link: url, title, pubDate, blogTitle: b.title });
   }
@@ -58,9 +52,7 @@ const fetchFeed = async (b: Blog): Promise<Item[]> => {
 };
 
 export default async (api: Api) => {
-  const blogsRes = await fetch(BLOGS_URL, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(15_000) });
-  if (!blogsRes.ok) throw new Error(`blogs.json fetch failed: HTTP ${blogsRes.status}`);
-  const all: Blog[] = await blogsRes.json();
+  const all: Blog[] = JSON.parse(await fetchFeedText(BLOGS_URL, UA, "application/json", 15_000));
   if (!Array.isArray(all))
     throw new Error(`expected a JSON array from ${BLOGS_URL}, received ${typeof all}; check BLOGS_URL`);
   const pool = shuffle(all.filter((b) => b.feed));

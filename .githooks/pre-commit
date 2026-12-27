@@ -12,7 +12,8 @@ gitleaks git --no-banner --redact -v --log-level warn --log-opts="--no-walk ${id
 jj file list 'glob:**/*.sh' | xargs shellcheck -x -P SCRIPTDIR .githooks/pre-commit .githooks/pre-push
 echo "→ deno fmt --check"; deno fmt --check
 echo "→ deno lint";        deno lint
-# NOTE: deno test --no-run typechecks every entry point. Alternative: deno check. In Deno 2.9.8, deno check --cached-only still downloads npm packages.
+# NOTE: deno test --no-run typechecks every tracked TS file. Alternative: deno check. In Deno 2.9.8, deno check --cached-only still downloads npm packages.
 # --cached-only refuses a dependency that is not in the cache. Fix: run deno install once, with the network.
-echo "→ deno check";       deno test --cached-only --no-run server.tsx bots.ts bot.ts ./bots/*.ts dht.ts ding.ts node.tsx keygen.ts ./*.test.ts
-echo "→ deno test";        deno test -A --cached-only
+echo "→ deno check";       jj file list 'glob:**/*.ts' 'glob:**/*.tsx' | xargs deno test --cached-only --no-run
+# --no-check: the step above typechecked every tracked TS file. Without it deno checks the test files again, because the roots differ.
+echo "→ deno test";        deno test -A --cached-only --no-check

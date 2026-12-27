@@ -23,7 +23,7 @@ async function pixelsort(imageBytes: Uint8Array): Promise<Uint8Array> {
 
       if (bright > THRESHOLD && runStart === -1)
         runStart = x;
-      else if ((bright <= THRESHOLD || x === w) && runStart !== -1) {
+      else if (bright <= THRESHOLD && runStart !== -1) {
         const run: { r: number; g: number; b: number; lum: number }[] = [];
         for (let rx = runStart; rx < x; rx++) {
           const ri = (y * w + rx) * 3;
