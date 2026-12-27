@@ -497,6 +497,12 @@ export async function rssBot(api: Api, opts: {
   requireLanded(api, "posts", attempted, landed);
 }
 
+// createPost rejects a body over 4096 code points, so clip counts code points. The "…" comes on top of max.
+export const clip = (s: string, max = 4095) => {
+  const cs = [...s];
+  return cs.length > max ? cs.slice(0, max).join("") + "…" : s;
+};
+
 export const post = (api: Api, body: string, tags: string) => api.post(body, { labels: tags });
 
 export const reply = (api: Api, parentCid: number, body: string) => api.post(body, { parentCid });
@@ -930,9 +936,8 @@ export async function redditBot(api: Api, opts: {
             : (console.warn(`selftext fetch failed for ${it.link}: ${r.status}`), "")
         )
         .catch((err) => (console.warn(`selftext fetch error for ${it.link}: ${err.message}`), ""));
-      // createPost rejects a body over 4096 code points, so the selftext leaves room for the title, links and credit.
-      const cs = [...selftext];
-      if (cs.length) lines.push("", cs.length > 3000 ? cs.slice(0, 3000).join("") + "…" : selftext);
+      // The cut leaves room for the title, links and credit.
+      if (selftext) lines.push("", clip(selftext, 3000));
     }
     lines.push("", it.link);
     if (it.imageUrl) lines.push("", it.imageUrl);

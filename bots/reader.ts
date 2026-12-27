@@ -1,5 +1,6 @@
 import {
   type Api,
+  clip,
   extractArticle,
   extractImageUrl,
   firstLink,
@@ -85,11 +86,9 @@ export default async (api: Api) => {
     const truncated = smartTruncate(text, MAX_CHARS);
     const header = article.title ? `# [${article.title}](${url})\n\n` : `[${url}](${url})\n\n`;
     const quoted = (header + truncated).split("\n").map((l) => l ? `> ${l}` : ">").join("\n");
-    // createPost rejects a body over 4096 code points, and the quote marks come on top of MAX_CHARS.
-    const cs = [...quoted];
-    const body = cs.length > 4096 ? cs.slice(0, 4095).join("") + "…" : quoted;
     attempted++;
-    if (!await reply(api, p.cid, body)) continue;
+    // The quote marks come on top of MAX_CHARS.
+    if (!await reply(api, p.cid, clip(quoted))) continue;
     landed++;
     console.log(`Replied to cid=${p.cid} (${url})`);
   }

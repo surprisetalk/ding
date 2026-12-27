@@ -314,7 +314,7 @@ if (fr) {
         if (/[^#*@~]/.test(t.slice(1))) p.append(k, t.slice(1).toLowerCase());
       } else { p.set("q", (p.get("q") ? p.get("q") + " " : "") + t); }
     });
-    window.location.href = "/c?" + p;
+    globalThis.location.href = "/c?" + p;
   };
 }
 
@@ -331,14 +331,14 @@ if (fr) {
   sessionStorage.removeItem(KEY);
   let submitted = false;
   ta.form.addEventListener("submit", () => submitted = true);
-  window.addEventListener("pagehide", () => {
+  globalThis.addEventListener("pagehide", () => {
     if (!submitted && ta.value) sessionStorage.setItem(KEY, ta.value);
   });
 })();
 
 // Logged-in only: <body data-unread> is absent for anonymous viewers.
 (() => {
-  if (document.body.dataset.unread === undefined || !("Notification" in window)) return;
+  if (document.body.dataset.unread === undefined || !("Notification" in globalThis)) return;
   if (Notification.permission === "default") {
     const b = document.createElement("button");
     b.textContent = "🔔 enable notifications";
@@ -357,7 +357,7 @@ if (fr) {
     if (d.count > last && Notification.permission === "granted") {
       (d.latest || []).slice(0, d.count - last).forEach((x) => {
         const nn = new Notification("ding", { body: x.title });
-        nn.onclick = () => (window.open(x.url, "_blank"), nn.close());
+        nn.onclick = () => (globalThis.open(x.url, "_blank"), nn.close());
       });
     }
     last = d.count;

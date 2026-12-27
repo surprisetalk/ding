@@ -34,9 +34,5 @@ function generateAquarium(): string {
 export default (api: Api) =>
   dailyPostBot(api, {
     tags: "#emoji #aquarium #bot",
-    make: () => {
-      const scene = generateAquarium();
-      console.log(scene);
-      return scene;
-    },
+    make: generateAquarium,
   });

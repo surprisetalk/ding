@@ -16,6 +16,7 @@ export async function toBraille(imageBytes: Uint8Array): Promise<string> {
   const h = rows * 4;
 
   const { data } = await sharp(imageBytes)
+    .autoOrient()
     .resize(w, h, { fit: "fill" })
     .grayscale()
     .normalize()

@@ -9,7 +9,6 @@ const HOUSES = [
 
 export default (api: Api) =>
   mentionResponderBot(api, {
-    max: Infinity,
     respond: (p) => {
       const house = HOUSES[p.cid % HOUSES.length];
       return `The Sorting Hat has decided...\n\n${house.emoji} ${house.name}!\n\n"${house.traits}"`;

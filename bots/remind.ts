@@ -1,7 +1,7 @@
 // Responds to posts tagged #remind with time-delayed reminders.
 // Usage: tag a post #remind with body like "2h check the deploy".
 
-import { type Api, getJson, isFresh, reply, requireLanded } from "../bots.ts";
+import { type Api, clip, getJson, isFresh, reply, requireLanded } from "../bots.ts";
 
 // Not \d*\.?\d+: it matches the same text, but a post of 4,096 digits backtracks for over a minute.
 const DURATION_RE = /(\d+(?:\.\d+)?|\.\d+)\s*(m(?:in(?:ute)?)?|h(?:r|our)?|d(?:ay)?|w(?:eek)?)s?\b/i;
@@ -19,11 +19,10 @@ function parseDuration(body: string): { ms: number; message: string; label: stri
   const ms = Math.min(raw, MAX_MS);
   const after = body.slice((match.index || 0) + match[0].length).trim();
   const before = body.slice(0, match.index || 0).trim();
-  // createPost rejects a body over 4096 code points, and the delivery adds "@user Reminder: ".
-  const cs = [...(after || before || "reminder")];
   return {
     ms,
-    message: cs.length > 1000 ? cs.slice(0, 1000).join("") + "…" : cs.join(""),
+    // The delivery adds "@user Reminder: ".
+    message: clip(after || before || "reminder", 1000),
     label: clamped ? "7 days (maximum)" : `${n} ${UNIT_NAME[unit]}${n !== 1 ? "s" : ""}`,
   };
 }

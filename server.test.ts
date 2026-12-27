@@ -2757,6 +2757,28 @@ Deno.test(
       assertEquals(d.latest[0].title.includes("@jane_doe"), true);
     });
 
+    await t.step("a deleted reply or DM leaves the badge and both inbox reads", async () => {
+      const unread = async () => await (await app.request("/n/unread", { headers: jAuth })).json();
+      const badge = async () =>
+        (await (await app.request("/", { headers: { cookie: await loginCookie("john@example.com") } })).text())
+          .match(/data-unread="(\d+)"/)?.[1];
+      const post = async (path: string, form: Record<string, string>, headers: Record<string, string>) =>
+        await app.request(path, { method: "POST", body: fd(form), headers });
+      const r = await post("/c", { body: "john wants replies", tags: "#johntag" }, jAuth);
+      const parent = cidFromLocation(r.headers.get("location")!);
+      const before = await unread();
+      await post(`/c/${parent}`, { body: "jane regrets this reply" }, janeAuth);
+      await post("/c", { body: "jane regrets this DM", tags: "@john_doe" }, janeAuth);
+      assertEquals((await unread()).count, before.count + 2);
+      const cids = (await _sql`select cid from com where body like 'jane regrets this %'`).map((x) => x.cid);
+      assertEquals(cids.length, 2);
+      for (const cid of cids) assertEquals((await post(`/c/${cid}/delete`, {}, janeAuth)).status, 302);
+      assertEquals(await unread(), before);
+      assertEquals(await badge(), `${before.count}`);
+      const items = await (await app.request("/n", { headers: { Accept: "application/json", ...jAuth } })).json();
+      assertEquals(items.filter((i: { cid: number }) => cids.includes(i.cid)), []);
+    });
+
     await t.step("a reply from a key with no local account notifies, in the badge and both inbox reads", async () => {
       const r = await app.request("/c", {
         method: "POST",
@@ -4829,7 +4851,8 @@ Deno.test(
 
     await t.step("the ding CLI mints a key and signs each kind, and the node ingests every row", async () => {
       const home = await Deno.makeTempDir();
-      let answer: string | null = null; // a node that is not ding
+      let cliHome = home;
+      let answer: string | ReadableStream | null = null; // a node that is not ding
       let perms = ["-A"];
       const server = Deno.serve({ port: 0, onListen() {} }, async (req) => {
         if (answer !== null) return new Response(answer);
@@ -4842,7 +4865,7 @@ Deno.test(
         const run = async (...args: string[]) => {
           const out = await new Deno.Command(Deno.execPath(), {
             args: ["run", ...perms, "ding.ts", ...args],
-            env: { HOME: home, DING_DB: `http://127.0.0.1:${server.addr.port}/` },
+            env: { HOME: cliHome, DING_DB: `http://127.0.0.1:${server.addr.port}/` },
             stdout: "piped",
             stderr: "piped",
           }).output();
@@ -4859,6 +4882,11 @@ Deno.test(
         const { pubkey } = JSON.parse(await ding("id"));
         const minted = firsts.filter((r) => r.code === 0).map((r) => JSON.parse(r.stdout).pubkey);
         assertEquals([minted.length > 0, minted.filter((p) => p !== pubkey)], [true, []]);
+        cliHome = ""; // the key path must not fall back to another folder
+        const homeless = await run("id");
+        assertEquals(homeless.code, 1);
+        assertStringIncludes(homeless.stderr, "expected HOME in the environment, received none");
+        cliHome = home;
         const keyPath = `${home}/.ding/key.json`;
         const keyMode = async () => (await Deno.stat(keyPath)).mode! & 0o777;
         assertEquals(await keyMode(), 0o600);
@@ -4905,6 +4933,13 @@ Deno.test(
           assertEquals(r.code, 1, answer);
           assertStringIncludes(r.stderr, `expected {"ok":1}, received: ${answer}`);
         }
+        let pulls = 0; // a node that drops the connection after the headers and one byte
+        answer = new ReadableStream({
+          pull: (c) => pulls++ ? c.error(new Error("dropped")) : c.enqueue(new Uint8Array([123])),
+        });
+        const dropped = await run("mark", ALICE.id);
+        assertEquals(dropped.code, 1);
+        assertStringIncludes(dropped.stderr, "expected an answer from node http://127.0.0.1:");
         answer = null;
         await ding("msg", "signed by the cli", "#cli");
         const [{ k }] = await sql`select k from dht where pubkey = ${pubkey} and kind = 'msg'`;

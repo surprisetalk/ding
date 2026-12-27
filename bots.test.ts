@@ -39,6 +39,7 @@ import summoner from "./bots/summoner.ts";
 import tldr from "./bots/tldr.ts";
 import youtube from "./bots/youtube.ts";
 import { toBraille } from "./bots/dither.ts";
+import { fitSharp } from "./bots/images.ts";
 import sharp from "sharp";
 
 Deno.test("isLinkPost: a url with little prose", () => {
@@ -252,6 +253,12 @@ Deno.test("dice: a second dice term is its own roll, not a bonus", async () => {
     "🎲 1d20",
     "🎲 12d4",
   ]);
+});
+
+Deno.test("dice: many large rolls are cut to fit in one post", async () => {
+  const { api, bodies } = mentionApi({ mentions: [mention(1, { body: `@bot_test ${"100d1000 ".repeat(20)}` })] });
+  await dice(api);
+  assertEquals([[...bodies[0]].length, bodies[0].at(-1)], [4096, "…"]);
 });
 
 // A database error used to read as "no parent", so the bot answered its own bare mention text.
@@ -857,6 +864,21 @@ Deno.test("toBraille: an RGBA source renders the same art as RGB", async () => {
   assertEquals(lines[0].length, 40);
   assertEquals(lines[0], "⣿".repeat(40), "dark top half should be solid dots");
   assertEquals(lines[19], "⠀".repeat(40), "light bottom half should be blank");
+});
+
+// A phone stores a portrait photo as landscape pixels plus an EXIF orientation. 6 means: turn 90° clockwise to show.
+Deno.test("image bots: a photo with an EXIF orientation is drawn upright", async () => {
+  const jpeg = new Uint8Array(
+    await sharp(await halfSplitPng(3)).resize(100, 60, { fit: "fill" }).withMetadata({ orientation: 6 }).jpeg()
+      .toBuffer(),
+  );
+  // The dark top half turns to the right. JPEG blurs the edge in the middle columns.
+  const sides = (await toBraille(jpeg)).split("\n").map((l) => l.slice(0, 18) + l.slice(22));
+  assertEquals(sides, Array(20).fill("⠀".repeat(18) + "⣿".repeat(18)));
+  const { img, w, h } = await fitSharp(jpeg, 50);
+  assertEquals([w, h], [30, 50]);
+  const { data, info } = await img.resize(w, h).grayscale().raw().toBuffer({ resolveWithObject: true });
+  assertEquals([info.width, info.height, data[25 * w] > 200, data[25 * w + w - 1] < 50], [30, 50, true, true]);
 });
 
 // ---- R2 ----

@@ -26,8 +26,6 @@ export default (api: Api) =>
     tags: "#stars #unicode #bot",
     make: () => {
       const { name, grid } = generate();
-      const body = `${name}\n\n${grid}`;
-      console.log(body);
-      return body;
+      return `${name}\n\n${grid}`;
     },
   });

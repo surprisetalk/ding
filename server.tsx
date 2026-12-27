@@ -293,6 +293,7 @@ const NAME_RE = new RegExp(NAME_PATTERN);
 
 // Every reader of a feed renders each label of a post as a link.
 const MAX_LABELS = 100;
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 const SYM: Record<string, string> = Object.fromEntries(Object.entries(PFX).map(([sym, k]) => [k, sym]));
 
 export const decodeLabels = (p: URLSearchParams) => {
@@ -539,7 +540,7 @@ const ingestMsg = async (
   }
   for (const f of ["tags", "orgs", "usrs", "members", "links"]) {
     const v = payload[f] ?? [];
-    if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) {
+    if (!isStrings(v)) {
       throw new DhtReject(
         `row ${k.slice(0, 8)}…: expected ${f} to be an array of strings, received ${JSON.stringify(v).slice(0, 80)}.`,
       );
@@ -575,8 +576,7 @@ const ingestMsg = async (
   }
   if (kind === "peer") {
     // discoverPeers throws on any other shape, so one such row would stop gossip on every replica.
-    const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
-    if (!strs(payload.ips) || !strs(payload.serves)) {
+    if (!isStrings(payload.ips) || !isStrings(payload.serves)) {
       throw new DhtReject(
         `row ${k.slice(0, 8)}…: expected a peer row with string arrays ips and serves, received ${
           JSON.stringify(payload).slice(0, 80)
@@ -925,7 +925,6 @@ export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[];
     );
   }
   const src = `discoverPeers: GET ${bootstrap}/?q=$peer`;
-  const strs = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
   if (!res.body) throw new Error(`${src}: expected a response body, received none`);
   const { bytes, whole } = await readCapped(res.body, PEER_READ_MAX);
   const text = new TextDecoder().decode(bytes);
@@ -945,9 +944,9 @@ export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[];
     } catch {
       throw new Error(`${src}: expected one JSON peer row per line, received ${JSON.stringify(l.slice(0, 80))}`);
     }
-    if (!strs(r.ips) || !strs(r.serves))
+    if (!isStrings(r.ips) || !isStrings(r.serves))
       throw new Error(`${src}: expected a peer row with string arrays ips and serves, received ${l.slice(0, 80)}`);
-    return { ips: r.ips as string[], serves: r.serves as string[] };
+    return { ips: r.ips, serves: r.serves };
   }).reverse();
 };
 
@@ -1061,8 +1060,6 @@ export const badSignupEmail = async (email: string): Promise<string | null> => {
 
 //// STRIPE ////////////////////////////////////////////////////////////////////
 
-const stripeKey = Deno.env.get("STRIPE_SECRET_KEY") ?? "";
-
 // What breaks without each key of an integration. The server boots without them, so the boot log and /status name them.
 const INTEGRATIONS: Record<string, string> = {
   RESEND_API_KEY: "Verification and password reset emails fail.",
@@ -1084,13 +1081,11 @@ const missingKeys = () =>
     .map(([k, breaks]) => `${k} is missing. ${breaks}`);
 if (missingKeys().length) console.warn(missingKeys().join("\n"));
 
-export const stripe = new Stripe(
-  stripeKey.startsWith("sk_") ? stripeKey : "unset",
-  {
-    httpClient: Stripe.createFetchHttpClient(),
-    timeout: 10_000,
-  },
-);
+// The Stripe constructor throws on an empty key.
+export const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "unset", {
+  httpClient: Stripe.createFetchHttpClient(),
+  timeout: 10_000,
+});
 
 //// COMPONENTS ////////////////////////////////////////////////////////////////
 
@@ -2309,12 +2304,13 @@ type Frag = ReturnType<typeof visibleTo>;
 
 // A notification is someone else's post, inside my readable orgs, that names me in its @user label, replies to
 // something I wrote, or @-mentions me in its body. A DM counts only when its @user label names me, as in visibleTo: a DM
-// to others that replies to my post or mentions me is not mine to read. Shared by the nav badge, GET /n and GET
-// /n/unread — they each had their own copy, and the badge's had already drifted to a correlated orgs_r subselect.
+// to others that replies to my post or mentions me is not mine to read. A blank body is a deleted post, which does not
+// notify. Shared by the nav badge, GET /n and GET /n/unread — they each had their own copy, and the badge's had already
+// drifted to a correlated orgs_r subselect.
 // Columns are unqualified, so the /n cross-join's subquery must expose ONLY last_seen_at —
 // adding created_by/orgs/usrs/parent_cid to it would make this ambiguous at runtime.
 const notifWhere = (me: string, orgs: Frag) =>
-  sql`created_by is distinct from ${me} and orgs <@ ${orgs} and (usrs = '{}' or ${me}::text = any(usrs))
+  sql`body <> '' and created_by is distinct from ${me} and orgs <@ ${orgs} and (usrs = '{}' or ${me}::text = any(usrs))
       and (${me}::text = any(usrs) or parent_cid in (select cid from com where created_by = ${me})
         or mentions @> array[lower(${me}::text)])`;
 

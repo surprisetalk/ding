@@ -40,14 +40,9 @@ async function fetchArxivFeed(): Promise<ArxivItem[]> {
       stale++;
       continue;
     }
-    const title = decodeEntities(
-      (itemXml.match(/<title>([\s\S]*?)<\/title>/)?.[1] || "").replace(/\s*\(arXiv:[^)]+\)\s*$/, ""),
-    ).trim();
+    const title = decodeEntities(itemXml.match(/<title>([\s\S]*?)<\/title>/)?.[1] || "").trim();
     const link = itemXml.match(/<link>(.*?)<\/link>/)?.[1] || "";
-    const cats = [
-      ...itemXml.matchAll(/<category>([^<]+)<\/category>/g),
-      ...itemXml.matchAll(/<arxiv:primary_category[^>]*term="([^"]+)"/g),
-    ].map((m) => m[1].trim()).filter(Boolean);
+    const cats = [...itemXml.matchAll(/<category>([^<]+)<\/category>/g)].map((m) => m[1].trim()).filter(Boolean);
     const categories = [...new Set(cats.length ? cats : [category])];
     if (title && link) items.push({ title, link, categories });
   }

@@ -21,7 +21,6 @@ import {
 const YEAR = 365 * 86400;
 
 const DB = Deno.env.get("DING_DB") ?? "https://db.ding.bar";
-const KEY_PATH = `${Deno.env.get("HOME")}/.ding/key.json`;
 
 const csv = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
@@ -31,34 +30,41 @@ const die = (msg: string): never => {
 };
 
 const loadKey = async (): Promise<{ priv: CryptoKey; pub: string }> => {
+  const home = Deno.env.get("HOME");
+  if (!home) {
+    return die(
+      "expected HOME in the environment, received none. source: the key path $HOME/.ding/key.json. fix: set HOME.",
+    );
+  }
+  const path = `${home}/.ding/key.json`;
   try {
     // The mode below applies only to a new file, and older CLIs set none. A read-only mount refuses even a no-op chmod.
-    if ((await Deno.stat(KEY_PATH)).mode! & 0o077) await Deno.chmod(KEY_PATH, 0o600);
-    const { jwk, pubkey } = JSON.parse(await Deno.readTextFile(KEY_PATH));
+    if ((await Deno.stat(path)).mode! & 0o077) await Deno.chmod(path, 0o600);
+    const { jwk, pubkey } = JSON.parse(await Deno.readTextFile(path));
     return { priv: await importPriv(jwk), pub: pubkey };
   } catch (e) {
     // Only mint a fresh identity when there is genuinely no key file. Any other
     // error (permissions, corrupt JSON, bad key) must NOT clobber an existing key.
     if (!(e instanceof Deno.errors.NotFound)) {
       return die(
-        `could not load key at ${KEY_PATH}: ${e instanceof Error ? e.message : e}\n` +
+        `could not load key at ${path}: ${e instanceof Error ? e.message : e}\n` +
           `  refusing to overwrite — fix or move the file, or delete it to mint a new identity.`,
       );
     }
     const kp = await genKey();
     const pub = await pubHexOf(kp);
-    await Deno.mkdir(`${Deno.env.get("HOME")}/.ding`, { recursive: true, mode: 0o700 });
-    await Deno.writeTextFile(KEY_PATH, JSON.stringify({ pubkey: pub, jwk: await exportJwk(kp) }, null, 2), {
+    await Deno.mkdir(`${home}/.ding`, { recursive: true, mode: 0o700 });
+    await Deno.writeTextFile(path, JSON.stringify({ pubkey: pub, jwk: await exportJwk(kp) }, null, 2), {
       mode: 0o600,
       createNew: true, // two first runs at once must not replace each other's key
     });
-    console.error(`ding: created a new key at ${KEY_PATH} (id ${(await idOf(pub)).slice(0, 12)}…)`);
+    console.error(`ding: created a new key at ${path} (id ${(await idOf(pub)).slice(0, 12)}…)`);
     return { priv: kp.privateKey, pub };
   }
 };
 
 const send = async (row: Row) => {
-  let res: Response;
+  let res: Response, text: string;
   try {
     res = await fetch(DB, {
       method: "POST",
@@ -66,10 +72,10 @@ const send = async (row: Row) => {
       body: JSON.stringify(row),
       signal: AbortSignal.timeout(10_000),
     });
+    text = await res.text();
   } catch (e) {
     return die(`expected an answer from node ${DB} within 10 s, received: ${e instanceof Error ? e.message : e}`);
   }
-  const text = await res.text();
   if (!res.ok) return die(`POST ${DB} → ${res.status}: ${text}`);
   // The node returns 200 with {ok,bad,errors} even for rejected rows — fail loudly.
   let ok: unknown;

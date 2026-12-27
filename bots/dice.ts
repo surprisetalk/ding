@@ -1,6 +1,6 @@
 // Dice roller bot — responds to @dice mentions. Supports NdS, NdSkhX, coin, pick X Y Z.
 
-import { type Api, mentionResponderBot } from "../bots.ts";
+import { type Api, clip, mentionResponderBot } from "../bots.ts";
 
 const rollDice = (n: number, sides: number) => Array.from({ length: n }, () => Math.floor(Math.random() * sides) + 1);
 
@@ -39,7 +39,7 @@ function parseAndRoll(body: string): string | null {
     if (opts.length >= 2) lines.push(`🎯 ${opts[Math.floor(Math.random() * opts.length)]}`);
   }
 
-  return lines.length ? lines.join("\n") : null;
+  return clip(lines.join("\n")) || null;
 }
 
 export default (api: Api) =>

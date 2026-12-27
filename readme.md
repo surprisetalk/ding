@@ -437,10 +437,11 @@ http.host eq "ding.bar" and http.request.method eq "GET"
 - The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c/:cid`
   and the JSON `GET /c` select `child_comments`, and they need `visibleTo` at the child and grandchild levels. The HTML
   and RSS lists of `GET /c` pass `shallow` to `feedPosts` to skip it. `notifWhere` matches an `@user` label naming me,
-  or a reply to my post or a body `@mention` of me when the post is not a DM to others. The badge count is skipped on
-  `/n/unread` so the 60s poller counts once, and on `/img` because an image renders no nav. `visibleTo` emits
-  `orgs = '{}'` for the no-readable-orgs case, because gin's `<@` scans the whole index. `?sort=top` orders on
-  `c_reactions`, because an alias in ORDER BY runs the correlated subquery for every candidate row.
+  or a reply to my post or a body `@mention` of me when the post is not a DM to others. A deleted post has a blank body
+  and does not match. The badge count is skipped on `/n/unread` so the 60s poller counts once, and on `/img` because an
+  image renders no nav. `visibleTo` emits `orgs = '{}'` for the no-readable-orgs case, because gin's `<@` scans the
+  whole index. `?sort=top` orders on `c_reactions`, because an alias in ORDER BY runs the correlated subquery for every
+  candidate row.
 
 ## status
 

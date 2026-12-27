@@ -1,4 +1,4 @@
-import { type Api, mentionResponderBot, resolveTextContent } from "../bots.ts";
+import { type Api, clip, mentionResponderBot, resolveTextContent } from "../bots.ts";
 
 const ANIMALS: Record<string, string> = {
   cow: `        \\   ^__^
@@ -51,11 +51,9 @@ const WIDTH = 36, MAX_TEXT = 1000;
 const len = (s: string) => [...s].length;
 
 function cowsay(text: string, animalKey: string): string {
-  const cs = [...text.trim()];
-  const capped = cs.length > MAX_TEXT ? cs.slice(0, MAX_TEXT).join("") + "…" : text;
   const lines = [""];
   // Each match is a word, or a WIDTH-long piece of a longer word such as a URL.
-  for (const word of capped.match(new RegExp(`\\S{1,${WIDTH}}`, "gu")) ?? []) {
+  for (const word of clip(text.trim(), MAX_TEXT).match(new RegExp(`\\S{1,${WIDTH}}`, "gu")) ?? []) {
     const line = lines[lines.length - 1];
     if (!line) lines[lines.length - 1] = word;
     else if (len(line) + 1 + len(word) > WIDTH) lines.push(word);

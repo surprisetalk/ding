@@ -181,8 +181,6 @@ export const unwrapSecret = async (buf: Uint8Array, secret: string) => {
   }
 };
 
-const unwrapPriv = async (enc: Uint8Array, secret: string) => importPriv(JSON.parse(await unwrapSecret(enc, secret)));
-
 // Minimal structural view of a postgres.js `sql` tag, so dht.ts stays dependency-free.
 // deno-lint-ignore no-explicit-any
 type SqlTag = (s: TemplateStringsArray, ...args: any[]) => PromiseLike<any[]>;
@@ -209,5 +207,5 @@ export const ensureCustodialKey = async (
     [u] = await load(); // lost the race → adopt theirs
   }
   if (!u?.seckey_enc) return null; // self-custody: server holds no key
-  return { priv: await unwrapPriv(u.seckey_enc, secret), pub: u.pubkey, id: u.id };
+  return { priv: await importPriv(JSON.parse(await unwrapSecret(u.seckey_enc, secret))), pub: u.pubkey, id: u.id };
 };
