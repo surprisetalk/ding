@@ -260,9 +260,9 @@ deno task ding flag <content-hash>           # signed flag (3 distinct flaggers 
 deno task ding mark <id>                     # personally vouch for an identity
 deno task ding id                            # print your pubkey + id
 
-http POST db.ding.bar < rows.ndjson          # ingest signed rows (per-row verify; bad rows dropped)
-http  db.ding.bar/?q='$msg #lol'             # drain the log, filtered by kind + labels
-https  ding.bar/key                           # download your custodial key (POST /key/delete for self-custody)
+https POST db.ding.bar < rows.ndjson         # ingest signed rows (per-row verify; bad rows dropped)
+https db.ding.bar q=='$msg #lol'             # drain the log, filtered by kind + labels
+https -a you@x.org:pw ding.bar/key           # download your custodial key (POST /key/delete for self-custody)
 ```
 
 - `dht.ts` exports `canon` (sorted keys; floats and unsafe ints rejected), `signRow`/`verifyRow` (Ed25519,
@@ -277,8 +277,8 @@ https  ding.bar/key                           # download your custodial key (POS
   bytes, which fits an org register of about 950 members.
 - `/key` downloads the custodial JWK. `POST /key/delete` nulls `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
-  (the `[flagged]` suppression). `ding flag <hash>` and the web flag button on signed posts emit them. Legacy unsigned
-  posts keep the name-based `flaggers` array.
+  (the `[flagged]` suppression). `ding flag <hash>` emits them, and so does a reply whose whole body is `flag` on a
+  signed post. Legacy unsigned posts keep the name-based `flaggers` array.
 - `usr`/`org` registers: signed rows `{name, bio, links[]}` (org adds `members[]`).
 - Private content uses auth-gated delivery, not e2e encryption. `@user` DMs and `*org` posts enter the log with
   id-scoped `usrs`/`orgs`. `ingestMsg` accepts them. The `db.ding.bar` drain is default-deny: public rows, plus the DMs
@@ -295,8 +295,9 @@ https  ding.bar/key                           # download your custodial key (POS
   `deno task checkmark` runs standalone and POSTs over HTTP. `Deno.cron` needs `unstable: ["cron"]` in `deno.json`.
   `bots/checkmark.test.ts` mocks DNS and fetch.
 - Replication (pull): `dht.seq bigserial` is the local arrival order. `GET db.ding.bar/?after=<seq>` is keyset
-  pagination, and returns the next `seq` in the `X-Ding-Cursor` header. A page ends at 10,000 rows or at
-  `DRAIN_MAX_BYTES`, so only an empty page means that nothing is left. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
+  pagination, and returns the next `seq` in the `X-Ding-Cursor` header. A page ends at `DRAIN_MAX_ROWS` rows or at
+  `DRAIN_MAX_BYTES` of lines, so only an empty page means that nothing is left. The server reads the log in small
+  queries, so one drain does not hold a pool connection. `?t=YYYYMMDDhhmmss` is a coarse manual filter.
   `replicate(bootstrap, queries, cursor, get)` drains, verifies, and ingests each row. It drops bad JSON and `DhtReject`
   rows per line, retries infra errors next tick, and returns the new cursor. `node.tsx` serves the same endpoints and
   mirrors a bootstrap in a 30s non-overlapping `replicate` loop.
@@ -305,12 +306,15 @@ https  ding.bar/key                           # download your custodial key (POS
   discovered peers, and re-broadcasts hourly. Each node keeps only the newest `peer` row of a key, and rejects one
   without string arrays `ips` and `serves` or over `PEER_ROW_MAX` bytes. `node.tsx` fetches a discovered peer through
   `fetchPublic`, so only `BOOTSTRAP` may be on a private address.
-- WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, sends `{hb:<seq>}`, then tails via
-  `LISTEN/NOTIFY` (`pg_notify` on ingest). One shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) starts with the
-  first subscriber, stays for the life of the process on its own connection, and fetches each NOTIFY'd row once, one at
-  a time in commit order, and fans out in memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll
-  `replicate` stays the default. When a NOTIFY'd row cannot be read, or the LISTEN connection drops and comes back, the
-  server closes every subscriber with 1011, and each reconnects from its last cursor. The history drain waits for a slow
+- WebSocket live-tail: `wss://db.ding.bar/?after=<seq>&q=…` drains history, sweeps, then tails via `LISTEN/NOTIFY`
+  (`pg_notify` on ingest). `{hb:<seq>}` follows each history page and then comes each minute. It means that every
+  matching row up to `seq` went out, so a client saves it as its cursor. It does not mean that the history is over. One
+  shared `sql.listen('dht')` (`startDhtListener`/`wsSubs`) starts with the first subscriber, stays for the life of the
+  process on its own connection, and fetches each NOTIFY'd row once, one at a time in commit order, and fans out in
+  memory (`matchesQ` mirrors `dhtWhere`). Public rows only. Short-poll `replicate` stays the default. When a NOTIFY'd
+  row cannot be read, or the LISTEN connection drops and comes back, the server closes every subscriber with 1011, and
+  each reconnects from its last cursor. One address (an IPv6 `/64`) may hold `WS_PER_IP` sockets (429 above it) and a
+  node `WS_TOTAL` (503), and a stalled socket counts until its TCP connection ends. The history drain waits for a slow
   reader. One that takes nothing for `WS_WAIT_MS`, or falls `WS_MAX_BYTES` behind the tail, gets a 1011. The tests stub
   `sql.listen`, because the test database has no LISTEN/NOTIFY.
 - `POST db.ding.bar` rate limit (`dbIngestRate`): per-IP request cap and per-pubkey accepted-row cap, in memory.
@@ -338,8 +342,8 @@ https  ding.bar/key                           # download your custodial key (POS
   50 pages of 100 throws. `com.links` holds internal cids, so no index answers exact-URL dedup.
 - Bots talk to the database. `Api` carries `feed`/`post`/`users`/`posted`, injected by `botApi()` and backed by
   `feedPosts`/`createPost`/`verifiedUsers` and, for `posted`, a query over the bot's own posts. Standalone runs need
-  `DATABASE_URL`. Basic Auth costs a bcrypt comparison in Postgres, so `botApi` does one per bot per run and resolves
-  the real `usr.name`.
+  `DATABASE_URL` and the three server secrets (`COOKIE_SECRET`, `EMAIL_TOKEN_SECRET`, `KEY_WRAP_SECRET`). Basic Auth
+  costs a bcrypt comparison in Postgres, so `botApi` does one per bot per run and resolves the real `usr.name`.
 - `createPost` validates its input for every caller: a blank body, a NUL byte, or a non-int parent id is a 4xx. A reply
   in a DM thread adds the parent's author to `usrs`. A root's `@user` labels resolve to the stored `usr.name`, because
   `visibleTo` and `notifWhere` compare by exact case, and a name nobody holds is a 400. A legacy flag is one
@@ -374,7 +378,8 @@ https  ding.bar/key                           # download your custodial key (POS
 
 - `botRe` (search engines) gets a 403 only when the request has a query string. Filtered feeds are an infinite crawl
   space. Content URLs stay indexable.
-- `aiBotRe`/`AI_CRAWLERS` (training scrapers) gets a 403 on every path, because the heaviest ignore `robots.txt`.
+- `aiBotRe`/`AI_CRAWLERS` (training scrapers) gets a 403 on every page of ding.bar, api and rss, because the heaviest
+  ignore `robots.txt`. Assets and the `db` and `i` hosts are not checked.
 - `ROBOTS` joins an array with `"\n"`. Check with `curl -s .../robots.txt | od -c`.
 
 ## hosting
@@ -448,6 +453,8 @@ deno task status   # grades production; exits 1 when any condition is below 1.0
 - `beat(name)` upserts "the last time X happened" into the `beat` table. Every `Deno.cron` beats its name after a good
   tick. `runBotFleet` beats `bot:<name>`. `CRONS` defines each cron name, schedule, and period. Keep each period equal
   to its schedule.
+- The integration condition counts the keys of `INTEGRATIONS` that are set. Startup and a grade below 1 log each missing
+  name and what breaks without it, never a value.
 - The bot condition keeps one key. Below 1, it also logs the stale bot names (no `bot:<name>` beat in the past hour).
 - Run `migrate.sql` before a deploy.
 

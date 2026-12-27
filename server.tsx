@@ -8,7 +8,7 @@ import { createMiddleware } from "@hono/hono/factory";
 import { basicAuth } from "@hono/hono/basic-auth";
 import { html, raw } from "@hono/hono/html";
 import { deleteCookie, getSignedCookie, setSignedCookie } from "@hono/hono/cookie";
-import { serveStatic, upgradeWebSocket } from "@hono/hono/deno";
+import { serveStatic } from "@hono/hono/deno";
 import type { HtmlEscapedString } from "@hono/hono/utils/html";
 import pg from "postgres";
 import { Resend } from "resend";
@@ -149,22 +149,25 @@ const extractMentions = (b: string) => [
 const normHost = (h: string) => h.trim().toLowerCase().replace(/^www\./, "");
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
-// Captures the host of each URL: an IPv6 address, or letters, digits, emoji, and joiners such as "-". In
-// "https://x.org](https://y.org)" new URL would read the markup as part of the host. The rest of the URL is consumed, so a
-// URL in its path or query is no second host, but a URL after a joiner such as "," or "](" is.
+// Captures the host of each URL, and what is left of its authority. In "https://x.org](https://y.org)" new URL would read
+// the markup as part of the host, so quotes, brackets, and dashes in prose end it. A list of the characters that a host may
+// hold would cut "https://x.org$.evil.example" to x.org. The rest of the URL is consumed, so a URL in its path or query is
+// no second host, but a URL after a joiner such as "," or "](" is.
 const URL_HOST_RE =
-  /https?:\/\/(?:[^\s<>"\/\\?#\[\]()]*@)?(\[[0-9a-fA-F:.]+\]|[\p{L}\p{M}\p{N}\p{Extended_Pictographic}\u200c\u200d·・._%-]+)(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
+  /https?:\/\/(?:[^\s<>"\/\\?#\[\]]*@)?(\[[0-9a-fA-F:.]+\]|[^\s<>"\/\\?#@:,;|*'`—–…、，\p{Ps}\p{Pe}\p{Pi}\p{Pf}]+)(?=([^\s<>"\/\\?#]*))(?:(?![\](),;|*'—]https?:\/\/)[^\s<>"])*/gu;
+
+// A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
+const urlHost = (authority: string) =>
+  normHost(URL.parse(`https://${authority}`)?.hostname.replace(/[^a-z0-9\]]+$/, "") ?? "");
 
 export const extractDomains = (b: string): string[] => {
   const out = new Set<string>();
-  for (const [, name] of b.matchAll(URL_HOST_RE)) {
-    try {
-      // A host ends in a letter, a digit, or an IPv6 bracket. What follows it is markup, as in _https://x.org_.
-      const host = normHost(new URL(`https://${name}`).hostname.replace(/[^a-z0-9\]]+$/, ""));
-      if (host) out.add(host);
-    } catch {
-      /**/
-    }
+  for (const [, name, rest] of b.matchAll(URL_HOST_RE)) {
+    const host = urlHost(name);
+    // A browser opens "https://x.org,.evil.example" and "https://x.org]@evil.example" on evil.example, so x.org is no
+    // domain of theirs. "https://x.org—dash" has no more labels than x.org, so its rest is prose.
+    if (!host || rest.includes("@") || urlHost(name + rest).split(".").length > host.split(".").length) continue;
+    out.add(host);
   }
   return [...out];
 };
@@ -761,21 +764,13 @@ const wireRow = (r: Pick<DhtFull, "k" | "kind" | "pubkey" | "ts" | "sig" | "val"
 // postgres.js infers bigint as int8 at runtime, but its Serializable type omits it.
 const int8 = (n: bigint) => n as unknown as number;
 
-// One page of the log, for the WS sweeps and the HTTP drain. The byte bound can end a page before `limit`, so only an empty
-// page means that the reader caught up. The first row always passes, so no stored row can stall a cursor.
-// The size is that of the JSON text: pg_column_size counts a compressed value, which can expand 100 times.
-// The inner limit is what keeps the window function from reading the whole log.
-const DRAIN_MAX_BYTES = 16 * 1024 * 1024;
-const drainPage = (where: Frag, limit: number) =>
-  sql<DhtFull[]>`
-    select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from (
-      select *, coalesce(
-        sum(octet_length(val::text)) over (order by seq rows between unbounded preceding and 1 preceding), 0) as ahead
-      from (
-        select k, seq, kind, pubkey, ts, sig, val, tags, orgs, usrs from dht
-        where ${where} order by seq limit ${limit}
-      ) page
-    ) sized where ahead < ${DRAIN_MAX_BYTES} order by seq`;
+// One page of the log as wire lines, for the WS sweeps and the HTTP drain. ROW_MAX bounds a row, so `limit` bounds a page.
+// A page shorter than `limit` means that the reader caught up.
+// val comes as text and each row is parsed on its own, because a hostile 64 KB value can parse to 1 MB of heap.
+const drainPage = async (where: Frag, limit: number) =>
+  (await sql<(Omit<DhtFull, "val"> & { val: string })[]>`
+    select k, seq, kind, pubkey, ts, sig, val::text as val from dht where ${where} order by seq limit ${limit}`)
+    .map((r) => ({ seq: BigInt(r.seq), line: wireRow({ ...r, val: JSON.parse(r.val) }) }));
 const supersetOf = (have: string[], need: string[]) => need.every((n) => have.includes(n));
 export const matchesQ = (r: Pick<DhtFull, "kind" | "tags" | "orgs" | "usrs">, qs: WsSub["qs"]) =>
   qs.length === 0 ||
@@ -866,8 +861,8 @@ const drainAuthId = async (c: Context): Promise<string> => {
 // Pull-based replication: drain a bootstrap node's log from `cursor` onward, verify +
 // store each row locally, and return the advanced cursor. The polling mirror of the WS
 // live-tail. The timeout bounds the whole drain, body included.
-// REVIEW: Throw when a drain page passes REPLICATE_MAX_BYTES. A drain page holds at most
-// DRAIN_MAX_BYTES of row values plus one row. Alternative: put seq on the wire and ingest the complete lines of a
+// REVIEW: Throw when a drain response passes REPLICATE_MAX_BYTES. A drain response holds at most
+// DRAIN_MAX_BYTES of lines plus one row. Alternative: put seq on the wire and ingest the complete lines of a
 // truncated page. It never stalls the cursor but changes the wire format that every node shares.
 const REPLICATE_MAX_BYTES = 64 * 1024 * 1024;
 // Reads a foreign node's NDJSON body with a size bound, so a hostile peer cannot fill memory.
@@ -911,7 +906,7 @@ export const replicate = async (
 // Gossip discovery: read peer rows from a node to learn other nodes' dialable origins, newest first.
 // NOTE: The drain is oldest first, and a live peer announces hourly, so its row is among the newest. node.tsx mirrors
 // the first few. Alternative: keep the drain order. It resists new keys that grab a slot, but dead peers hold every slot.
-// One page of the drain holds 10,000 rows, and this reads its first PEER_READ_MAX bytes. Past either bound the oldest rows
+// One drain response holds 10,000 rows, and this reads its first PEER_READ_MAX bytes. Past either bound the oldest rows
 // win: a live peer moves to the end each hour, so a flood of free keys hides it. The bootstrap is still mirrored.
 export const discoverPeers = async (bootstrap: string): Promise<{ ips: string[]; serves: string[] }[]> => {
   const res = await fetch(`${bootstrap}/?q=$peer`, { signal: AbortSignal.timeout(15_000) });
@@ -975,16 +970,6 @@ export const publishPeer = async (bootstrap: string, ips: string[], serves: stri
 };
 
 //// RESEND ///////////////////////////////////////////////////////////////////
-
-if (!Deno.env.get(`RESEND_API_KEY`)) {
-  console.warn(
-    "RESEND_API_KEY is missing. Verification + password reset emails will fail.",
-  );
-}
-
-// The LLM bots fail without it too, so the bot status condition already fails.
-if (!Deno.env.get("ANTHROPIC_API_KEY"))
-  console.warn("ANTHROPIC_API_KEY is missing. The ?submit= tagger and the LLM bots will fail.");
 
 const logEmailFailure = (where: string, email: string, err: unknown) =>
   console.error(`${where} email_failed for ${email}:`, err);
@@ -1070,11 +1055,27 @@ export const badSignupEmail = async (email: string): Promise<string | null> => {
 const stripeKey = Deno.env.get("STRIPE_SECRET_KEY") ?? "";
 const isStripeConfigured = stripeKey.startsWith("sk_");
 
-if (!isStripeConfigured) {
-  console.warn(
-    "STRIPE_SECRET_KEY is missing, invalid, or still a placeholder. org features will fail.",
-  );
-}
+// What breaks without each key of an integration. The server boots without them, so the boot log and /status name them.
+const INTEGRATIONS: Record<string, string> = {
+  RESEND_API_KEY: "Verification and password reset emails fail.",
+  STRIPE_SECRET_KEY: "Buying an org and changing its seats fail.",
+  STRIPE_WEBHOOK_SECRET: "Stripe's webhook gets a 500, so a paid or cancelled org is not recorded.",
+  ANTHROPIC_API_KEY: "The ?submit= tagger and the LLM bots fail.",
+  R2_ENDPOINT: "Image and video uploads fail.",
+  R2_ACCESS_KEY_ID: "Image and video uploads fail.",
+  R2_SECRET_ACCESS_KEY: "Image and video uploads fail.",
+  R2_BUCKET: "Image and video uploads fail.",
+  R2_PUBLIC_URL: "Uploads fail, and i.ding.bar serves no image.",
+  DING_ORG_PK: "No checkmark shows, and the checkmark cron fails.",
+  DING_ORG_SK: "The checkmark cron fails.",
+};
+const missingKeys = () =>
+  Object.entries(INTEGRATIONS)
+    .filter(([k]) => k === "STRIPE_SECRET_KEY" ? !isStripeConfigured : !Deno.env.get(k))
+    .map(([k, breaks]) =>
+      `${k} is missing${k === "STRIPE_SECRET_KEY" ? ", or does not start with sk_" : ""}. ${breaks}`
+    );
+if (missingKeys().length) console.warn(missingKeys().join("\n"));
 
 export const stripe = new Stripe(
   isStripeConfigured ? stripeKey : "sk_test_placeholder",
@@ -1808,6 +1809,13 @@ const rateBump = (m: Map<string, number[]>, k: string, max: number): boolean =>
 // Bytes that ws.send holds in memory for one reader: a sweep waits above the first, and the live tail drops the reader above
 // the second. The gap leaves room for a burst of live rows on top of a full sweep.
 const WS_WAIT_BYTES = 4 * MB, WS_MAX_BYTES = 4 * WS_WAIT_BYTES, WS_WAIT_MS = 30_000;
+// NOTE: At most 8 live-tail sockets per clientIp and 100 in all. A stalled reader keeps its slot until its TCP connection
+// ends: Deno cannot drop a socket whose close frame waits behind unread data, and its buffer stays in memory. Alternative:
+// free the slot when the server closes the socket. Stalled readers then cannot fill the 100, but they fill the memory.
+const WS_PER_IP = 8, WS_TOTAL = 100, WS_OPEN_MS = 30_000;
+const wsSlots = new Set<{ ip: string; at: number; sock: WebSocket }>();
+// One drain response. Its lines wait in memory for the reader.
+const DRAIN_MAX_ROWS = 10_000, DRAIN_MAX_BYTES = 16 * MB;
 
 // db.ding.bar node endpoint: POST ingests signed rows (per-row verify + rate-limit, drop bad);
 // GET drains the dht log oldest->newest by local seq, filtered by q=.
@@ -1866,96 +1874,120 @@ app.use("*", async (c, next) => {
   // WebSocket live-tail (optional, low-latency). Each subscriber registers in `wsSubs` and is
   // fed by ONE per-isolate listener (see startDhtListener) — no DB connection per subscriber.
   // PUBLIC rows only; auth-gated private delivery stays on the HTTP drain.
-  // Drain history → {hb:<seq>} → live-tail via NOTIFY.
+  // Drain history → live-tail via NOTIFY. {hb:<seq>} means that every matching row up to seq went out: a reader that
+  // reconnects resumes there. One follows each history page, so it does not mean that the history is over.
   if (c.req.method === "GET" && (c.req.header("upgrade") ?? "").toLowerCase() === "websocket") {
     const url = new URL(c.req.url);
     const qs = url.searchParams.getAll("q").map(parseQ);
     let after = parseAfter(url.searchParams.get("after"));
+    const ip = clientIp(c), now = performance.now();
+    // A client that leaves before the 101 goes out leaves a socket that never opens and fires no event.
+    for (const s of wsSlots)
+      if (s.sock.readyState === WebSocket.CONNECTING && now - s.at > WS_OPEN_MS) wsSlots.delete(s);
+    const mine = [...wsSlots].filter((s) => s.ip === ip).length;
+    if (mine >= WS_PER_IP) {
+      throw new HTTPException(429, {
+        message:
+          `expected at most ${WS_PER_IP} open live-tail sockets from your address, received one more. fix: close one, or put several q= in one socket.`,
+      });
+    }
+    if (wsSlots.size >= WS_TOTAL) {
+      throw new HTTPException(503, {
+        message:
+          `expected at most ${WS_TOTAL} open live-tail sockets on this node, received one more. fix: poll GET /?after=<seq> instead, or try again later.`,
+      });
+    }
+    // The ping waits behind the rows that a slow reader has not taken, so Deno's default of 30 s drops a healthy one.
+    const { response, socket: sock } = Deno.upgradeWebSocket(c.req.raw, { idleTimeout: 120 });
+    const slot = { ip, at: now, sock };
+    wsSlots.add(slot);
+    let swept = after; // live rows move `after` too, so the sweeps keep their own cursor
     let mySub: WsSub | undefined;
     let hb: ReturnType<typeof setInterval> | undefined;
     let closed = false;
-    return upgradeWebSocket(() => ({
-      async onOpen(_e, ws) {
-        const sock = ws.raw!;
-        // onClose can fire long after ws.close, and a send in between throws, so stop the pushes and the heartbeat first.
-        const fail = () => {
-          closed = true;
-          clearInterval(hb);
-          if (mySub) wsSubs.delete(mySub);
-          ws.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
-        };
-        const push = (r: DhtFull) => {
-          ws.send(wireRow(r));
-          after = BigInt(r.seq);
-        };
-        const beatHb = () => ws.send(JSON.stringify({ hb: String(after) }));
-        // ws.send only buffers, so a sweep waits for the reader before each row. A slow reader finishes.
-        const sweep = async () => {
-          // Live rows move `after` too, so the sweep keeps its own cursor.
-          for (let seq = after;;) {
-            const rows = await drainPage(
-              sql`seq > ${int8(seq)} and orgs = '{}' and usrs = '{}' and (${dhtWhere(qs)})`,
-              1000,
-            );
-            if (!rows.length) return;
-            for (const r of rows) {
-              const t = performance.now();
-              while (!closed && sock.bufferedAmount > WS_WAIT_BYTES) {
-                const ms = Math.round(performance.now() - t);
-                if (ms > WS_WAIT_MS) {
-                  throw new Error(
-                    `expected the reader to take rows until at most ${WS_WAIT_BYTES} bytes wait, received ${sock.bufferedAmount} bytes still buffered after ${ms} ms. source: GET ${url.pathname}${url.search}. likely fix: none here, the client stopped reading.`,
-                  );
-                }
-                await new Promise((done) => setTimeout(done, 20));
-              }
-              if (closed) return; // the client can leave during the page read or the wait
-              push(r);
-              seq = BigInt(r.seq);
+    const stop = () => {
+      closed = true;
+      clearInterval(hb);
+      if (mySub) wsSubs.delete(mySub);
+    };
+    // onclose can fire long after sock.close, so stop the pushes and the heartbeat first.
+    const fail = () => {
+      stop();
+      sock.close(1011, "live-tail failed. fix: reconnect with ?after=<last hb>.");
+    };
+    const push = (seq: bigint, line: string) => {
+      sock.send(line);
+      after = seq;
+    };
+    const beatHb = (seq: bigint) => sock.send(JSON.stringify({ hb: String(seq) }));
+    // sock.send only buffers, so a sweep waits for the reader before each row. A slow reader finishes.
+    const sweep = async () => {
+      for (let more = true; more;) {
+        const rows = await drainPage(
+          sql`seq > ${int8(swept)} and orgs = '{}' and usrs = '{}' and (${dhtWhere(qs)})`,
+          64,
+        );
+        for (const r of rows) {
+          const t = performance.now();
+          while (!closed && sock.bufferedAmount > WS_WAIT_BYTES) {
+            const ms = Math.round(performance.now() - t);
+            if (ms > WS_WAIT_MS) {
+              throw new Error(
+                `expected the reader to take rows until at most ${WS_WAIT_BYTES} bytes wait, received ${sock.bufferedAmount} bytes still buffered after ${ms} ms. source: GET ${url.pathname}${url.search}. likely fix: none here, the client stopped reading.`,
+              );
             }
+            await new Promise((done) => setTimeout(done, 20));
           }
-        };
-        // The shared listener and the heartbeat cannot wait for one reader, so a reader too far behind them is dropped.
-        const live = (send: () => void) => {
-          if (closed) return;
-          if (sock.bufferedAmount <= WS_MAX_BYTES) return send();
-          console.error(
-            `ws live-tail: expected at most ${WS_MAX_BYTES} bytes buffered for one reader, received ${sock.bufferedAmount}. closing it.`,
-          );
-          fail();
-        };
-        // hono does not catch a rejected onOpen or onClose, and an unhandled rejection ends the process.
-        try {
-          await sweep(); // public history, oldest→newest
-          if (closed) return;
-          beatHb();
-          // register with the shared per-isolate listener (no per-subscriber DB connection)
-          mySub = { qs, onRow: (r) => live(() => push(r)), fail };
-          wsSubs.add(mySub);
-          await startDhtListener();
-          // catch-up: any rows ingested between the history drain and registration (client
-          // dedups by k, so a row caught by both the sweep and the live listener is harmless).
-          await sweep();
-          // onClose clears only an interval that already exists, so a close during the drain must not start one.
-          if (closed) return;
-          hb = setInterval(() => live(beatHb), 60_000);
-        } catch (e) {
-          console.error("ws live-tail failed:", e);
-          fail();
+          if (closed) return; // the client can leave during the page read or the wait
+          push(r.seq, r.line);
+          swept = r.seq;
         }
-      },
-      onClose() {
-        closed = true;
-        clearInterval(hb);
-        if (mySub) wsSubs.delete(mySub);
-      },
-    }))(c, async () => {});
+        if (closed) return;
+        beatHb(swept);
+        more = rows.length === 64;
+      }
+    };
+    // The shared listener and the heartbeat cannot wait for one reader, so a reader too far behind them is dropped.
+    const live = (send: () => void) => {
+      if (closed) return;
+      if (sock.bufferedAmount <= WS_MAX_BYTES) return send();
+      console.error(
+        `ws live-tail: expected at most ${WS_MAX_BYTES} bytes buffered for one reader, received ${sock.bufferedAmount}. closing it.`,
+      );
+      fail();
+    };
+    sock.onopen = async () => {
+      wsSlots.add(slot); // it may open after WS_OPEN_MS
+      // An unhandled rejection ends the process.
+      try {
+        await sweep(); // public history, oldest→newest
+        if (closed) return;
+        // register with the shared per-isolate listener (no per-subscriber DB connection)
+        mySub = { qs, onRow: (r) => live(() => push(BigInt(r.seq), wireRow(r))), fail };
+        wsSubs.add(mySub);
+        await startDhtListener();
+        // catch-up: any rows ingested between the history drain and registration (client
+        // dedups by k, so a row caught by both the sweep and the live listener is harmless).
+        await sweep();
+        // onclose clears only an interval that already exists, so a close during the drain must not start one.
+        if (closed) return;
+        hb = setInterval(() => live(() => beatHb(after)), 60_000);
+      } catch (e) {
+        console.error("ws live-tail failed:", e);
+        fail();
+      }
+    };
+    sock.onclose = () => {
+      stop();
+      wsSlots.delete(slot);
+    };
+    return response;
   }
   if (c.req.method === "GET") {
     const url = new URL(c.req.url);
     if (url.pathname === "/challenge") return c.json({ nonce: await nodeChallenge() });
     const qs = url.searchParams.getAll("q").map(parseQ);
-    const after = parseAfter(url.searchParams.get("after"));
+    let after = parseAfter(url.searchParams.get("after"));
     // DEFAULT-DENY: serve only public rows, plus — for an authenticated identity — that
     // id's private DMs and the *org rows of orgs whose current register lists it as a member.
     const me = await drainAuthId(c);
@@ -1965,16 +1997,30 @@ app.use("*", async (c, next) => {
       >`select id from (select distinct on (pubkey) id, members from dht where kind = 'org' order by pubkey, ts desc) o where ${me}::text = any(o.members)`)
         .map((r) => r.id)
       : [];
-    const rows = await drainPage(
-      sql`seq > ${int8(after)} and seen_at > (${parseT(url.searchParams.get("t"))})::timestamp at time zone 'UTC'
+    const since = parseT(url.searchParams.get("t"));
+    const lines: string[] = [];
+    // Small pages, so a request holds a pool connection and parsed rows only briefly. The first row always goes out, so no
+    // stored row can stall a cursor.
+    for (let bytes = 0, more = true; more;) {
+      const rows = await drainPage(
+        sql`seq > ${int8(after)} and seen_at > (${since})::timestamp at time zone 'UTC'
         and (orgs = '{}' or orgs && ${myOrgs}::text[]) and (usrs = '{}' or ${me}::text = any(usrs))
         and (${dhtWhere(qs)})`,
-      10_000,
-    );
-    const body = rows.map(wireRow).join("\n");
+        250,
+      );
+      more = rows.length === 250;
+      for (const { seq, line } of rows) {
+        lines.push(line);
+        after = seq;
+        bytes += new TextEncoder().encode(line).length;
+        if (lines.length < DRAIN_MAX_ROWS && bytes < DRAIN_MAX_BYTES) continue;
+        more = false;
+        break;
+      }
+    }
     const headers: Record<string, string> = { "content-type": "application/x-ndjson" };
-    if (rows.length) headers["x-ding-cursor"] = String(rows[rows.length - 1].seq);
-    return c.body(body, 200, headers);
+    if (lines.length) headers["x-ding-cursor"] = String(after);
+    return c.body(lines.join("\n"), 200, headers);
   }
   throw new HTTPException(405, { message: `db.ding.bar accepts GET (drain) and POST (ingest), not ${c.req.method}.` });
 });
@@ -3484,7 +3530,7 @@ app.post("/o/new", authed, async (c) => {
     // NOTE: Stripe returns to https://ding.bar, because c.req.url is http behind cloudflared and the session cookie would
     // travel in cleartext. Alternative: derive the origin from the request. It returns a local dev checkout to localhost but
     // needs x-forwarded-proto handling.
-    success_url: "https://ding.bar/o/success?session_id={CHECKOUT_SESSION_ID}",
+    success_url: "https://ding.bar/o/new/success?session_id={CHECKOUT_SESSION_ID}",
     cancel_url: "https://ding.bar/o/new",
     metadata: {
       orgName: name,
@@ -3551,7 +3597,15 @@ const createOrg = async (session: Stripe.Checkout.Session, source: string) => {
   });
 };
 
-app.get("/o/success", authed, async (c) => {
+// TODO: Delete this redirect one day after its deploy, when every Checkout session with the old success_url has expired.
+app.get(
+  "/o/success",
+  (c, next) =>
+    c.req.query("session_id") ? Promise.resolve(c.redirect(`/o/new/success${new URL(c.req.url).search}`)) : next(),
+);
+
+// Under /o/new, because /o/success is the page of an org named "success". An org name has at least 4 characters.
+app.get("/o/new/success", authed, async (c) => {
   const sessionId = c.req.query("session_id");
   if (!sessionId) {
     throw new HTTPException(400, {
@@ -3563,7 +3617,7 @@ app.get("/o/success", authed, async (c) => {
   if (session.status !== "complete")
     throw new HTTPException(400, { message: "Payment not complete" });
 
-  return c.redirect(`/o/${await createOrg(session, "GET /o/success")}`);
+  return c.redirect(`/o/${await createOrg(session, "GET /o/new/success")}`);
 });
 
 app.get("/o/:name", authed, async (c) => {
@@ -4938,6 +4992,23 @@ const checks: { cond: string; fix: string; grade: () => Promise<number> }[] = [
       if (!res.ok) throw new Error(`expected HTTP 200 from https://ding.bar/, received ${res.status}`);
       const s = res.headers.get("cf-cache-status");
       return ["HIT", "MISS", "EXPIRED", "STALE", "UPDATING", "REVALIDATED"].includes(s ?? "") ? 1 : 0;
+    },
+  },
+  {
+    cond: "Every integration key is set.",
+    fix: "set each key that `journalctl -u ding` on pc names as missing in /var/lib/ding/env, then restart ding",
+    grade: () => {
+      const missing = missingKeys(), all = Object.keys(INTEGRATIONS).length;
+      if (missing.length) {
+        console.error(
+          `status: expected all ${all} integration keys in the environment, received ${
+            all - missing.length
+          }. Source: INTEGRATIONS in server.tsx. Fix: set these in /var/lib/ding/env on pc and restart ding.\n${
+            missing.join("\n")
+          }`,
+        );
+      }
+      return Promise.resolve((all - missing.length) / all);
     },
   },
   {

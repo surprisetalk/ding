@@ -7,9 +7,9 @@ A minimalist Slack alternative. Threaded replies and tags. Details: readme.md.
 ## Commands
 
 ```bash
-deno serve --watch -A server.tsx   # dev server
+deno serve --watch -A --env server.tsx   # dev server, reads .env
 deno test -A                       # tests (in-memory PGlite)
-deno task bot hn                   # one bot; needs DATABASE_URL + BOT_<NAME>_EMAIL/_PASSWORD
+deno task bot hn                   # one bot; needs DATABASE_URL, COOKIE_SECRET, EMAIL_TOKEN_SECRET, KEY_WRAP_SECRET, BOT_<NAME>_EMAIL/_PASSWORD
 deno task ding msg "hi" "#tag"     # sign a post with ~/.ding/key.json
 deno task status                   # grade production
 jj ci -m "..."                      # commit; runs .githooks/pre-commit first
@@ -28,8 +28,8 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
 - sharp needs `LD_LIBRARY_PATH` set to gcc's lib on NixOS. The unit and `.githooks/pre-commit` set it.
 - Postgres is local: `DATABASE_URL=postgres:///ding`, `PGHOST=/run/postgresql` (postgres.js reads a socket only from
   `PGHOST`).
-- postgres.js uses `prepare: false`. DDL that changes a result type breaks cached plans. Fix with
-  `pg_terminate_backend`, never `deallocate all`. Also `max: 3` (plus one connection for the live-tail `LISTEN`),
+- postgres.js uses `prepare: false`, because with named statements DDL that changes a result type breaks cached plans
+  until each connection closes. Keep it off. Also `max: 3` (plus one connection for the live-tail `LISTEN`),
   `idle_timeout: 20`, `statement_timeout: 15s`.
 - The server transcodes no video.
 - Crons run in-server (`Deno.cron`). Cron name, schedule, and period live in `CRONS`.
@@ -49,8 +49,9 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
   only on a matching `?v=`. Tests use `setAssetV`, not the env var.
 - Only `publicPageRe` pages are shared-cacheable, and only without a `name` cookie or an `Authorization` header. The
   Cloudflare Cache Rule in readme.md repeats that test and the crawler list. Change both together.
-- `botRe` (search engines): 403 only with a query string. `AI_CRAWLERS`: 403 on every path. No `AI_CRAWLERS` entry may
-  overlap a search engine. `Google-Extended` and `Applebot-Extended` belong in `ROBOTS` only.
+- `botRe` (search engines): 403 only with a query string. `AI_CRAWLERS`: 403 on every page of ding.bar, api and rss.
+  Assets and the `db` and `i` hosts are not checked. No `AI_CRAWLERS` entry may overlap a search engine.
+  `Google-Extended` and `Applebot-Extended` belong in `ROBOTS` only.
 - `ROBOTS` joins an array with real newlines. A test rejects a literal `\n`.
 - `stat_tag` and `stat_domain` are materialized and public-only. They never use `visibleTo`. Tests call `refreshStats()`
   after seeding content they expect to be scored.

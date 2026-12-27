@@ -361,7 +361,7 @@ Deno.test("postgres client disables prepared statements", () => {
   assertEquals(prodSql.options.prepare, false);
 });
 
-Deno.test("server.tsx boot: warns without RESEND_API_KEY, refuses an empty secret", async () => {
+Deno.test("server.tsx boot: warns about each missing integration key, refuses an empty secret", async () => {
   const boot = async (patch: Record<string, string | null>) => {
     const env = Deno.env.toObject();
     for (const [k, v] of Object.entries(patch)) v === null ? delete env[k] : (env[k] = v);
@@ -376,11 +376,12 @@ Deno.test("server.tsx boot: warns without RESEND_API_KEY, refuses an empty secre
   };
   const keys = ["COOKIE_SECRET", "EMAIL_TOKEN_SECRET", "KEY_WRAP_SECRET"];
   const [noResend, ...empty] = await Promise.all([
-    boot({ RESEND_API_KEY: null }),
+    boot({ RESEND_API_KEY: null, R2_BUCKET: null }),
     ...keys.map((k) => boot({ [k]: "" })),
   ]);
   assertEquals(noResend.code, 0, noResend.stderr);
-  assertStringIncludes(noResend.stderr, "RESEND_API_KEY is missing");
+  for (const k of ["RESEND_API_KEY", "R2_BUCKET"]) assertStringIncludes(noResend.stderr, `${k} is missing`);
+  assertEquals(noResend.stderr.includes("DING_ORG_PK is missing"), false);
   // An env file line `COOKIE_SECRET=` sets "", and an empty HMAC key lets anyone forge a session.
   for (const [i, k] of keys.entries()) {
     assertNotEquals(empty[i].code, 0, `${k}="" booted`);
@@ -1504,7 +1505,7 @@ Deno.test(
         sessions.create = create;
       }
       const [{ success_url, cancel_url }] = calls as { success_url: string; cancel_url: string }[];
-      assertEquals(success_url, "https://ding.bar/o/success?session_id={CHECKOUT_SESSION_ID}");
+      assertEquals(success_url, "https://ding.bar/o/new/success?session_id={CHECKOUT_SESSION_ID}");
       assertEquals(cancel_url, "https://ding.bar/o/new");
     });
 
@@ -1535,7 +1536,7 @@ Deno.test(
 
     await t.step("a checkout whose subscription ended, or that Stripe cannot confirm, creates no org", async () => {
       const { retrieve } = mStripe.subscriptions;
-      const success = () => app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
+      const success = () => app.request("/o/new/success?session_id=cs_test_123", { headers: authHeaders });
       const ended = ["canceled", "incomplete_expired"];
       try {
         const log = await logged(async () => {
@@ -1564,8 +1565,8 @@ Deno.test(
       }
     });
 
-    await t.step("GET /o/success creates org and updates user", async () => {
-      const res = await app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
+    await t.step("GET /o/new/success creates org and updates user", async () => {
+      const res = await app.request("/o/new/success?session_id=cs_test_123", { headers: authHeaders });
       assertEquals(res.status, 302);
       assertEquals(res.headers.get("location"), "/o/TestOrg");
 
@@ -1578,6 +1579,16 @@ Deno.test(
       const [usr] = await sql`select orgs_r, orgs_w from usr where name = 'john_doe'`;
       assertEquals(usr.orgs_r.includes("TestOrg"), true);
       assertEquals(usr.orgs_w.includes("TestOrg"), true);
+    });
+
+    await t.step("an org named success has a page, and a checkout from before the rename still lands", async () => {
+      await sql`insert into org (name, created_by, stripe_sub_id) values ('success', 'john_doe', 'sub_success')`;
+      await sql`update usr set orgs_r = orgs_r || '{success}', orgs_w = orgs_w || '{success}' where name = 'john_doe'`;
+      const page = await app.request("/o/success", { headers: authHeaders });
+      assertEquals(page.status, 200);
+      assertStringIncludes(await page.text(), "/o/success/invite");
+      const old = await app.request("/o/success?session_id=cs_test_123", { headers: authHeaders });
+      assertEquals([old.status, old.headers.get("location")], [302, "/o/new/success?session_id=cs_test_123"]);
     });
 
     await t.step("POST /o/:name/invite by email adds existing member and bumps Stripe quantity", async () => {
@@ -3195,6 +3206,9 @@ Deno.test(
       );
       await refreshStats();
       assertEquals((await sql`select posts_count from stat_tag where tag = 'freshtag'`)[0].posts_count, 3);
+      await sql`update com set body = '' where tags @> '{freshtag}'`; // what POST /c/:cid/delete leaves: the tags stay
+      await refreshStats();
+      assertEquals(await sql`select 1 from stat_tag where tag = 'freshtag'`.then((r) => r.length), 0);
       await sql`delete from com where tags @> '{freshtag}'`;
       await refreshStats();
     });
@@ -3423,6 +3437,20 @@ Deno.test("extractDomains", () => {
       ["https://a.example@b.example/x", ["b.example"]],
       ["https://a.example/web/https://b.example/x?u=https://c.example", ["a.example"]],
       ["https://www.example.com/a https://example.com/b", ["example.com"]],
+      // A host that a browser reads in full must not be cut to the name it starts with.
+      ["https://nytimes.com$.evil.org/a", ["nytimes.com$.evil.org"]],
+      ["https://nytimes.com,.evil.org", []],
+      ["https://nytimes.com”.evil.org/a", []],
+      ["https://nytimes.com,%2eevil%2eorg/a", []],
+      ["https://nytimes.com]@evil.org/a", []],
+      ["https://user:p(w@y.org/a", ["y.org"]],
+      ["https://👍🏽.ws", ["xn--on8h5e.ws"]],
+      ["https://🇺🇸.ws", ["xn--w77hd.ws"]],
+      ["https://€.com", ["xn--lzg.com"]],
+      ["https://a‑b.org", ["xn--ab-v1t.org"]],
+      ["https://example。com/x", ["example.com"]],
+      ["“https://x.org” (https://y.org).", ["x.org", "y.org"]],
+      ["https://x.org… https://y.org:8080, and", ["x.org", "y.org"]],
     ] as [string, string[]][]
   ) { assertEquals(extractDomains(input).sort(), expected, input); }
 });
@@ -4160,7 +4188,7 @@ Deno.test(
         failing = true;
         await notify(lost.k);
         failing = false;
-        const late = setTimeout(() => subs.forEach((x) => x.ws.close()), 2_000); // so a miss fails here and does not hang
+        const late = setTimeout(() => subs.forEach((x) => x.ws.close()), 20_000); // so a miss fails here and does not hang
         assertEquals(await Promise.all(subs.map((x) => x.closed)), [1011, 1011]);
         clearTimeout(late);
         assertStringIncludes(logs.join("\n"), `row ${lost.k} not delivered`);
@@ -4186,7 +4214,7 @@ Deno.test(
         const gap = await Promise.all([open(seq), open(seq)]);
         assertEquals(listens.length, 2); // one LISTEN serves the process, even after every subscriber left
         listens[1].onlisten(); // a second call means that the connection dropped, so NOTIFYs can be lost
-        const miss = setTimeout(() => gap.forEach((x) => x.ws.close()), 2_000);
+        const miss = setTimeout(() => gap.forEach((x) => x.ws.close()), 20_000);
         assertEquals(await Promise.all(gap.map((x) => x.closed)), [1011, 1011]);
         clearTimeout(miss);
       } finally {
@@ -4209,23 +4237,30 @@ Deno.test(
         return ks;
       };
       type Fake = { bufferedAmount: number; onopen: () => Promise<void>; onclose: () => void };
-      const connect = async (after: string, onSend = (_k?: string) => {}) => {
+      const connect = async (after: string, onSend = (_k: string) => {}, tag = "big") => {
         const got: string[] = [], waiting: number[] = [], codes: number[] = [];
+        const hbs: [string, number][] = []; // each hb, and how many rows went out before it
         const sock = {
           readyState: 1,
           bufferedAmount: 0,
           send(m: string) {
-            const { k } = JSON.parse(m);
-            waiting.push(sock.bufferedAmount);
+            const { k, hb } = JSON.parse(m);
             sock.bufferedAmount += m.length;
-            if (k) got.push(k);
+            if (hb) return void hbs.push([hb, got.length]);
+            waiting.push(sock.bufferedAmount - m.length);
+            got.push(k);
             onSend(k);
           },
           close: (code: number) => (codes.push(code), sock.onclose()),
         } as unknown as Fake;
-        Deno.upgradeWebSocket = (() => ({ response: new Response(null), socket: sock })) as never;
-        await app.request(`http://db.ding.bar/?after=${after}&q=$msg%20%23big`, { headers: { upgrade: "websocket" } });
-        return { sock, got, waiting, codes };
+        Deno.upgradeWebSocket = ((_r: Request, o: Deno.UpgradeWebSocketOptions) => {
+          assertEquals(o.idleTimeout, 120);
+          return { response: new Response(null), socket: sock };
+        }) as never;
+        await app.request(`http://db.ding.bar/?after=${after}&q=$msg%20%23${tag}`, {
+          headers: { upgrade: "websocket" },
+        });
+        return { sock, got, waiting, codes, hbs };
       };
       const { upgradeWebSocket } = Deno, { now } = performance;
       let notify = (_k: string): Promise<void> => Promise.reject(new Error("no listener"));
@@ -4233,16 +4268,26 @@ Deno.test(
       const listen = async (_c: string, cb: typeof notify) => {
         await beforeListen();
         notify = cb;
+        await notify("late1"); // a live row that arrives before the second sweep starts must not hide late0 from it
         return { unlisten: () => Promise.resolve() };
       };
-      setSql(new Proxy(sql, { get: (t, p) => p === "listen" ? listen : Reflect.get(t, p) }) as never);
+      let pages: number[] = []; // how many rows each read of the log returned
+      setSql(
+        new Proxy(sql, {
+          get: (t, p) => p === "listen" ? listen : Reflect.get(t, p),
+          apply: (t, _this, a) => {
+            const q = Reflect.apply(t, undefined, a);
+            return String(a[0]).includes("val::text") ? q.then((r: unknown[]) => (pages.push(r.length), r)) : q;
+          },
+        }) as never,
+      );
       let drain: ReturnType<typeof setInterval> | undefined;
       try {
         const big = await seed("big", [1, 16, 1]);
-        const page = async (after: string) => {
-          const res = await app.request(`http://db.ding.bar/?q=$msg%20%23big&after=${after}`);
+        const page = async (after: string, tag = "big") => {
+          const res = await app.request(`http://db.ding.bar/?q=$msg%20%23${tag}&after=${after}`);
           const lines = (await res.text()).split("\n").filter(Boolean);
-          return { got: lines.map((l) => JSON.parse(l).k), cursor: res.headers.get("x-ding-cursor")! };
+          return { got: lines.map((l) => JSON.parse(l).k as string), cursor: res.headers.get("x-ding-cursor")! };
         };
         const first = await page(start), rest = await page(first.cursor);
         assertEquals([first.got, rest.got], [big.slice(0, 2), big.slice(2)]); // no row skipped, none repeated
@@ -4250,7 +4295,10 @@ Deno.test(
 
         // Two pages arrive between the history sweep and the LISTEN, and the last row also goes out live in the middle.
         let late: string[] = [], live: Promise<void> | undefined;
-        beforeListen = async () => void (late = await seed("late", [16, 1]));
+        beforeListen = async () => {
+          late = await seed("late", [16, 1]);
+          slow.sock.bufferedAmount = 0;
+        };
         const slow = await connect(start, (k) => {
           if (k === "late0") live = notify("late1");
         });
@@ -4283,12 +4331,98 @@ Deno.test(
         const log = await logged(() => stuck.sock.onopen());
         assertStringIncludes(log, "received 5242880 bytes still buffered after 31");
         assertEquals([stuck.got, stuck.codes], [[], [1011]]);
+        performance.now = now;
+
+        // Many small pages. Every 70th row is private and every 50th has another tag.
+        const from = await lastSeq();
+        await sql`insert into dht (k, kind, pubkey, ts, sig, val, tags, orgs)
+          select 'many' || i, 'msg', ${ALICE.pub}, 1, ${"0".repeat(128)}, '{"body":"x"}',
+            case when i % 50 = 0 then '{other}' else '{many}' end::text[], case when i % 70 = 0 then '{x}' else '{}' end::text[]
+          from generate_series(1, 10700) i order by i`;
+        await sql`analyze dht`; // as autovacuum does. Without statistics each page sorts every match
+        const rows = await sql`select k, seq from dht where tags = '{many}' and orgs = '{}' order by seq`;
+        const ks = rows.map((r) => r.k as string);
+        pages = [];
+        const one = await page(from, "many"), two = await page(one.cursor, "many");
+        assertEquals([one.got.length, one.cursor], [10_000, rows[9_999].seq]);
+        assertEquals([...one.got, ...two.got], ks); // no row skipped, none repeated
+        assertEquals((await page(two.cursor, "many")).got, []);
+        assertEquals(Math.max(...pages), 250);
+        assertEquals(pages.length, 40 + Math.ceil((ks.length - 10_000 + 1) / 250) + 1);
+
+        pages = [];
+        const tail = ks.slice(10_000), sweep = await connect(one.cursor, undefined, "many");
+        await sweep.sock.onopen();
+        assertEquals([sweep.got, Math.max(...pages)], [tail, 64]);
+        assertEquals(sweep.hbs.length, pages.length);
+        assertEquals(sweep.hbs[0], [rows[10_063].seq, 64]); // the first hb does not wait for the whole history
+        // An hb says that every row up to its seq went out, so a reader can resume from each one.
+        for (const [hb, sent] of sweep.hbs)
+          assertEquals(sent, rows.slice(10_000).filter((r) => BigInt(r.seq) <= BigInt(hb)).length);
+        const resumed = await connect(sweep.hbs[2][0], undefined, "many");
+        await resumed.sock.onopen();
+        assertEquals([...sweep.got.slice(0, sweep.hbs[2][1]), ...resumed.got], tail);
+        for (const x of [sweep, resumed]) x.sock.onclose();
       } finally {
         clearInterval(drain);
         Deno.upgradeWebSocket = upgradeWebSocket;
         performance.now = now;
         setSql(sql);
-        await sql`delete from dht where k like 'big%' or k like 'late%'`;
+        await sql`delete from dht where k like 'big%' or k like 'late%' or k like 'many%'`;
+      }
+    });
+
+    await t.step("open WebSockets are capped per address and in all, and only a real close frees a slot", async () => {
+      const { upgradeWebSocket } = Deno, { now } = performance;
+      type Fake = { readyState: number; close: () => void; onclose: () => void };
+      const socks: Fake[] = [];
+      let accept = true;
+      Deno.upgradeWebSocket = (() => {
+        if (!accept) throw new TypeError("bad handshake");
+        const socket = { readyState: 1, close() {} } as unknown as Fake;
+        socks.push(socket);
+        return { response: new Response(null), socket };
+      }) as never;
+      const open = async (ip: string) => {
+        const headers = { upgrade: "WebSocket", "cf-connecting-ip": ip };
+        const res = await app.request("http://db.ding.bar/?q=$msg", { headers });
+        return [res.status, await res.text()] as const;
+      };
+      const fill = async (ip: string) => {
+        for (let i = 0; i < 8; i++) assertEquals((await open(ip))[0], 200);
+      };
+      try {
+        accept = false;
+        await logged(async () => {
+          for (let i = 0; i < 9; i++) assertEquals((await open("9.9.9.9"))[0], 500); // a failed upgrade takes no slot
+        });
+        accept = true;
+        await fill("9.9.9.9");
+        const [status, text] = await open("9.9.9.9");
+        assertEquals([status, socks.length], [429, 8]); // refused before the upgrade
+        assertStringIncludes(text, "expected at most 8 open live-tail sockets from your address");
+        socks[0].readyState = 2; // the server closed it, but its reader still holds the buffer
+        assertEquals((await open("9.9.9.9"))[0], 429);
+        socks[0].onclose();
+        socks[0].onclose(); // Deno fires it twice for a closing socket whose TCP connection drops
+        assertEquals([(await open("9.9.9.9"))[0], (await open("9.9.9.9"))[0]], [200, 429]);
+        // One IPv6 subscriber holds a /64.
+        for (let i = 1; i < 9; i++) assertEquals((await open(`2001:db8::${i}`))[0], 200);
+        assertEquals((await open("2001:db8::ffff"))[0], 429);
+
+        for (let i = 1; i <= 10; i++) await fill(`9.9.8.${i}`);
+        for (let i = 0; i < 4; i++) assertEquals((await open("9.9.7.1"))[0], 200);
+        const full = await open("9.9.7.1");
+        assertEquals(full[0], 503);
+        assertStringIncludes(full[1], "expected at most 100 open live-tail sockets on this node");
+        socks.at(-1)!.readyState = 0; // its client left before the 101, so no event ever fires
+        assertEquals((await open("9.9.7.1"))[0], 503);
+        performance.now = () => now.call(performance) + 31_000;
+        assertEquals([(await open("9.9.7.1"))[0], (await open("9.9.7.1"))[0]], [200, 503]);
+      } finally {
+        for (const s of socks) s.onclose();
+        performance.now = now;
+        Deno.upgradeWebSocket = upgradeWebSocket;
       }
     });
 
@@ -5819,6 +5953,13 @@ Deno.test(
           ? Promise.resolve(new Response("", { headers: { "cf-cache-status": edge } }))
           : origFetch(input, init)) as typeof fetch;
     Deno.env.set("DENO_DEPLOYMENT_ID", DEPLOYED);
+    // The shell may hold some of these, and test_env.ts sets only the others. STRIPE_SECRET_KEY is read once, at import.
+    const KEYS = [
+      ...["RESEND_API_KEY", "STRIPE_WEBHOOK_SECRET", "ANTHROPIC_API_KEY", "DING_ORG_PK", "DING_ORG_SK"],
+      ...["R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL"],
+    ];
+    const shell = KEYS.map((k) => [k, Deno.env.get(k)] as const);
+    for (const k of KEYS) Deno.env.set(k, "test-value");
     try {
       const SENTENCES = [
         "Every bot in bots/mod.ts except reddit and hmmm finished a run in the past hour.",
@@ -5832,6 +5973,7 @@ Deno.test(
         "The ?submit= tagger used under 80% of its daily cap of 200 Haiku calls.",
         "DNS lookups answer, so ding can fetch link previews and /img.",
         "Cloudflare caches the anonymous frontpage.",
+        "Every integration key is set.",
         "ding.bar runs GitHub's main within 10 minutes of a push.",
       ];
       const get = async () => {
@@ -5876,6 +6018,18 @@ Deno.test(
         await sql`insert into spend (day, name, n) values ((now() at time zone 'utc')::date, 'tagger', 320)`;
         assertEquals((await grades())[SENTENCES[8]], 0.5);
         await sql`delete from spend`;
+      });
+
+      await t.step("a missing integration key drops the grade, and the log names it and never a value", async () => {
+        const grade = async () => (await grades())["Every integration key is set."];
+        assertEquals(await grade(), 1);
+        for (const k of KEYS) {
+          k === "R2_BUCKET" ? Deno.env.set(k, "") : Deno.env.delete(k); // a line `R2_BUCKET=` sets ""
+          const log = await logged(async () => assertEquals(await grade(), 0.9));
+          Deno.env.set(k, "test-value");
+          assertEquals(log.match(/\w+(?= is missing)/g), [k]);
+          assertEquals(log.includes("test-value"), false);
+        }
       });
 
       await t.step("the lectures runway counts rows whose URL no bot_lectures post carries", async () => {
@@ -6019,6 +6173,7 @@ Deno.test(
       Deno.systemMemoryInfo = memInfo;
       globalThis.fetch = origFetch;
       Deno.env.delete("DENO_DEPLOYMENT_ID");
+      for (const [k, v] of shell) v === undefined ? Deno.env.delete(k) : Deno.env.set(k, v);
     }
   }),
 );

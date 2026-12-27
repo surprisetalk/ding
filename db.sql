@@ -148,6 +148,7 @@ create index used_nonce_exp_idx on used_nonce (exp);
 -- The numbers are slow-moving reputation, so a periodic snapshot is the right shape.
 -- Refreshed by refreshStats() on a Deno.cron; the unique index below is what lets that
 -- refresh run CONCURRENTLY and not lock readers out.
+-- A deleted post keeps its tags and has a blank body.
 create materialized view stat_tag as
 select t.tag,
   count(distinct t.cid)::int as posts_count,
@@ -157,7 +158,7 @@ select t.tag,
   count(*) filter (where r.body = '▲')::int as ups_received,
   count(*) filter (where r.body = '▼')::int as downs_received
 from (select unnest(tags) tag, cid, created_by from com
-       where tags <> '{}' and parent_cid is null and orgs = '{}' and usrs = '{}') t
+       where tags <> '{}' and body <> '' and parent_cid is null and orgs = '{}' and usrs = '{}') t
 left join com r on r.parent_cid = t.cid and char_length(r.body) = 1
 group by t.tag;
 
