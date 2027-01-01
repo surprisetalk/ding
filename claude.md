@@ -41,7 +41,10 @@ jj push                            # runs .githooks/pre-push, moves main to @-, 
   `orgs <@ '{}'`: gin cannot seek `<@`.
 - `GET /` and `GET /c` share `visibleTo`, `aggCols`/`aggPairs`, `checkedCol`, `orderBy`. `GET /` must not select
   `child_comments`.
-- `?sort=top` orders on the `c_reactions` hstore, never on a per-row subquery.
+- `?sort=top` orders on `reaction_total(c_reactions)`, the expression of `com_top_idx`, never on a per-row subquery.
+- Label links stack filters only for a logged-in reader. For anyone else each link replaces them, or crawlers never
+  finish.
+- `db.ding.bar` answers GET only on `/` and `/challenge`.
 - `wireRow` is the single NDJSON wire format (WS and HTTP drain).
 - `notifWhere` is the single notification predicate (badge, `/n`, `/n/unread`).
 - `pageParam` is the single `?p=` parser. An offset past `paging.maxOffset` is a 400.

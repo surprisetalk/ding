@@ -288,8 +288,8 @@ https -a you@x.org:pw ding.bar/key           # download your custodial key (POST
   unsigned `com` path. Validation drops and rows that break a `db.sql` constraint use `DhtReject` (per row, returns
   `{ok,bad,errors}`). Infrastructure errors propagate as 5xx so peers retry.
 - `db.ding.bar` node endpoint (routed by `host()`): `POST` ingests NDJSON (per-row `verifyRow`, content-hash and ts-skew
-  checks, Elm-style error messages). `GET ?t=&q=` drains oldest to newest by `seq`. A signed row holds at most `ROW_MAX`
-  bytes, which fits an org register of about 950 members.
+  checks, Elm-style error messages). `GET /?t=&q=` drains oldest to newest by `seq`; other GET paths but `/challenge`
+  are a 404. A signed row holds at most `ROW_MAX` bytes, which fits an org register of about 950 members.
 - `/key` downloads the custodial key as the CLI's `~/.ding/key.json` (`{pubkey, jwk}`). `POST /key/delete` nulls
   `seckey_enc`.
 - Signed `flag` rows: `ingestMsg` counts distinct flagger pubkeys per target hash, mirrors the count onto `com.c_flags`
@@ -456,8 +456,8 @@ http.host eq "ding.bar" and http.request.method eq "GET"
   or a reply to my post or a body `@mention` of me when the post is not a DM to others. A deleted post has a blank body
   and does not match. The badge count is skipped on `/n/unread` so the 60s poller counts once, and on `/img` because an
   image renders no nav. `visibleTo` emits `orgs = '{}'` for the no-readable-orgs case, because gin's `<@` scans the
-  whole index. `?sort=top` orders on `c_reactions`, because an alias in ORDER BY runs the correlated subquery for every
-  candidate row.
+  whole index. `?sort=top` orders on `reaction_total(c_reactions)`, which `com_top_idx` serves, because an alias in
+  ORDER BY runs the correlated subquery for every candidate row.
 
 ## status
 

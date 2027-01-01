@@ -1483,7 +1483,9 @@ const defaultThumb =
 const Post = (c: Com, user?: string, p?: URLSearchParams) => {
   const flagged = c.c_flags >= FLAG_THRESHOLD && user !== c.created_by;
   const linkUrl = (!flagged && c.body && firstLink(c.body)) || null;
-  const labelHref = (l: string) => buildAdditiveLink(p, PFX[l[0]] ?? "tag", l.slice(1));
+  // NOTE: Only a logged-in reader's label links add to the filters. Alternative: add for everyone. Each pair and triple of
+  // tags is then a new URL that no cache holds, and crawlers that ignore robots.txt walk millions of them.
+  const labelHref = (l: string) => buildAdditiveLink(user ? p : undefined, PFX[l[0]] ?? "tag", l.slice(1));
   return (
     <>
       <a
@@ -1826,6 +1828,13 @@ const DRAIN_MAX_ROWS = 10_000, DRAIN_MAX_BYTES = 4 * MB;
 // GET drains the dht log oldest->newest by local seq, filtered by q=.
 app.use("*", async (c, next) => {
   if (host(c) !== "db") return next();
+  // A drain answer is up to DRAIN_MAX_BYTES, and scanners ask every host for /.env and the like.
+  if (c.req.method === "GET" && c.req.path !== "/" && c.req.path !== "/challenge") {
+    throw new HTTPException(404, {
+      message:
+        `expected GET / (drain) or GET /challenge on db.ding.bar, received GET ${c.req.path}. fix: GET /?after=<seq>.`,
+    });
+  }
   if (c.req.method === "POST") {
     const ip = clientIp(c);
     if (!rateBump(dbIngestRate.ip, ip, dbIngestRate.reqPerMin))
@@ -2331,11 +2340,12 @@ const notifUsr = (name: string) =>
 
 // "top" sorts on the denormalized c_reactions hstore, which is already on the row, so ORDER BY
 // never runs a subquery against `com` for each candidate. Same counter refresh_score ranks on.
+// The expression must match com_top_idx in db.sql, or each request sorts every public post.
 const orderBy = (s: string) =>
   s === "new"
     ? sql`created_at desc`
     : s === "top"
-    ? sql`(select coalesce(sum(v::int), 0) from each(c_reactions) as e(k, v)) desc, created_at desc`
+    ? sql`reaction_total(c_reactions) desc, created_at desc`
     : sql`score desc`;
 
 // Per-row aggregates (comment count / reaction tallies / the viewer's own reactions),

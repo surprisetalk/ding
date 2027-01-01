@@ -101,6 +101,12 @@ create index com_score_idx on com (score desc);
 -- The default feed: public root posts by score. A bare score index makes the planner walk
 -- every comment row, and comments outgrow posts.
 create index com_feed_idx on com (score desc) where parent_cid is null and orgs = '{}' and usrs = '{}';
+-- ?sort=top for an anonymous viewer. public.each is qualified, because Postgres builds an index with an empty search_path.
+create function reaction_total(h hstore) returns bigint language sql immutable as $$
+  select coalesce(sum(v::int), 0) from public.each(h) as e(k, v)
+$$;
+create index com_top_idx on com (reaction_total(c_reactions) desc, created_at desc)
+  where parent_cid is null and orgs = '{}' and usrs = '{}';
 -- Same idea for a LOGGED-IN viewer, whose usrs predicate is a disjunct and so can never
 -- satisfy com_feed_idx's. Without this they fall back to com_score_idx and the scan walks
 -- every comment row to find roots.

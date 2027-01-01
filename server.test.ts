@@ -6502,6 +6502,55 @@ Deno.test(
   }),
 );
 
+Deno.test(
+  "a crawler cannot make the server do unbounded work",
+  pgtest((sql) => async (t) => {
+    await t.step("db.ding.bar drains the log at / only, so a probe for /.env gets a 404", async () => {
+      assertEquals((await app.request("http://db.ding.bar/")).status, 200);
+      for (const path of ["/.env", "/robots.txt", "/wp-login.php"]) {
+        const res = await app.request(`http://db.ding.bar${path}`);
+        assertEquals([path, res.status], [path, 404]);
+        await res.body?.cancel();
+      }
+    });
+
+    await t.step("an anonymous label link replaces the filters, and a logged-in one adds to them", async () => {
+      await sql`insert into com (created_by, body, tags) values ('jane_doe', 'two tags', '{trapone,traptwo}')`;
+      const get = async (cookie?: string) =>
+        await (await app.request("/?tag=trapone", cookie ? { headers: { cookie } } : {})).text();
+      const anon = await get();
+      assertStringIncludes(anon, `href="/?tag=traptwo"`);
+      assertEquals(anon.includes("tag=trapone&amp;tag="), false);
+      assertStringIncludes(
+        await get(await loginCookie("john@example.com")),
+        `href="/?tag=trapone&amp;tag=traptwo"`,
+      );
+    });
+
+    await t.step("?sort=top orders by the reaction total, then by age, and reads com_top_idx", async () => {
+      await sql`insert into com (created_by, body, tags, c_reactions, created_at) values
+        ('jane_doe', 'topsort-old',  '{topsort}', '',             now() - interval '2 hours'),
+        ('jane_doe', 'topsort-new',  '{topsort}', '',             now() - interval '1 hour'),
+        ('jane_doe', 'topsort-some', '{topsort}', '▲=>2',         now() - interval '4 hours'),
+        ('jane_doe', 'topsort-most', '{topsort}', '▲=>2,👍=>1',   now() - interval '3 hours')`;
+      for (const page of ["/", "/c"]) {
+        const html = await (await app.request(`${page}?tag=topsort&sort=top`)).text();
+        assertEquals(
+          [...html.matchAll(/>(topsort-[a-z]+)</g)].map((m) => m[1]),
+          ["topsort-most", "topsort-some", "topsort-new", "topsort-old"],
+        );
+      }
+      const plan = await sql.begin(async (tx) => {
+        await tx`set local enable_seqscan = off`;
+        await tx`set local enable_sort = off`;
+        return await tx`explain select cid from com where parent_cid is null and orgs = '{}' and usrs = '{}'
+          order by reaction_total(c_reactions) desc, created_at desc limit 25`;
+      });
+      assertStringIncludes(JSON.stringify(plan), "com_top_idx");
+    });
+  }),
+);
+
 // The frontpage takes a window of the global ranking and re-sorts it by the viewer's prefs.
 // Everything here is about what that must NOT disturb: anonymous viewers, other users,
 // `sort=new`/`sort=top`, and deep pages.
