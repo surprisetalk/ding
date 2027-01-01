@@ -71,6 +71,7 @@ import app, {
   gradeMemo,
   loginRate,
   matchesQ,
+  orderBy,
   paging,
   postRate,
   prefRate,
@@ -6507,6 +6508,7 @@ Deno.test(
   pgtest((sql) => async (t) => {
     await t.step("db.ding.bar drains the log at / only, so a probe for /.env gets a 404", async () => {
       assertEquals((await app.request("http://db.ding.bar/")).status, 200);
+      assertEquals((await app.request("http://db.ding.bar//?after=0")).status, 200, "a BOOTSTRAP with a final slash");
       for (const path of ["/.env", "/robots.txt", "/wp-login.php"]) {
         const res = await app.request(`http://db.ding.bar${path}`);
         assertEquals([path, res.status], [path, 404]);
@@ -6544,7 +6546,7 @@ Deno.test(
         await tx`set local enable_seqscan = off`;
         await tx`set local enable_sort = off`;
         return await tx`explain select cid from com where parent_cid is null and orgs = '{}' and usrs = '{}'
-          order by reaction_total(c_reactions) desc, created_at desc limit 25`;
+          order by ${orderBy("top")} limit 25`;
       });
       assertStringIncludes(JSON.stringify(plan), "com_top_idx");
     });

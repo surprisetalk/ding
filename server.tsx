@@ -1484,7 +1484,7 @@ const Post = (c: Com, user?: string, p?: URLSearchParams) => {
   const flagged = c.c_flags >= FLAG_THRESHOLD && user !== c.created_by;
   const linkUrl = (!flagged && c.body && firstLink(c.body)) || null;
   // NOTE: Only a logged-in reader's label links add to the filters. Alternative: add for everyone. Each pair and triple of
-  // tags is then a new URL that no cache holds, and crawlers that ignore robots.txt walk millions of them.
+  // tags is then a new URL that no cache holds, and crawlers that ignore robots.txt walk millions of them. The sort goes too.
   const labelHref = (l: string) => buildAdditiveLink(user ? p : undefined, PFX[l[0]] ?? "tag", l.slice(1));
   return (
     <>
@@ -1829,7 +1829,8 @@ const DRAIN_MAX_ROWS = 10_000, DRAIN_MAX_BYTES = 4 * MB;
 app.use("*", async (c, next) => {
   if (host(c) !== "db") return next();
   // A drain answer is up to DRAIN_MAX_BYTES, and scanners ask every host for /.env and the like.
-  if (c.req.method === "GET" && c.req.path !== "/" && c.req.path !== "/challenge") {
+  // A replica whose BOOTSTRAP ends in a slash asks for //?after=.
+  if (c.req.method === "GET" && !/^\/+$/.test(c.req.path) && c.req.path !== "/challenge") {
     throw new HTTPException(404, {
       message:
         `expected GET / (drain) or GET /challenge on db.ding.bar, received GET ${c.req.path}. fix: GET /?after=<seq>.`,
@@ -2341,7 +2342,7 @@ const notifUsr = (name: string) =>
 // "top" sorts on the denormalized c_reactions hstore, which is already on the row, so ORDER BY
 // never runs a subquery against `com` for each candidate. Same counter refresh_score ranks on.
 // The expression must match com_top_idx in db.sql, or each request sorts every public post.
-const orderBy = (s: string) =>
+export const orderBy = (s: string) =>
   s === "new"
     ? sql`created_at desc`
     : s === "top"
@@ -2434,6 +2435,8 @@ type FeedQuery = {
   shallow?: boolean; // no child_comments
 };
 
+// visibleTo hides every post of an org that the viewer cannot read, so an unreadable *org filter matches nothing. It is a
+// plain `false` here and in home, because the planner expects matches and walks the whole feed index to find none.
 const feedPosts = (o: FeedQuery) => {
   const me = o.viewer ?? "",
     rT = o.orgsR ?? [],
@@ -2480,7 +2483,7 @@ const feedPosts = (o: FeedQuery) => {
   }
     ${usrs.length ? sql`and created_by = any(${usrs}::citext[])` : sql``}
     and tags @> ${tags}::text[] and ${visibleTo(rT, me)}
-    ${orgs.length ? sql`and orgs && ${orgs}::text[]` : sql``}
+    ${!orgs.length ? sql`` : orgs.some((o) => rT.includes(o)) ? sql`and orgs && ${orgs}::text[]` : sql`and false`}
     ${
     mens.length ? sql`and (usrs && ${mens}::text[] or mentions && ${mens.map((m) => m.toLowerCase())}::text[])` : sql``
   }
@@ -2676,7 +2679,7 @@ const home = async (
   // branches below so the two can't drift.
   const feedWhere = sql`parent_cid is null and char_length(c.body) > 0 and ${visibleTo(rT, me)}
     ${tags.length ? sql`and tags @> ${tags}::text[]` : sql``}
-    ${orgs.length ? sql`and orgs @> ${orgs}::text[]` : sql``}
+    ${!orgs.length ? sql`` : orgs.every((o) => rT.includes(o)) ? sql`and orgs @> ${orgs}::text[]` : sql`and false`}
     ${usrs.length ? sql`and usrs @> ${usrs}::text[]` : sql``}
     ${www.length ? sql`and domains && ${www}::text[]` : sql``}`;
   // Only rendered inside the logged-in compose form, so anonymous hits must not pay for it.

@@ -101,7 +101,7 @@ create index com_score_idx on com (score desc);
 -- The default feed: public root posts by score. A bare score index makes the planner walk
 -- every comment row, and comments outgrow posts.
 create index com_feed_idx on com (score desc) where parent_cid is null and orgs = '{}' and usrs = '{}';
--- ?sort=top for an anonymous viewer. public.each is qualified, because Postgres builds an index with an empty search_path.
+-- ?sort=top for an anonymous viewer. Each vote on a public root post writes it too. public.each is qualified, because Postgres builds an index with an empty search_path.
 create function reaction_total(h hstore) returns bigint language sql immutable as $$
   select coalesce(sum(v::int), 0) from public.each(h) as e(k, v)
 $$;

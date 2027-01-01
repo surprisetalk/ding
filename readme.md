@@ -450,6 +450,15 @@ http.host eq "ding.bar" and http.request.method eq "GET"
   and not lower(http.user_agent) contains "externalagent"
 ```
 
+- One WAF custom rule on the `ding.bar` zone blocks a scraper that sends each request from a new address, so no per-IP
+  limit sees it. It also blocks a fourth `tag=`, which the server answers with a 400. `NOTE:` Block at Cloudflare.
+  Alternative: add Lightpanda to `AI_CRAWLERS`. Each request then still crosses the tunnel.
+
+```
+http.host eq "ding.bar" and (http.user_agent contains "Lightpanda"
+  or http.request.uri.query wildcard "*tag=*&tag=*&tag=*&tag=*")
+```
+
 - The `GET /` and `GET /c` feeds: `GET /` renders roots only (`Post` never touches `child_comments`). Only `GET /c/:cid`
   and the JSON `GET /c` select `child_comments`, and they need `visibleTo` at the child and grandchild levels. The HTML
   and RSS lists of `GET /c` pass `shallow` to `feedPosts` to skip it. `notifWhere` matches an `@user` label naming me,
