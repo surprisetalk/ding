@@ -450,6 +450,9 @@ http.host eq "ding.bar" and http.request.method eq "GET"
   and not lower(http.user_agent) contains "externalagent"
 ```
 
+- Zone settings that differ from Cloudflare's defaults: SSL mode `strict`, minimum TLS 1.2, browser cache TTL "respect
+  existing headers". `NOTE:` SSL mode `strict`. Alternative: `flexible`. Http and https then share one cache entry, so
+  an http visitor gets the cached page and not the redirect to https.
 - One WAF custom rule on the `ding.bar` zone blocks a scraper that sends each request from a new address, so no per-IP
   limit sees it. It also blocks a fourth `tag=`, which the server answers with a 400. `NOTE:` Block at Cloudflare.
   Alternative: add Lightpanda to `AI_CRAWLERS`. Each request then still crosses the tunnel.
